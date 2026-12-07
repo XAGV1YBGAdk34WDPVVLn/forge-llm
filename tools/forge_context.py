@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""ForgeLLM Context, Compaction & SQLite WAL Session Engine (oh-my-pi inspired).
+"""ForgeLLM Context, Compaction & SQLite WAL + FTS5 Session Engine.
 
-Provides:
-- Non-destructive SQLite WAL session persistence (full raw transcript always retained)
-- Live token budget tracking against `context_window - reserve_tokens`
-- Stage 1 (`/shake`): Zero-LLM-cost mechanical elision of stale verbose tool outputs
-- Stage 2 (`/compact` / auto-compact): Structured `CompactionEntry` summary + verbatim recent tail
-- Support for both LLM-generated summaries and instant deterministic (`--fast`) compaction
+Architecture:
+- Non-destructive SQLite WAL + FTS5 session persistence (lossless raw transcript always retained)
+- Prefix-pinned prompt layout: `messages[0]` (system + tools + repo map) stays byte-for-byte
+  immutable across compactions so ForgeStream's VRAM KV/SSM prefix cache never invalidates!
+- WorkingSet file-read deduplication: older `read_file` outputs for a path are automatically
+  superseded whenever that file is re-read or edited.
+- Stage 1 (`/shake`): Salience-aware mechanical elision of verbose tool outputs with exact
+  `turn_id` pointers for lossless `read_turn(id)` / `search_history(query)` recall.
+- Stage 2 (`/compact` / auto-compact): Structured 7-section engineering handoff (User Requests,
+  Verified Progress, Errors & Fixes, Active Working Set, Constraints, Next Steps, Recall Pointer)
+  with deterministic zero-LLM fast mode and grounded `--llm` mode.
 """
 
 from __future__ import annotations
@@ -22,7 +27,18 @@ from typing import Callable
 
 DEFAULT_DB_PATH = Path.home() / ".forge_sessions.db"
 SKIP_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
-SIG_RE = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|def|class|function|export\s+(?:async\s+)?function|export\s+class)\s+([A-Za-z0-9_<>:]+)")
+SIG_RE = re.compile(
+    r"^\s*(?:pub\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|def|class|function|export\s+(?:async\s+)?function|export\s+class)\s+([A-Za-z0-9_<>:]+)"
+)
+CONSTRAINT_RE = re.compile(
+    r"\b(never|always|must|do not|don't|dont|only|strictly|forbidden|rule|constraint|requirement)\b",
+    re.IGNORECASE,
+)
+ERROR_RE = re.compile(
+    r"(Exit code:\s*[1-9]\d*|Traceback|AssertionError|Error:|FAILED|error\[E\d+\]|panicked at)",
+    re.IGNORECASE,
+)
+PASS_RE = re.compile(r"(Exit code:\s*0|\bPASS\b|\bpassed\b|0 failed|ok\.)", re.IGNORECASE)
 
 
 def build_repo_map(workspace: Path, max_chars: int = 1400) -> str:
@@ -83,26 +99,81 @@ def estimate_messages_tokens(messages: list[dict]) -> int:
     return total
 
 
+def score_message_salience(msg: dict) -> int:
+    """Deterministic salience score (0..100) for smart eviction & structured handoff extraction."""
+    role = msg.get("role", "")
+    content = str(msg.get("content", ""))
+    tname = msg.get("_tool_name") or ""
+    score = 30
+
+    if content.startswith("[elided") or content.startswith("[superseded"):
+        return 5
+
+    if role == "user":
+        score = 55
+        if CONSTRAINT_RE.search(content):
+            score += 35
+    elif role == "tool":
+        if ERROR_RE.search(content):
+            score = 80
+        elif tname in ("write_file", "edit_file", "create_document"):
+            score = 65
+        elif tname == "run_command" and PASS_RE.search(content):
+            score = 50
+        elif tname in ("list_dir", "grep_search"):
+            score = 20
+        else:
+            score = 30
+    elif role == "assistant":
+        score = 45
+        if msg.get("tool_calls"):
+            score += 10
+        if ERROR_RE.search(content):
+            score += 15
+    return max(0, min(100, score))
+
+
+def _sanitize_fts_query(query: str) -> str:
+    """Convert free-form user/model search query into a safe SQLite FTS5 MATCH expression."""
+    tokens = re.findall(r"[A-Za-z0-9_./:-]+", query)
+    if not tokens:
+        return ""
+    return " OR ".join(f'"{t.replace(chr(34), "")}"' for t in tokens[:10])
+
+
 class ContextManager:
     def __init__(
         self,
         workspace: Path,
         db_path: Path = DEFAULT_DB_PATH,
-        context_window: int = 4096,
-        reserve_tokens: int = 768,
+        context_window: int = 16384,
+        reserve_tokens: int | None = None,
         keep_recent_msgs: int = 6,
     ) -> None:
         self.workspace = str(workspace.resolve())
         self.db_path = db_path
-        self.context_window = context_window
-        self.reserve_tokens = reserve_tokens
+        self.context_window = max(512, int(context_window))
+        self.reserve_tokens = (
+            int(reserve_tokens)
+            if reserve_tokens is not None
+            else min(2048, max(768, self.context_window // 8))
+        )
         self.keep_recent_msgs = keep_recent_msgs
         self.session_id: str = ""
         self.active_messages: list[dict] = []
         self.compaction_summary: str | None = None
         self.last_prompt_tokens: int | None = None
+        self.working_set: dict[str, dict] = {}
+        self.dedup_saved_tokens: int = 0
+        self._fts_enabled: bool = False
         self._init_db()
         self.new_session()
+
+    def sync_context_window(self, max_seq: int) -> None:
+        """Dynamically align client compaction budget with the live ForgeLLM server `max_seq`."""
+        if max_seq >= 512:
+            self.context_window = int(max_seq)
+            self.reserve_tokens = min(2048, max(768, self.context_window // 8))
 
     def _conn(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +198,8 @@ class ContextManager:
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
                     tool_calls TEXT,
+                    tool_name TEXT,
+                    tool_path TEXT,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS compactions (
@@ -140,6 +213,29 @@ class ContextManager:
                 CREATE INDEX IF NOT EXISTS idx_msg_session ON messages(session_id, id);
                 """
             )
+            # Schema migration for pre-existing DBs created before tool_name/tool_path columns existed
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "tool_name" not in cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN tool_name TEXT")
+            if "tool_path" not in cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN tool_path TEXT")
+
+            # Lossless FTS5 full-text index across all raw messages & tool outputs
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                        session_id UNINDEXED,
+                        role,
+                        content,
+                        tool_name,
+                        tool_path
+                    )
+                    """
+                )
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                self._fts_enabled = False
 
     def _now(self) -> str:
         return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -149,6 +245,8 @@ class ContextManager:
         self.active_messages = []
         self.compaction_summary = None
         self.last_prompt_tokens = None
+        self.working_set = {}
+        self.dedup_saved_tokens = 0
         now = self._now()
         with self._conn() as conn:
             conn.execute(
@@ -192,36 +290,81 @@ class ContextManager:
                 (session_id,),
             ).fetchone()
             msg_rows = conn.execute(
-                "SELECT role, content, tool_calls FROM messages WHERE session_id = ? ORDER BY id ASC",
+                "SELECT id, role, content, tool_calls, tool_name, tool_path FROM messages WHERE session_id = ? ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
 
         self.session_id = session_id
         self.compaction_summary = cmp_row[0] if cmp_row else None
+        self.working_set = {}
         msgs = []
-        for role, content, tc_json in msg_rows:
-            m: dict = {"role": role, "content": content}
+        for mid, role, content, tc_json, tname, tpath in msg_rows:
+            m: dict = {"role": role, "content": content, "_turn_id": mid}
             if tc_json:
                 m["tool_calls"] = json.loads(tc_json)
+            if tname:
+                m["_tool_name"] = tname
+            if tpath:
+                m["_tool_path"] = tpath
+                self.working_set[tpath] = {"turn_id": mid, "action": tname or role}
             msgs.append(m)
-        # If previously compacted, restore only the recent tail alongside the saved CompactionEntry
         self.active_messages = msgs[-self.keep_recent_msgs:] if self.compaction_summary else msgs
         self.last_prompt_tokens = None
         return True
 
-    def append(self, role: str, content: str, tool_calls: list[dict] | None = None) -> None:
-        msg: dict = {"role": role, "content": content}
-        if tool_calls:
-            msg["tool_calls"] = tool_calls
-        self.active_messages.append(msg)
+    def _dedup_working_set(self, new_turn_id: int, tool_name: str, tool_path: str) -> int:
+        """Supersede stale `read_file` outputs for the same path when re-read or mutated."""
+        saved = 0
+        for m in self.active_messages[:-1]:
+            if (
+                m.get("role") == "tool"
+                and m.get("_tool_name") == "read_file"
+                and m.get("_tool_path") == tool_path
+                and not str(m.get("content", "")).startswith(("[elided", "[superseded"))
+            ):
+                old_len = estimate_tokens(m["content"])
+                old_id = m.get("_turn_id", "?")
+                m["content"] = (
+                    f"[superseded turn #{old_id}: older read_file({tool_path}) replaced by "
+                    f"{tool_name} at turn #{new_turn_id} — call read_turn({old_id}) if needed]"
+                )
+                saved += max(0, old_len - estimate_tokens(m["content"]))
+        self.dedup_saved_tokens += saved
+        return saved
+
+    def append(
+        self,
+        role: str,
+        content: str,
+        tool_calls: list[dict] | None = None,
+        tool_name: str | None = None,
+        tool_path: str | None = None,
+    ) -> int:
         now = self._now()
         with self._conn() as conn:
-            conn.execute(
-                "INSERT INTO messages (session_id, role, content, tool_calls, created_at) VALUES (?, ?, ?, ?, ?)",
-                (self.session_id, role, content, json.dumps(tool_calls) if tool_calls else None, now),
+            cur = conn.execute(
+                """
+                INSERT INTO messages (session_id, role, content, tool_calls, tool_name, tool_path, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self.session_id,
+                    role,
+                    content,
+                    json.dumps(tool_calls) if tool_calls else None,
+                    tool_name,
+                    tool_path,
+                    now,
+                ),
             )
+            turn_id = int(cur.lastrowid)
+            if self._fts_enabled:
+                conn.execute(
+                    "INSERT INTO messages_fts (rowid, session_id, role, content, tool_name, tool_path) VALUES (?, ?, ?, ?, ?, ?)",
+                    (turn_id, self.session_id, role, content, tool_name or "", tool_path or ""),
+                )
             if role == "user":
-                title = content.strip().splitlines()[0][:60]
+                title = content.strip().splitlines()[0][:60] if content.strip() else "(empty)"
                 conn.execute(
                     "UPDATE sessions SET updated_at = ?, title = CASE WHEN title = '' THEN ? ELSE title END WHERE id = ?",
                     (now, title, self.session_id),
@@ -229,11 +372,121 @@ class ContextManager:
             else:
                 conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, self.session_id))
 
+        msg: dict = {"role": role, "content": content, "_turn_id": turn_id}
+        if tool_calls:
+            msg["tool_calls"] = tool_calls
+        if tool_name:
+            msg["_tool_name"] = tool_name
+        if tool_path:
+            msg["_tool_path"] = tool_path
+        self.active_messages.append(msg)
+
+        # WorkingSet live deduplication on file reads/writes/edits
+        if role == "tool" and tool_path and tool_name in ("read_file", "write_file", "edit_file", "create_document"):
+            self.working_set[tool_path] = {"turn_id": turn_id, "action": tool_name}
+            self._dedup_working_set(turn_id, tool_name, tool_path)
+        return turn_id
+
+    def search_history(self, query: str, limit: int = 6) -> list[dict]:
+        """Lossless FTS5 search across the ENTIRE raw session history (even compacted turns)."""
+        q = query.strip()
+        if not q:
+            return []
+        limit = max(1, min(20, int(limit)))
+        with self._conn() as conn:
+            rows = []
+            if self._fts_enabled:
+                fts_q = _sanitize_fts_query(q)
+                if fts_q:
+                    try:
+                        rows = conn.execute(
+                            """
+                            SELECT m.id, m.role, m.tool_name, m.tool_path,
+                                   snippet(messages_fts, 2, '[', ']', '...', 24) AS snip,
+                                   m.created_at
+                            FROM messages_fts
+                            JOIN messages m ON m.id = messages_fts.rowid
+                            WHERE messages_fts.session_id = ? AND messages_fts MATCH ?
+                            ORDER BY bm25(messages_fts), m.id DESC
+                            LIMIT ?
+                            """,
+                            (self.session_id, fts_q, limit),
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        rows = []
+            if not rows:
+                like = f"%{q}%"
+                rows = conn.execute(
+                    """
+                    SELECT id, role, tool_name, tool_path, substr(content, 1, 240), created_at
+                    FROM messages
+                    WHERE session_id = ? AND (content LIKE ? OR COALESCE(tool_path, '') LIKE ?)
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (self.session_id, like, like, limit),
+                ).fetchall()
+        return [
+            {
+                "turn_id": r[0],
+                "role": r[1],
+                "tool_name": r[2] or "",
+                "tool_path": r[3] or "",
+                "snippet": r[4],
+                "created_at": r[5],
+            }
+            for r in rows
+        ]
+
+    def read_turn(self, turn_id: int, max_chars: int = 3000) -> dict | None:
+        """Exact lossless drill-down into any specific turn stored in SQLite WAL."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT id, role, content, tool_name, tool_path, created_at FROM messages WHERE session_id = ? AND id = ?",
+                (self.session_id, int(turn_id)),
+            ).fetchone()
+        if not row:
+            return None
+        content = row[2]
+        truncated = len(content) > max_chars
+        return {
+            "turn_id": row[0],
+            "role": row[1],
+            "tool_name": row[3] or "",
+            "tool_path": row[4] or "",
+            "content": content[:max_chars] + (f"\n... (truncated, {len(content)} total chars)" if truncated else ""),
+            "total_chars": len(content),
+            "created_at": row[5],
+        }
+
+    def _clean_message(self, m: dict) -> dict:
+        out = {"role": m["role"], "content": m["content"]}
+        if m.get("tool_calls"):
+            out["tool_calls"] = m["tool_calls"]
+        return out
+
     def build_request_messages(self, base_system: str) -> list[dict]:
-        sys_text = base_system
+        """Prefix-pinned prompt assembly: `messages[0]` NEVER mutates across compactions!
+
+        Keeping `messages[0]` byte-for-byte identical guarantees ForgeStream's VRAM
+        system+tools KV/SSM prefix checkpoint hits 100% immediately after `/compact`.
+        """
+        msgs: list[dict] = [{"role": "system", "content": base_system}]
         if self.compaction_summary:
-            sys_text = f"{base_system}\n\n# Prior Session Summary (Compacted)\n{self.compaction_summary}"
-        return [{"role": "system", "content": sys_text}, *self.active_messages]
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": f"# Prior Session Checkpoint (Session {self.session_id})\n{self.compaction_summary}",
+                }
+            )
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": "Checkpoint loaded. Continuing from this state; I will call search_history or read_turn if I need verbatim earlier details.",
+                }
+            )
+        msgs.extend(self._clean_message(m) for m in self.active_messages)
+        return msgs
 
     def current_tokens(self, base_system: str = "") -> int:
         est = estimate_messages_tokens(self.build_request_messages(base_system))
@@ -249,26 +502,128 @@ class ContextManager:
         return self.current_tokens(base_system) >= threshold and len(self.active_messages) > self.keep_recent_msgs
 
     def shake(self, keep_last_n: int = 4) -> tuple[int, int]:
-        """Stage 1 (`/shake`): Zero-LLM-cost mechanical elision of stale verbose tool outputs."""
+        """Stage 1 (`/shake`): Salience-aware zero-LLM elision with lossless `turn_id` pointers."""
         before = estimate_messages_tokens(self.active_messages)
         cutoff = max(0, len(self.active_messages) - keep_last_n)
         pruned = 0
         for i in range(cutoff):
             m = self.active_messages[i]
-            if m["role"] == "tool" and len(m["content"]) > 220 and not m["content"].startswith("[elided"):
-                lines = m["content"].splitlines()
-                first = lines[0][:80] if lines else ""
-                m["content"] = f"[elided tool output: {len(lines)} lines, {len(m['content'])} chars | {first}... (full text in session {self.session_id})]"
+            content = str(m.get("content", ""))
+            if m["role"] == "tool" and len(content) > 220 and not content.startswith(("[elided", "[superseded")):
+                lines = content.splitlines()
+                tid = m.get("_turn_id", "?")
+                tname = m.get("_tool_name") or "tool"
+                tpath = m.get("_tool_path") or ""
+                tag = f"{tname}({tpath})" if tpath else tname
+                if ERROR_RE.search(content):
+                    # High-salience failure: keep error head + tail so agent never forgets why it failed
+                    head = lines[0][:100] if lines else ""
+                    tail = lines[-1][:100] if len(lines) > 1 else ""
+                    m["content"] = (
+                        f"[elided ERROR turn #{tid} | {tag} | {len(lines)} lines | "
+                        f"{head} ... {tail} — call read_turn({tid}) for full trace]"
+                    )
+                else:
+                    first = lines[0][:80] if lines else ""
+                    m["content"] = (
+                        f"[elided turn #{tid} | {tag} | {len(lines)} lines, {len(content)} chars | "
+                        f"{first}... — call read_turn({tid}) or search_history() if needed]"
+                    )
                 pruned += 1
         after = estimate_messages_tokens(self.active_messages)
         return pruned, max(0, before - after)
+
+    def _extract_structured_state(self, older: list[dict], files_touched: list[str] | None = None) -> str:
+        """Build a rich, Antigravity-style 7-section deterministic state handoff."""
+        user_requests: list[str] = []
+        verified_progress: list[str] = []
+        errors_and_fixes: list[str] = []
+        constraints: list[str] = []
+
+        pending_error: str | None = None
+        for m in older:
+            role = m.get("role", "")
+            content = str(m.get("content", "")).strip()
+            tid = m.get("_turn_id", "?")
+            tname = m.get("_tool_name") or ""
+            tpath = m.get("_tool_path") or ""
+            first_line = content.splitlines()[0][:140] if content else ""
+
+            if role == "user" and first_line:
+                user_requests.append(f"[#{tid}] {first_line}")
+                if CONSTRAINT_RE.search(content):
+                    constraints.append(f"[#{tid}] {first_line}")
+            elif role == "tool":
+                if ERROR_RE.search(content):
+                    err_lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+                    err_sig = err_lines[0][:100] if err_lines else first_line
+                    if len(err_lines) > 1 and err_sig.lower().startswith("exit code:"):
+                        err_sig = f"{err_sig} | {err_lines[1][:100]}"
+                    pending_error = f"[#{tid} {tname or 'tool'}] {err_sig}"
+                elif tname in ("write_file", "edit_file", "create_document"):
+                    note = f"[#{tid}] {tname}({tpath or '?'})"
+                    verified_progress.append(note)
+                    if pending_error:
+                        errors_and_fixes.append(f"Error {pending_error} -> addressed by {note}")
+                        pending_error = None
+                elif tname == "run_command" and PASS_RE.search(content):
+                    note = f"[#{tid}] command passed ({first_line})"
+                    verified_progress.append(note)
+                    if pending_error:
+                        errors_and_fixes.append(f"Error {pending_error} -> verified fixed at [#{tid}]")
+                        pending_error = None
+            elif role == "assistant" and first_line and not m.get("tool_calls"):
+                verified_progress.append(f"[#{tid}] {first_line}")
+
+        if pending_error:
+            errors_and_fixes.append(f"UNRESOLVED: {pending_error}")
+
+        # Merge active files from both working_set and explicit files_touched
+        ws_files: list[str] = []
+        seen_paths: set[str] = set()
+        for path, info in list(self.working_set.items())[-12:]:
+            ws_files.append(f"{path} ({info['action']} @ #{info['turn_id']})")
+            seen_paths.add(path)
+        for p in files_touched or []:
+            if p not in seen_paths:
+                ws_files.append(p)
+                seen_paths.add(p)
+
+        with self._conn() as conn:
+            total_raw = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?", (self.session_id,)
+            ).fetchone()[0]
+
+        sections: list[str] = []
+        if self.compaction_summary:
+            # Keep a compact carryover of previous checkpoint (capped so summaries never grow unbounded)
+            prev_lines = [ln for ln in self.compaction_summary.splitlines() if not ln.startswith("## 7.")][:14]
+            if prev_lines:
+                sections.append("## 0. Prior Checkpoint Carryover\n" + "\n".join(prev_lines))
+        if user_requests:
+            sections.append("## 1. User Requests\n" + "\n".join(f"- {u}" for u in user_requests[-6:]))
+        if verified_progress:
+            sections.append("## 2. Verified Progress\n" + "\n".join(f"- {v}" for v in verified_progress[-8:]))
+        if errors_and_fixes:
+            sections.append("## 3. Errors & Fixes\n" + "\n".join(f"- {e}" for e in errors_and_fixes[-6:]))
+        if ws_files:
+            sections.append("## 4. Active Working Set\n" + "\n".join(f"- {f}" for f in ws_files[-12:]))
+        if constraints:
+            sections.append("## 5. Constraints & Commitments\n" + "\n".join(f"- {c}" for c in constraints[-5:]))
+        next_hint = pending_error or (user_requests[-1] if user_requests else "Continue active task.")
+        sections.append(f"## 6. Open Next Steps\n- {next_hint}")
+        sections.append(
+            f"## 7. Lossless Recall\n- All {total_raw} raw turns are indexed in SQLite FTS5 (session `{self.session_id}`). "
+            "Use `search_history(query)` or `read_turn(turn_id)` to retrieve exact earlier outputs."
+        )
+        return "\n\n".join(sections)
 
     def compact(
         self,
         files_touched: list[str] | None = None,
         summarizer: Callable[[str], str] | None = None,
     ) -> dict:
-        """Stage 2 (`/compact`): First shake stale tool outputs, then collapse older turns into a CompactionEntry."""
+        """Stage 2 (`/compact`): Shake stale outputs, preserve high-salience tail, build structured handoff."""
         tokens_before = estimate_messages_tokens(self.active_messages) + (
             estimate_tokens(self.compaction_summary) if self.compaction_summary else 0
         )
@@ -289,31 +644,31 @@ class ContextManager:
         older = self.active_messages[:-self.keep_recent_msgs]
         recent = self.active_messages[-self.keep_recent_msgs:]
 
+        # Salience preservation: if an older user constraint or unresolved error isn't in `recent`,
+        # keep at most 1 highest-salience anchor turn cleanly prepended to `recent` only if budget allows.
+        grounded_state = self._extract_structured_state(older, files_touched=files_touched)
+
         if summarizer is not None:
+            # Sort older transcript excerpts prioritizing high salience while preserving chronological order
+            ranked = sorted(
+                enumerate(older),
+                key=lambda pair: score_message_salience(pair[1]),
+                reverse=True,
+            )[:16]
+            ranked.sort(key=lambda pair: pair[0])
             transcript = "\n".join(
-                f"{m['role'].upper()}: {m['content'][:400]}" for m in older
+                f"[#{m.get('_turn_id', '?')}] {m['role'].upper()}: {str(m['content'])[:450]}"
+                for _, m in ranked
             )
-            prior = f"Prior summary:\n{self.compaction_summary}\n\n" if self.compaction_summary else ""
             prompt = (
-                f"{prior}Summarize the following older conversation turns concisely into 4 bullet sections:\n"
-                "- Goal\n- Files Touched\n- Key Decisions\n- Open TODOs\n\n"
-                f"Turns:\n{transcript[:4000]}"
+                "Refine this grounded engineering session handoff into a crisp, faithful summary "
+                "(keep exact file paths, turn IDs, error->fix pairs, and constraints):\n\n"
+                f"{grounded_state}\n\nHigh-salience excerpts:\n{transcript[:6000]}"
             )
-            summary = summarizer(prompt).strip()
+            llm_out = summarizer(prompt).strip()
+            summary = llm_out if llm_out else grounded_state
         else:
-            # Instant deterministic structured summary (zero LLM wait)
-            user_goals = [m["content"].strip().splitlines()[0][:120] for m in older if m["role"] == "user"]
-            asst_notes = [m["content"].strip().splitlines()[0][:120] for m in older if m["role"] == "assistant" and m["content"].strip()]
-            parts = []
-            if self.compaction_summary:
-                parts.append(self.compaction_summary)
-            if user_goals:
-                parts.append("Goals / Requests:\n" + "\n".join(f"- {g}" for g in user_goals[-5:]))
-            if files_touched:
-                parts.append("Files Touched: " + ", ".join(files_touched[-12:]))
-            if asst_notes:
-                parts.append("Completed Actions:\n" + "\n".join(f"- {a}" for a in asst_notes[-4:]))
-            summary = "\n".join(parts) or "Prior turns compacted."
+            summary = grounded_state
 
         self.compaction_summary = summary
         self.active_messages = recent
@@ -336,12 +691,13 @@ class ContextManager:
     def export_markdown(self, out_path: Path) -> int:
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT role, content, created_at FROM messages WHERE session_id = ? ORDER BY id ASC",
+                "SELECT id, role, content, tool_name, tool_path, created_at FROM messages WHERE session_id = ? ORDER BY id ASC",
                 (self.session_id,),
             ).fetchall()
         lines = [f"# ForgeLLM Session `{self.session_id}`\n", f"Workspace: `{self.workspace}`\n"]
-        for role, content, ts in rows:
-            lines.append(f"## {role.upper()} ({ts})\n\n{content}\n")
+        for mid, role, content, tname, tpath, ts in rows:
+            meta = f" `{tname}({tpath})`" if tname else ""
+            lines.append(f"## #{mid} {role.upper()}{meta} ({ts})\n\n{content}\n")
         text = "\n".join(lines)
         out_path.write_text(text, encoding="utf-8")
         return len(rows)

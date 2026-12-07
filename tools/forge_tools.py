@@ -118,6 +118,35 @@ AGENT_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_history",
+            "description": "Search earlier or compacted turns from this session's lossless SQLite FTS5 log.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords, symbol name, error string, or file path"},
+                    "limit": {"type": "integer", "description": "Max hits (default 6)"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_turn",
+            "description": "Read exact verbatim text of an earlier or elided session turn by its turn_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "turn_id": {"type": "integer", "description": "Turn ID from an elided pointer or search_history"},
+                },
+                "required": ["turn_id"],
+            },
+        },
+    },
 ]
 
 
@@ -151,9 +180,10 @@ def show_colored_diff(path_str: str, old: str, new: str) -> None:
 
 
 class WorkspaceTools:
-    def __init__(self, workspace: Path, auto_approve_shell: bool = False) -> None:
+    def __init__(self, workspace: Path, auto_approve_shell: bool = False, context_manager=None) -> None:
         self.workspace = workspace.resolve()
         self.auto_approve_shell = auto_approve_shell
+        self.context_manager = context_manager
         self.undo_stack: list[tuple[Path, str | None]] = []
         self.files_touched: list[str] = []
 
@@ -280,6 +310,27 @@ class WorkspaceTools:
                 res = subprocess.run(cmd, shell=True, cwd=self.workspace, capture_output=True, text=True, timeout=60)
                 out = (res.stdout + ("\nSTDERR:\n" + res.stderr if res.stderr else "")).strip()
                 return f"Exit code: {res.returncode}\n{out[:4000]}"
+
+            if name == "search_history":
+                if self.context_manager is None:
+                    return "Session history store not attached."
+                hits = self.context_manager.search_history(args.get("query", ""), limit=int(args.get("limit", 6)))
+                if not hits:
+                    return "No matching turns in session history."
+                lines = []
+                for h in hits:
+                    tag = f" {h['tool_name']}({h['tool_path']})" if h["tool_name"] else ""
+                    lines.append(f"[turn #{h['turn_id']} | {h['role']}{tag}] {h['snippet']}")
+                return "\n".join(lines)
+
+            if name == "read_turn":
+                if self.context_manager is None:
+                    return "Session history store not attached."
+                turn = self.context_manager.read_turn(int(args["turn_id"]))
+                if not turn:
+                    return f"Turn #{args.get('turn_id')} not found in current session."
+                tag = f" ({turn['tool_name']} {turn['tool_path']})" if turn["tool_name"] else ""
+                return f"Turn #{turn['turn_id']} [{turn['role']}{tag}]:\n{turn['content']}"
 
             return f"Unknown tool: {name}"
         except Exception as e:

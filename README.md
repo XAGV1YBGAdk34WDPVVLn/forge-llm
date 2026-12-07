@@ -18,6 +18,7 @@ A **from-scratch, modular Rust local LLM inference engine, model hub, OpenAI/Oll
   - **ForgeStream GPU-Resident CUDA Backend (`forge-backend-cuda`):**
     - Dynamically loads `libcuda.so.1` at runtime (zero link-time CUDA SDK bloat) with embedded forward-compatible PTX (`sm_80`–`sm_120+`).
     - **Hadamard-Rotated `Q8_0` KV Cache + Tiled FlashAttention:** Orthogonal Walsh-Hadamard rotation spreads activation outliers before `int8` KV quantization (**4× smaller KV VRAM** vs F32, **2× smaller** than FP16, faster long-context reads).
+    - **Engine-Level Streaming KV Compaction (Attention-Sink + SnapKV Heavy-Hitter):** Automatically compacts full-attention KV caches in VRAM (`kv_score_attn_q8` + `kv_compact_gather_q8`) whenever prompts or long generations exceed `max_seq` (preserving attention sinks, top-K heavy hitters, and the recent sliding window while keeping Qwen3.5's O(1) DeltaNet SSM states intact — zero overhead during normal decoding).
     - **Auto VRAM Budget + Dual-Stream Async Ping-Pong Layer Streaming:** Automatically queries `cuMemGetInfo_v2`, pins Tier-0 layers in VRAM, and streams any overflow layers from pinned host RAM (`cuMemAllocHost_v2`) over a non-blocking `copy_stream` into a 2-slot VRAM ping-pong ring overlapped with `compute_stream` (zero manual `-ngl` guesswork).
   - **Supported Architectures (`forge-model`):** Llama 2/3, Mistral / **Mistral 3 (`Devstral-Small-2-24B`)**, Qwen2/2.5, Qwen3 (QK-Norm), **Qwen3.5 (`qwen35` Hybrid Gated DeltaNet SSM + Gated Attention)**, Gemma, and Phi-3.
   - **BPE & SentencePiece Tokenizer (`forge-tokenizer`):** ChatML, Llama 3, and fallback templates with preserved `<think>` and `<tool_call>` tags.
@@ -28,8 +29,8 @@ A **from-scratch, modular Rust local LLM inference engine, model hub, OpenAI/Oll
   - **Ollama API** (`/api/tags`, `/api/show`, `/api/pull`, `/api/delete`, `/api/chat`, `/api/generate`).
   - **Local Web UI** (`http://localhost:8205`): 100% local Vanilla ES modules — Model Explorer, Concurrent Pull Jobs, Chat Playground, and Installed Model Manager.
 - **Interactive Local Coding Agent CLI (`forge`):**
-  - Sandboxed workspace tools (`list_dir`, `read_file`, `write_file`, `edit_file` with diffs & `/undo`, `grep_search`, `run_command` with `[y/n/always]` approval, `create_document`).
-  - Multi-tier context compaction: live `ctx:N%` budget meter, Tier 1 `/shake` (zero-LLM observation masking), Tier 2 `/compact [--llm]`, Aider-style `/map` repo map, `/btw` side tangents, and SQLite WAL session persistence (`/sessions`, `/resume`, `/export`).
+  - Sandboxed workspace tools (`list_dir`, `read_file`, `write_file`, `edit_file` with diffs & `/undo`, `grep_search`, `run_command` with `[y/n/always]` approval, `create_document`) plus lossless recall tools (`search_history`, `read_turn`).
+  - Two-tier lossless-feel compaction: dynamic server context-window sync, **Prefix-Pinned** layout (never invalidates VRAM system+tools prefix cache), live `WorkingSet` file-read deduplication, salience-aware `/shake`, structured 7-section `/compact [--llm]` (with automatic Error→Fix & Constraint capture), Aider-style `/map`, `/btw` side tangents, and SQLite WAL + **FTS5** session recall (`/history`, `/turn`, `/sessions`, `/resume`, `/export`).
   - Works seamlessly as a local backend for **OpenCode**, **Aider**, **Cline**, and any OpenAI-compatible client.
 
 ---
@@ -107,8 +108,9 @@ Run `forge` in any project directory to start an interactive coding/chat session
 | `/model <name \| #>` | Switch active model |
 | `/list`, `/pull <name>` | List installed models or pull a new model |
 | `/map [depth]` | Generate and inject an Aider-style repository symbol map |
-| `/shake` | Tier 1 zero-LLM compaction — elide stale tool outputs to free context |
-| `/compact [--llm]` | Tier 2 structured compaction (preserves full raw history in SQLite WAL) |
+| `/shake` | Tier 1 salience-aware observation masking (zero LLM cost, leaves `turn_id` pointers) |
+| `/compact [--llm]` | Tier 2 prefix-pinned 7-section handoff compaction (preserves full FTS5 history in SQLite) |
+| `/history <query>`, `/turn <id>` | Search or read exact verbatim turns from lossless SQLite FTS5 session history |
 | `/btw <question>` | Isolated side-question without polluting main conversation history |
 | `/undo` | Revert the most recent file edit made by the agent |
 | `/sessions`, `/resume <id>`, `/export <path>` | Manage persistent SQLite WAL sessions (`~/.forge_sessions.db`) |

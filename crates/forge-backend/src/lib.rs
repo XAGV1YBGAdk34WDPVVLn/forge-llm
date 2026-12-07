@@ -82,6 +82,7 @@ pub trait GpuBackend: Send + Sync {
     fn zero_f32(&self, buf: DeviceBuf, len: usize) -> Result<()>;
     fn zero_bytes(&self, buf: DeviceBuf, bytes: usize) -> Result<()>;
     fn upload_f32(&self, dst: DeviceBuf, src: &[f32]) -> Result<()>;
+    fn upload_bytes(&self, dst: DeviceBuf, src: &[u8]) -> Result<()>;
     fn download_f32(&self, src: DeviceBuf, dst: &mut [f32]) -> Result<()>;
     fn copy_d2d_f32(
         &self,
@@ -184,6 +185,36 @@ pub trait GpuBackend: Send + Sync {
         q_gate: Option<DeviceBuf>,
         out: DeviceBuf,
         params: GpuAttnParams,
+    ) -> Result<()>;
+
+    /// SnapKV observation-window attention importance accumulation into `imp_out[0..seq_len]`.
+    /// Only invoked in the short window right before KV eviction (0% overhead during normal decode).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_kv_score_q8(
+        &self,
+        q: DeviceBuf,
+        k_cache_q8: DeviceBuf,
+        k_scale: DeviceBuf,
+        imp_out: DeviceBuf,
+        params: GpuAttnParams,
+    ) -> Result<()>;
+
+    /// Race-free GPU gather compaction for Hadamard-Q8_0 KV layers using `keep_idx: [new_len] i32`.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_kv_compact_gather_q8(
+        &self,
+        k_src: DeviceBuf,
+        ks_src: DeviceBuf,
+        v_src: DeviceBuf,
+        vs_src: DeviceBuf,
+        k_dst: DeviceBuf,
+        ks_dst: DeviceBuf,
+        v_dst: DeviceBuf,
+        vs_dst: DeviceBuf,
+        keep_idx: DeviceBuf,
+        new_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
     ) -> Result<()>;
 
     #[allow(clippy::too_many_arguments)]

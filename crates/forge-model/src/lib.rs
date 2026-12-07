@@ -229,6 +229,7 @@ pub struct KvCache {
     pub kv_dim: usize,
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
+    imp: Vec<Vec<f32>>,
     ssm: Vec<Option<DeltaNetState>>,
 }
 
@@ -242,17 +243,20 @@ impl KvCache {
 
         let mut k = Vec::with_capacity(cfg.n_layers);
         let mut v = Vec::with_capacity(cfg.n_layers);
+        let mut imp = Vec::with_capacity(cfg.n_layers);
         let mut ssm = Vec::with_capacity(cfg.n_layers);
         for lw in &model.layers {
             match lw.mixer {
                 LayerMixer::Attention(_) => {
                     k.push(vec![0.0f32; cfg.max_seq_len * kv_dim]);
                     v.push(vec![0.0f32; cfg.max_seq_len * kv_dim]);
+                    imp.push(vec![0.0f32; cfg.max_seq_len]);
                     ssm.push(None);
                 }
                 LayerMixer::DeltaNet(_) => {
                     k.push(Vec::new());
                     v.push(Vec::new());
+                    imp.push(Vec::new());
                     ssm.push(Some(DeltaNetState {
                         conv_hist: vec![0.0f32; conv_hist_len],
                         state: vec![0.0f32; state_len],
@@ -265,6 +269,7 @@ impl KvCache {
             kv_dim,
             k,
             v,
+            imp,
             ssm,
         }
     }
@@ -276,10 +281,40 @@ impl KvCache {
         for layer in &mut self.v {
             layer.fill(0.0);
         }
+        for layer in &mut self.imp {
+            layer.fill(0.0);
+        }
         for slot in self.ssm.iter_mut().flatten() {
             slot.conv_hist.fill(0.0);
             slot.state.fill(0.0);
         }
+    }
+
+    /// Attention-Sink + Heavy-Hitter (SnapKV/H2O) KV compaction on CPU.
+    /// DeltaNet SSM layers remain untouched (O(1) fixed-size recurrent state!).
+    /// Returns the number of evicted KV tokens (`kv_len - target_len`).
+    pub fn compact_kv(&mut self, kv_len: usize, sink_tokens: usize, target_len: usize) -> usize {
+        if target_len >= kv_len || kv_len == 0 {
+            return 0;
+        }
+        let kv_dim = self.kv_dim;
+        for l in 0..self.k.len() {
+            if self.k[l].is_empty() {
+                continue;
+            }
+            let keep = select_kv_keep_indices(&self.imp[l][..kv_len], kv_len, sink_tokens, target_len);
+            // `keep` is strictly increasing so `src >= dst` for every slot -> safe sequential in-place copy!
+            for (dst, &src) in keep.iter().enumerate() {
+                if dst != src {
+                    let s0 = src * kv_dim;
+                    let d0 = dst * kv_dim;
+                    self.k[l].copy_within(s0..s0 + kv_dim, d0);
+                    self.v[l].copy_within(s0..s0 + kv_dim, d0);
+                }
+            }
+            self.imp[l].fill(0.0);
+        }
+        kv_len - target_len
     }
 
     pub fn has_ssm(&self) -> bool {
@@ -359,8 +394,11 @@ pub struct ModelSessionCache {
     system_checkpoint: Option<PrefixSnapshot>,
     gpu: Option<gpu_runtime::GpuSessionState>,
     has_ssm_flag: bool,
+    compacted: bool,
     pub cache_hits: u64,
     pub tokens_reused: u64,
+    pub kv_compactions: u64,
+    pub kv_tokens_evicted: u64,
 }
 
 impl ModelSessionCache {
@@ -378,6 +416,7 @@ impl ModelSessionCache {
                     kv_dim: model.config.n_kv_heads * model.config.head_dim,
                     k: Vec::new(),
                     v: Vec::new(),
+                    imp: Vec::new(),
                     ssm: Vec::new(),
                 },
                 ScratchArena::new(64),
@@ -392,8 +431,11 @@ impl ModelSessionCache {
             system_checkpoint: None,
             gpu,
             has_ssm_flag,
+            compacted: false,
             cache_hits: 0,
             tokens_reused: 0,
+            kv_compactions: 0,
+            kv_tokens_evicted: 0,
         }
     }
 
@@ -409,7 +451,74 @@ impl ModelSessionCache {
         }
         self.cached_tokens.clear();
         self.system_checkpoint = None;
+        self.compacted = false;
     }
+}
+
+/// Select `target_len` strictly ascending KV indices to retain during Attention-Sink + Heavy-Hitter
+/// (StreamingLLM + SnapKV/H2O) KV-cache compaction:
+/// - First `sinks` tokens (BOS + system attention sinks)
+/// - Last `recent` tokens (verbatim sliding window)
+/// - Top `hh` highest-importance middle tokens ranked by accumulated attention mass
+pub(crate) fn select_kv_keep_indices(
+    importance: &[f32],
+    kv_len: usize,
+    sink_tokens: usize,
+    target_len: usize,
+) -> Vec<usize> {
+    if target_len >= kv_len {
+        return (0..kv_len).collect();
+    }
+    if target_len == 0 || kv_len == 0 {
+        return Vec::new();
+    }
+    let sinks = sink_tokens.min((target_len / 4).max(1)).min(kv_len);
+    let rem = target_len.saturating_sub(sinks);
+    let recent = (rem / 2).max(1).min(kv_len.saturating_sub(sinks));
+    let recent_start = kv_len - recent;
+    let hh_budget = target_len.saturating_sub(sinks + recent);
+
+    let mut keep = Vec::with_capacity(target_len);
+    for i in 0..sinks {
+        keep.push(i);
+    }
+
+    if hh_budget > 0 && recent_start > sinks {
+        let mut mid: Vec<(usize, f32)> = (sinks..recent_start)
+            .map(|idx| (idx, importance.get(idx).copied().unwrap_or(0.0)))
+            .collect();
+        // Sort by importance descending, breaking ties in favor of more recent tokens
+        mid.sort_by(|a, b| {
+            b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0))
+        });
+        for (idx, _) in mid.into_iter().take(hh_budget) {
+            keep.push(idx);
+        }
+    }
+
+    for i in recent_start..kv_len {
+        keep.push(i);
+    }
+    keep.sort_unstable();
+    keep.dedup();
+    keep
+}
+
+pub(crate) fn kv_compaction_params(max_seq: usize, needed_slots: usize) -> (usize, usize) {
+    let keep_pct = std::env::var("FORGE_KV_COMPACT_KEEP_PCT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|p| p.clamp(50, 90))
+        .unwrap_or(75);
+    let sink_tokens = std::env::var("FORGE_KV_SINKS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(16);
+    let max_after = max_seq.saturating_sub(needed_slots.max(1));
+    let target = ((max_seq * keep_pct) / 100)
+        .min(max_after)
+        .max(max_after.min(4));
+    (sink_tokens, target)
 }
 
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
@@ -743,9 +852,26 @@ impl TransformerModel {
         arena: &mut ScratchArena,
         logits_out: &mut [f32],
     ) -> Result<()> {
-        if pos >= kv.max_seq {
+        self.forward_token_at(token_id, pos, pos, false, kv, arena, logits_out)
+    }
+
+    /// Execute one autoregressive step at physical KV slot `kv_pos` and logical RoPE position `rope_pos`.
+    /// When `record_importance` is true, accumulates exact normalized attention mass into `kv.imp`
+    /// for SnapKV heavy-hitter eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_token_at(
+        &self,
+        token_id: u32,
+        kv_pos: usize,
+        rope_pos: usize,
+        record_importance: bool,
+        kv: &mut KvCache,
+        arena: &mut ScratchArena,
+        logits_out: &mut [f32],
+    ) -> Result<()> {
+        if kv_pos >= kv.max_seq {
             return Err(ForgeError::Bounds(format!(
-                "position {pos} exceeds max_seq {}",
+                "position {kv_pos} exceeds max_seq {}",
                 kv.max_seq
             )));
         }
@@ -765,7 +891,7 @@ impl TransformerModel {
         let k = arena.alloc_f32(kv_dim);
         let v = arena.alloc_f32(kv_dim);
         let attn_out = arena.alloc_f32(q_dim);
-        let scores = arena.alloc_f32(pos + 1);
+        let scores = arena.alloc_f32(kv_pos + 1);
         let ffn_gate = arena.alloc_f32(cfg.hidden_dim);
         let ffn_up = arena.alloc_f32(cfg.hidden_dim);
         let ssm_qkv_gate = arena.alloc_f32(ssm_qkv_gate_dim);
@@ -848,7 +974,7 @@ impl TransformerModel {
                             n_heads: cfg.n_heads,
                             head_dim: cfg.head_dim,
                             rot_dim: cfg.rot_dim,
-                            pos,
+                            pos: rope_pos,
                             freq_base: cfg.rope_freq_base,
                             neox: cfg.neox_rope,
                         },
@@ -859,13 +985,13 @@ impl TransformerModel {
                             n_heads: cfg.n_kv_heads,
                             head_dim: cfg.head_dim,
                             rot_dim: cfg.rot_dim,
-                            pos,
+                            pos: rope_pos,
                             freq_base: cfg.rope_freq_base,
                             neox: cfg.neox_rope,
                         },
                     );
 
-                    let cache_off = pos * kv_dim;
+                    let cache_off = kv_pos * kv_dim;
                     kv.k[l][cache_off..cache_off + kv_dim].copy_from_slice(k);
                     kv.v[l][cache_off..cache_off + kv_dim].copy_from_slice(v);
 
@@ -883,6 +1009,11 @@ impl TransformerModel {
                             *score_slot = dot * inv_sqrt_hd;
                         }
                         self.backend.softmax(scores);
+                        if record_importance {
+                            for (t, &w) in scores.iter().enumerate() {
+                                kv.imp[l][t] += w;
+                            }
+                        }
 
                         let out_head = &mut attn_out[h * cfg.head_dim..(h + 1) * cfg.head_dim];
                         for (t, &w) in scores.iter().enumerate() {
@@ -1041,15 +1172,28 @@ impl TransformerModel {
         kv: &mut KvCache,
         logits_out: Option<&mut [f32]>,
     ) -> Result<()> {
+        self.forward_prefill_batch_at(tokens, start_pos, start_pos, false, kv, logits_out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_batch_at(
+        &self,
+        tokens: &[u32],
+        kv_start_pos: usize,
+        rope_start_pos: usize,
+        record_importance: bool,
+        kv: &mut KvCache,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<()> {
         let batch = tokens.len();
         if batch == 0 {
             return Ok(());
         }
-        if start_pos + batch > kv.max_seq {
+        if kv_start_pos + batch > kv.max_seq {
             return Err(ForgeError::Bounds(format!(
                 "prefill range {}..{} exceeds max_seq {}",
-                start_pos,
-                start_pos + batch,
+                kv_start_pos,
+                kv_start_pos + batch,
                 kv.max_seq
             )));
         }
@@ -1092,7 +1236,7 @@ impl TransformerModel {
         let mut k_all = if has_attn { vec![0.0f32; batch * kv_dim] } else { Vec::new() };
         let mut v_all = if has_attn { vec![0.0f32; batch * kv_dim] } else { Vec::new() };
         let mut attn_out = if has_attn { vec![0.0f32; batch * q_dim] } else { Vec::new() };
-        let mut scores = if has_attn { vec![0.0f32; start_pos + batch] } else { Vec::new() };
+        let mut scores = if has_attn { vec![0.0f32; kv_start_pos + batch] } else { Vec::new() };
 
         let mut ssm_qkv_gate_all = if has_ssm {
             vec![0.0f32; batch * ssm_qkv_gate_dim]
@@ -1141,7 +1285,8 @@ impl TransformerModel {
                     self.backend.matvec_batch(&wv, &xb, &mut v_all, batch)?;
 
                     for t in 0..batch {
-                        let pos = start_pos + t;
+                        let kv_pos = kv_start_pos + t;
+                        let rope_pos = rope_start_pos + t;
                         if att.gated_q {
                             let src_row = &q_raw[t * q_stride..(t + 1) * q_stride];
                             for h in 0..cfg.n_heads {
@@ -1196,7 +1341,7 @@ impl TransformerModel {
                                 n_heads: cfg.n_heads,
                                 head_dim: cfg.head_dim,
                                 rot_dim: cfg.rot_dim,
-                                pos,
+                                pos: rope_pos,
                                 freq_base: cfg.rope_freq_base,
                                 neox: cfg.neox_rope,
                             },
@@ -1207,19 +1352,19 @@ impl TransformerModel {
                                 n_heads: cfg.n_kv_heads,
                                 head_dim: cfg.head_dim,
                                 rot_dim: cfg.rot_dim,
-                                pos,
+                                pos: rope_pos,
                                 freq_base: cfg.rope_freq_base,
                                 neox: cfg.neox_rope,
                             },
                         );
 
-                        let cache_off = pos * kv_dim;
+                        let cache_off = kv_pos * kv_dim;
                         kv.k[l][cache_off..cache_off + kv_dim].copy_from_slice(k_sl);
                         kv.v[l][cache_off..cache_off + kv_dim].copy_from_slice(v_sl);
 
                         let ao = &mut attn_out[t * q_dim..(t + 1) * q_dim];
                         ao.fill(0.0);
-                        let sc = &mut scores[..=pos];
+                        let sc = &mut scores[..=kv_pos];
                         for h in 0..cfg.n_heads {
                             let q_head = &q_tok[h * cfg.head_dim..(h + 1) * cfg.head_dim];
                             let kv_h = h / heads_per_kv;
@@ -1233,6 +1378,11 @@ impl TransformerModel {
                                 *score_slot = dot * inv_sqrt_hd;
                             }
                             self.backend.softmax(sc);
+                            if record_importance {
+                                for (tp, &w) in sc.iter().enumerate() {
+                                    kv.imp[l][tp] += w;
+                                }
+                            }
 
                             let out_head = &mut ao[h * cfg.head_dim..(h + 1) * cfg.head_dim];
                             for (tp, &w) in sc.iter().enumerate() {
@@ -1451,12 +1601,6 @@ impl TransformerModel {
             return Err(ForgeError::Tokenizer("prompt encoded to 0 tokens".into()));
         }
         let total_prompt = prompt_tokens.len();
-        if total_prompt > cache.kv.max_seq {
-            return Err(ForgeError::Bounds(format!(
-                "prompt length {total_prompt} exceeds max_seq {}",
-                cache.kv.max_seq
-            )));
-        }
 
         // Fast-path: 100% GPU-resident execution (VRAM KV/SSM cache, zero intermediate PCIe syncs).
         if cache.gpu.is_some() {
@@ -1472,9 +1616,15 @@ impl TransformerModel {
         }
 
         // Determine how many prefix tokens can be safely reused from live cache or system checkpoint.
-        let max_reusable = total_prompt.saturating_sub(1);
+        // If a previous turn underwent KV eviction (`cache.compacted`), skip live LCP reuse and
+        // cleanly restore from the uncompacted `system_checkpoint` (or start fresh).
+        let max_reusable = total_prompt.saturating_sub(1).min(cache.kv.max_seq.saturating_sub(1));
         let has_ssm = cache.kv.has_ssm();
-        let lcp_live = common_prefix_len(&cache.cached_tokens, &prompt_tokens);
+        let lcp_live = if cache.compacted {
+            0
+        } else {
+            common_prefix_len(&cache.cached_tokens, &prompt_tokens)
+        };
 
         let reuse = if !has_ssm && lcp_live > 0 {
             lcp_live.min(max_reusable)
@@ -1490,9 +1640,11 @@ impl TransformerModel {
             && prompt_tokens[..snap.tokens.len()] == snap.tokens[..]
         {
             cache.kv.restore(&snap);
+            cache.compacted = false;
             snap.tokens.len()
         } else {
             cache.kv.clear();
+            cache.compacted = false;
             0
         };
 
@@ -1523,38 +1675,70 @@ impl TransformerModel {
         let mut history = prompt_tokens.clone();
 
         const PREFILL_TILE: usize = 32;
+        let max_seq = cache.kv.max_seq;
+        let tile_budget = PREFILL_TILE.min((max_seq / 4).max(1));
+        let obs_window = 32usize.min((max_seq / 4).max(2));
+        let mut kv_compactions = 0usize;
+        let mut kv_tokens_evicted = 0usize;
+
         let t_prefill = std::time::Instant::now();
         on_prefill(reuse, total_prompt, 0.0);
 
-        let mut cursor = reuse;
-        while cursor < total_prompt {
-            let mut tile_end = (cursor + PREFILL_TILE).min(total_prompt);
+        let mut rope_cursor = reuse;
+        let mut kv_cursor = reuse;
+        while rope_cursor < total_prompt {
+            let mut tile_end = (rope_cursor + tile_budget).min(total_prompt);
             if need_checkpoint
                 && let Some(cl) = checkpoint_len
-                && cursor < cl
+                && rope_cursor < cl
                 && tile_end > cl
             {
                 tile_end = cl;
             }
+            let slice_len = tile_end - rope_cursor;
+            if kv_cursor + slice_len > max_seq {
+                let (sinks, target) = kv_compaction_params(max_seq, slice_len);
+                let evicted = cache.kv.compact_kv(kv_cursor, sinks, target);
+                if evicted > 0 {
+                    kv_cursor -= evicted;
+                    kv_compactions += 1;
+                    kv_tokens_evicted += evicted;
+                    cache.kv_compactions += 1;
+                    cache.kv_tokens_evicted += evicted as u64;
+                    cache.compacted = true;
+                }
+            }
             let is_last = tile_end == total_prompt;
-            let slice = &prompt_tokens[cursor..tile_end];
+            let slice = &prompt_tokens[rope_cursor..tile_end];
+            let record_imp = kv_cursor + slice.len() + obs_window >= max_seq;
             if slice.len() == 1 && is_last {
-                self.forward_token(slice[0], cursor, &mut cache.kv, &mut cache.arena, &mut logits)?;
+                self.forward_token_at(
+                    slice[0],
+                    kv_cursor,
+                    rope_cursor,
+                    record_imp,
+                    &mut cache.kv,
+                    &mut cache.arena,
+                    &mut logits,
+                )?;
             } else {
-                self.forward_prefill_batch(
+                self.forward_prefill_batch_at(
                     slice,
-                    cursor,
+                    kv_cursor,
+                    rope_cursor,
+                    record_imp,
                     &mut cache.kv,
                     if is_last { Some(&mut logits) } else { None },
                 )?;
             }
-            cursor = tile_end;
-            if need_checkpoint && checkpoint_len == Some(cursor) {
-                cache.system_checkpoint = Some(cache.kv.snapshot(&prompt_tokens[..cursor]));
+            kv_cursor += slice.len();
+            rope_cursor = tile_end;
+            if need_checkpoint && !cache.compacted && checkpoint_len == Some(rope_cursor) {
+                cache.system_checkpoint = Some(cache.kv.snapshot(&prompt_tokens[..rope_cursor]));
             }
-            let computed = cursor - reuse;
+            let computed = rope_cursor - reuse;
             let elapsed = t_prefill.elapsed().as_secs_f64().max(0.001);
-            on_prefill(cursor, total_prompt, (computed as f64) / elapsed);
+            on_prefill(rope_cursor, total_prompt, (computed as f64) / elapsed);
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
@@ -1563,7 +1747,7 @@ impl TransformerModel {
         let mut full_text = String::new();
         let mut forwarded_tokens = prompt_tokens;
 
-        for pos in (total_prompt..).take(max_tokens) {
+        for _ in 0..max_tokens {
             let next_id = sampler.sample(&mut logits, &history);
             if self.tokenizer.is_stop_token(next_id) {
                 break;
@@ -1574,19 +1758,42 @@ impl TransformerModel {
             history.push(next_id);
             generated_tokens += 1;
 
-            if pos >= cache.kv.max_seq {
-                break;
+            if kv_cursor >= max_seq {
+                let (sinks, target) = kv_compaction_params(max_seq, 1);
+                let evicted = cache.kv.compact_kv(kv_cursor, sinks, target);
+                if evicted == 0 {
+                    break;
+                }
+                kv_cursor -= evicted;
+                kv_compactions += 1;
+                kv_tokens_evicted += evicted;
+                cache.kv_compactions += 1;
+                cache.kv_tokens_evicted += evicted as u64;
+                cache.compacted = true;
             }
-            self.forward_token(next_id, pos, &mut cache.kv, &mut cache.arena, &mut logits)?;
+            let record_imp = kv_cursor + obs_window >= max_seq;
+            self.forward_token_at(
+                next_id,
+                kv_cursor,
+                rope_cursor,
+                record_imp,
+                &mut cache.kv,
+                &mut cache.arena,
+                &mut logits,
+            )?;
+            kv_cursor += 1;
+            rope_cursor += 1;
             forwarded_tokens.push(next_id);
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-        cache.cached_tokens = forwarded_tokens;
+        cache.cached_tokens = if cache.compacted { Vec::new() } else { forwarded_tokens };
 
         Ok(GenerationStats {
             prompt_tokens: total_prompt,
             cached_prompt_tokens: reuse,
             generated_tokens,
+            kv_compactions,
+            kv_tokens_evicted,
             prefill_ms,
             decode_ms,
             text: full_text,
@@ -1609,9 +1816,14 @@ impl TransformerModel {
         F: FnMut(&str),
     {
         let total_prompt = prompt_tokens.len();
-        let max_reusable = total_prompt.saturating_sub(1);
+        let max_seq = self.config.max_seq_len;
+        let max_reusable = total_prompt.saturating_sub(1).min(max_seq.saturating_sub(1));
         let has_ssm = cache.has_ssm_flag;
-        let lcp_live = common_prefix_len(&cache.cached_tokens, prompt_tokens);
+        let lcp_live = if cache.compacted {
+            0
+        } else {
+            common_prefix_len(&cache.cached_tokens, prompt_tokens)
+        };
 
         let gpu_st = cache
             .gpu
@@ -1631,9 +1843,11 @@ impl TransformerModel {
             && snap.tokens.len() <= max_reusable
             && prompt_tokens[..snap.tokens.len()] == snap.tokens[..]
         {
+            cache.compacted = false;
             gpu_st.restore_checkpoint()?
         } else {
             gpu_st.clear()?;
+            cache.compacted = false;
             0
         };
 
@@ -1662,34 +1876,57 @@ impl TransformerModel {
         let mut sampler = Sampler::new(sampler_cfg);
         let mut history = prompt_tokens.to_vec();
 
+        let tile_budget = gpu_runtime::MAX_GPU_TILE.min((max_seq / 4).max(1));
+        let obs_window = 32usize.min((max_seq / 4).max(2));
+        let mut kv_compactions = 0usize;
+        let mut kv_tokens_evicted = 0usize;
+
         let t_prefill = std::time::Instant::now();
         on_prefill(reuse, total_prompt, 0.0);
 
-        let mut cursor = reuse;
-        while cursor < total_prompt {
-            let mut tile_end = (cursor + gpu_runtime::MAX_GPU_TILE).min(total_prompt);
+        let mut rope_cursor = reuse;
+        let mut kv_cursor = reuse;
+        while rope_cursor < total_prompt {
+            let mut tile_end = (rope_cursor + tile_budget).min(total_prompt);
             if need_checkpoint
                 && let Some(cl) = checkpoint_len
-                && cursor < cl
+                && rope_cursor < cl
                 && tile_end > cl
             {
                 tile_end = cl;
             }
+            let slice_len = tile_end - rope_cursor;
+            if kv_cursor + slice_len > max_seq {
+                let (sinks, target) = kv_compaction_params(max_seq, slice_len);
+                let evicted = gpu_st.compact_kv(kv_cursor, self.config.head_dim, sinks, target)?;
+                if evicted > 0 {
+                    kv_cursor -= evicted;
+                    kv_compactions += 1;
+                    kv_tokens_evicted += evicted;
+                    cache.kv_compactions += 1;
+                    cache.kv_tokens_evicted += evicted as u64;
+                    cache.compacted = true;
+                }
+            }
             let is_last = tile_end == total_prompt;
+            let record_imp = kv_cursor + slice_len + obs_window >= max_seq;
             gpu_runtime::forward_gpu_batch(
                 self,
-                &prompt_tokens[cursor..tile_end],
-                cursor,
+                &prompt_tokens[rope_cursor..tile_end],
+                kv_cursor,
+                rope_cursor,
+                record_imp,
                 gpu_st,
                 if is_last { Some(&mut logits) } else { None },
             )?;
-            cursor = tile_end;
-            if need_checkpoint && checkpoint_len == Some(cursor) {
-                gpu_st.save_checkpoint(&prompt_tokens[..cursor])?;
+            kv_cursor += slice_len;
+            rope_cursor = tile_end;
+            if need_checkpoint && !cache.compacted && checkpoint_len == Some(rope_cursor) {
+                gpu_st.save_checkpoint(&prompt_tokens[..rope_cursor])?;
             }
-            let computed = cursor - reuse;
+            let computed = rope_cursor - reuse;
             let elapsed = t_prefill.elapsed().as_secs_f64().max(0.001);
-            on_prefill(cursor, total_prompt, (computed as f64) / elapsed);
+            on_prefill(rope_cursor, total_prompt, (computed as f64) / elapsed);
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
@@ -1698,7 +1935,7 @@ impl TransformerModel {
         let mut full_text = String::new();
         let mut forwarded_tokens = prompt_tokens.to_vec();
 
-        for pos in (total_prompt..).take(max_tokens) {
+        for _ in 0..max_tokens {
             let next_id = sampler.sample(&mut logits, &history);
             if self.tokenizer.is_stop_token(next_id) {
                 break;
@@ -1709,19 +1946,42 @@ impl TransformerModel {
             history.push(next_id);
             generated_tokens += 1;
 
-            if pos >= self.config.max_seq_len {
-                break;
+            if kv_cursor >= max_seq {
+                let (sinks, target) = kv_compaction_params(max_seq, 1);
+                let evicted = gpu_st.compact_kv(kv_cursor, self.config.head_dim, sinks, target)?;
+                if evicted == 0 {
+                    break;
+                }
+                kv_cursor -= evicted;
+                kv_compactions += 1;
+                kv_tokens_evicted += evicted;
+                cache.kv_compactions += 1;
+                cache.kv_tokens_evicted += evicted as u64;
+                cache.compacted = true;
             }
-            gpu_runtime::forward_gpu_batch(self, &[next_id], pos, gpu_st, Some(&mut logits))?;
+            let record_imp = kv_cursor + obs_window >= max_seq;
+            gpu_runtime::forward_gpu_batch(
+                self,
+                &[next_id],
+                kv_cursor,
+                rope_cursor,
+                record_imp,
+                gpu_st,
+                Some(&mut logits),
+            )?;
+            kv_cursor += 1;
+            rope_cursor += 1;
             forwarded_tokens.push(next_id);
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-        cache.cached_tokens = forwarded_tokens;
+        cache.cached_tokens = if cache.compacted { Vec::new() } else { forwarded_tokens };
 
         Ok(GenerationStats {
             prompt_tokens: total_prompt,
             cached_prompt_tokens: reuse,
             generated_tokens,
+            kv_compactions,
+            kv_tokens_evicted,
             prefill_ms,
             decode_ms,
             text: full_text,
@@ -1734,6 +1994,8 @@ pub struct GenerationStats {
     pub prompt_tokens: usize,
     pub cached_prompt_tokens: usize,
     pub generated_tokens: usize,
+    pub kv_compactions: usize,
+    pub kv_tokens_evicted: usize,
     pub prefill_ms: f64,
     pub decode_ms: f64,
     pub text: String,
@@ -1853,5 +2115,43 @@ mod tests {
         let s2 = model.generate_with_cache("abab", None, 2, cfg, &mut cache, |_, _, _| {}, |_| {}).unwrap();
         assert!(s2.cached_prompt_tokens > 0, "expected prefix cache hit on shared prefix");
         assert_eq!(cache.cache_hits, 1);
+    }
+
+    #[test]
+    fn kv_compaction_attention_sink_heavy_hitter_and_streaming_past_max_seq() {
+        // 1. Verify Attention-Sink + Heavy-Hitter + Recent Window selection invariants
+        let mut imp = vec![0.01f32; 100];
+        imp[25] = 9.5; // Heavy hitter #1
+        imp[42] = 7.2; // Heavy hitter #2
+        let keep = select_kv_keep_indices(&imp, 100, 4, 24);
+        assert_eq!(keep.len(), 24);
+        // Strictly ascending chronological order
+        assert!(keep.windows(2).all(|w| w[0] < w[1]));
+        // Attention sinks 0..4 preserved
+        assert_eq!(&keep[..4], &[0, 1, 2, 3]);
+        // Heavy hitters 25 and 42 preserved
+        assert!(keep.contains(&25) && keep.contains(&42), "heavy hitters missing: {keep:?}");
+        // Recent tail preserved
+        assert_eq!(*keep.last().unwrap(), 99);
+
+        // 2. End-to-end streaming past `max_seq` on tiny_llama_f32.gguf without bounds error
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/tiny_llama_f32.gguf");
+        if !path.exists() {
+            return;
+        }
+        let mut model = TransformerModel::load_path(&path, Arc::new(ScalarTestBackend)).unwrap();
+        model.config.max_seq_len = 16; // Artificially tight KV buffer to force multiple compactions
+        let mut cache = ModelSessionCache::new(&model);
+        let cfg = SamplerConfig { temperature: 0.0, ..Default::default() };
+        let long_prompt = "ab".repeat(18); // > 16 tokens!
+        let stats = model
+            .generate_with_cache(&long_prompt, None, 10, cfg, &mut cache, |_, _, _| {}, |_| {})
+            .unwrap();
+        assert!(
+            stats.kv_compactions >= 1 && stats.kv_tokens_evicted > 0,
+            "expected KV compaction past max_seq=16, got {stats:?}"
+        );
+        assert!(cache.kv_compactions >= 1 && cache.kv_tokens_evicted > 0);
     }
 }

@@ -149,25 +149,63 @@ def test_layer4_cli_and_workspace_tools() -> str:
         rules = forge_context.load_project_rules(ws)
         assert rules and "Never delete prod DB" in rules, rules
 
-        # Multi-tier compaction (/shake + /compact) + SQLite WAL session persistence
+        # Multi-tier compaction: prefix-pinning, WorkingSet dedup, structured 7-section handoff, FTS5 recall
         db_path = ws / "sessions.db"
         cm = forge_context.ContextManager(ws, db_path=db_path, context_window=600, reserve_tokens=150, keep_recent_msgs=2)
+        wt_ctx = forge_tools.WorkspaceTools(ws, auto_approve_shell=True, context_manager=cm)
         sid = cm.session_id
+        sys_prompt = "You are Forge, a concise local coding agent."
+
+        # Dynamic context sync
+        cm.sync_context_window(16384)
+        assert cm.context_window == 16384 and cm.reserve_tokens == 2048
+        cm.context_window = 600
+        cm.reserve_tokens = 150
+
+        # WorkingSet file-read deduplication + lossless FTS5 recall needle + error->fix capture
+        t_first_read = cm.append(
+            "tool",
+            "UNIQUE_NEEDLE_9942\n" + ("old_content_line " * 40),
+            tool_name="read_file",
+            tool_path="src/app.py",
+        )
+        cm.append("user", "Never commit credentials or secrets to git.")
+        cm.append("tool", "Exit code: 1\nAssertionError: broken_widget failed", tool_name="run_command")
+        cm.append("tool", "Edited src/app.py successfully.", tool_name="edit_file", tool_path="src/app.py")
+        # Older read_file(src/app.py) MUST be automatically superseded!
+        assert str(cm.active_messages[0]["content"]).startswith("[superseded turn #"), cm.active_messages[0]
+        cm.append("tool", "Exit code: 0\nPASS all tests", tool_name="run_command")
         for i in range(4):
             cm.append("user", f"Step {i}: inspect src/app.py")
-            cm.append("tool", "LINE " + ("abcdef0123456789 " * 30) + f" step={i}")
+            cm.append("tool", "LINE " + ("abcdef0123456789 " * 30) + f" step={i}", tool_name="grep_search")
             cm.append("assistant", f"Completed step {i}.")
+
+        sys_before = cm.build_request_messages(sys_prompt)[0]["content"]
         pruned, saved_shake = cm.shake(keep_last_n=2)
         assert pruned >= 3 and saved_shake > 100, f"Shake failed: pruned={pruned}, saved={saved_shake}"
         res = cm.compact(files_touched=wt.files_touched)
         assert res["compacted"] and res["tokens_after"] < res["tokens_before"], res
-        assert "src/app.py" in (cm.compaction_summary or ""), cm.compaction_summary
+        summary = cm.compaction_summary or ""
+        assert "src/app.py" in summary, summary
+        assert "## 3. Errors & Fixes" in summary and "AssertionError" in summary, summary
+        assert "## 5. Constraints & Commitments" in summary and "Never commit" in summary, summary
+
+        # Prefix-Pinned Compaction invariant: system message[0] MUST stay byte-for-byte identical!
+        req_after = cm.build_request_messages(sys_prompt)
+        assert req_after[0]["role"] == "system" and req_after[0]["content"] == sys_before, "System prefix mutated!"
+        assert "Prior Session Checkpoint" in req_after[1]["content"]
+
+        # Lossless FTS5 recall tools (`search_history` + `read_turn`) retrieve compacted needle verbatim!
+        hits = wt_ctx.execute("search_history", {"query": "UNIQUE_NEEDLE_9942"})
+        assert f"turn #{t_first_read}" in hits, f"FTS5 search missed compacted turn: {hits}"
+        exact = wt_ctx.execute("read_turn", {"turn_id": t_first_read})
+        assert "UNIQUE_NEEDLE_9942" in exact, f"read_turn missed verbatim content: {exact}"
 
         # Non-destructive resume + export
         cm2 = forge_context.ContextManager(ws, db_path=db_path, keep_recent_msgs=2)
         assert cm2.resume_session(sid) and cm2.compaction_summary is not None
         exported = cm2.export_markdown(ws / "export.md")
-        assert exported == 12, f"Expected all 12 raw messages preserved, got {exported}"
+        assert exported == 17, f"Expected all 17 raw messages preserved, got {exported}"
 
     # CLI direct commands
     for cmd in [["forge", "status"], ["forge", "diag"], ["forge", "opencode-config"]]:

@@ -252,6 +252,26 @@ def stream_chat_completion(
     return full_text, tool_calls, perf, usage
 
 
+def fetch_server_context_window() -> int | None:
+    """Query live server `max_seq` (loaded model) or `recommended_max_ctx` (hardware profile)."""
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/diagnostics", timeout=1.5) as r:
+            d = json.loads(r.read().decode())
+        lm = d.get("loaded_model")
+        if lm and lm.get("max_seq"):
+            return int(lm["max_seq"])
+    except Exception:
+        pass
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/hardware", timeout=1.5) as r:
+            hw = json.loads(r.read().decode())
+        if hw.get("recommended_max_ctx"):
+            return int(hw["recommended_max_ctx"])
+    except Exception:
+        pass
+    return None
+
+
 def print_diagnostics() -> None:
     t0 = time.perf_counter()
     try:
@@ -283,9 +303,12 @@ def print_diagnostics() -> None:
             f"VRAM free={fs.get('vram_free_mb')}/{fs.get('vram_total_mb')} MiB"
         )
     if pc:
+        kvc = pc.get("kv_compactions", 0)
+        kve = pc.get("kv_tokens_evicted", 0)
+        kv_s = f" | KV compactions={kvc} ({kve} evicted)" if kvc or kve else ""
         print(
             f"  Cache    : {pc.get('cached_tokens', 0)} tok cached | "
-            f"{pc.get('cache_hits', 0)} hits | {pc.get('tokens_reused', 0)} prompt tok saved"
+            f"{pc.get('cache_hits', 0)} hits | {pc.get('tokens_reused', 0)} prompt tok saved{kv_s}"
         )
     if lp:
         cached = lp.get("cached_prompt_tokens", 0)
@@ -355,8 +378,10 @@ def resolve_model_choice(arg: str, cached_models: list[dict]) -> str | None:
 def print_help() -> None:
     print(f"""{C_BOLD}ForgeLLM Local Agent Commands:{C_RESET}
   {C_CYAN}/mode code|ask{C_RESET}        Switch between coding/doc agent (`code`) and pure chat (`ask`)
-  {C_CYAN}/shake{C_RESET}                Zero-LLM observation masking (elide stale verbose tool outputs)
-  {C_CYAN}/compact [--llm]{C_RESET}      Compact older turns into structured CompactionEntry (fast default, or --llm)
+  {C_CYAN}/shake{C_RESET}                Salience-aware observation masking (zero LLM cost, keeps turn IDs)
+  {C_CYAN}/compact [--llm]{C_RESET}      Prefix-pinned 7-section handoff compaction (fast default, or --llm)
+  {C_CYAN}/history <query>{C_RESET}      Search lossless SQLite FTS5 session transcript (incl. compacted turns)
+  {C_CYAN}/turn <id>{C_RESET}            Read exact verbatim text of any earlier turn by ID
   {C_CYAN}/btw <question>{C_RESET}       Ask an isolated side question without polluting session context
   {C_CYAN}/map{C_RESET}                  Print Aider-style compact structural repo map of this workspace
   {C_CYAN}/sessions{C_RESET} | {C_CYAN}/resume <id>{C_RESET} List or resume persisted SQLite WAL sessions
@@ -378,11 +403,14 @@ def run_repl() -> int:
         pass
 
     workspace = Path.cwd()
-    tools_exec = WorkspaceTools(workspace)
     ctx = ContextManager(workspace)
+    tools_exec = WorkspaceTools(workspace, context_manager=ctx)
     pinned_rules = load_project_rules(workspace)
 
     ensure_server_running()
+    srv_ctx = fetch_server_context_window()
+    if srv_ctx:
+        ctx.sync_context_window(srv_ctx)
     models = fetch_installed_models()
     active_model: str | None = models[0]["name"] if models else None
     mode = "code"
@@ -390,7 +418,7 @@ def run_repl() -> int:
     temperature = 0.3
     custom_system: str | None = None
 
-    print(f"{C_BOLD}ForgeLLM Agent{C_RESET} {C_DIM}({workspace} | session {ctx.session_id}){C_RESET}")
+    print(f"{C_BOLD}ForgeLLM Agent{C_RESET} {C_DIM}({workspace} | session {ctx.session_id} | ctx={ctx.context_window}){C_RESET}")
     if pinned_rules:
         print(f"{C_DIM}Pinned project rules loaded (survives compaction).{C_RESET}")
     print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET} | Mode: {C_GREEN}{mode}{C_RESET} | Type {C_CYAN}/help{C_RESET} for commands.")
@@ -454,6 +482,26 @@ def run_repl() -> int:
                     f"Compaction ({'LLM' if use_llm else 'fast'}): {res['tokens_before']} → {res['tokens_after']} est tok "
                     f"(saved ~{res['saved_tokens']} tok)."
                 )
+            elif cmd == "/history":
+                if not arg:
+                    print("Usage: /history <query> (full-text search across raw & compacted turns)")
+                else:
+                    hits = ctx.search_history(arg, limit=8)
+                    if not hits:
+                        print(f"{C_DIM}No matching turns in session {ctx.session_id}.{C_RESET}")
+                    else:
+                        for h in hits:
+                            tag = f" {h['tool_name']}({h['tool_path']})" if h["tool_name"] else ""
+                            print(f" {C_CYAN}#{h['turn_id']}{C_RESET} [{h['role']}{tag}] {h['snippet']}")
+            elif cmd == "/turn":
+                if not arg.isdigit():
+                    print("Usage: /turn <turn_id>")
+                else:
+                    turn = ctx.read_turn(int(arg))
+                    if not turn:
+                        print(f"{C_YELLOW}Turn #{arg} not found in session {ctx.session_id}.{C_RESET}")
+                    else:
+                        print(f"{C_BOLD}Turn #{turn['turn_id']} [{turn['role']}]{C_RESET}\n{turn['content']}")
             elif cmd == "/btw":
                 if not arg or not active_model:
                     print("Usage: /btw <side question> (runs isolated without polluting session history)")
@@ -594,7 +642,8 @@ def run_repl() -> int:
                 print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
                 result = tools_exec.execute(tname, targs)
                 print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
-                ctx.append("tool", result)
+                tpath = targs.get("path") if isinstance(targs, dict) else None
+                ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)
 
     try:
         readline.write_history_file(HISTORY_FILE)

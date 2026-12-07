@@ -366,7 +366,9 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                         "cached_tokens": c.cached_tokens.len(),
                         "cache_hits": c.cache_hits,
                         "tokens_reused": c.tokens_reused,
-                        "has_ssm": c.has_ssm()
+                        "has_ssm": c.has_ssm(),
+                        "kv_compactions": c.kv_compactions,
+                        "kv_tokens_evicted": c.kv_tokens_evicted
                     })
                 });
                 let fs = m.gpu_tier_stats().map(|s| {
@@ -913,6 +915,8 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                             },
                             "forge_perf": {
                                 "cached_prompt_tokens": stats.cached_prompt_tokens,
+                                "kv_compactions": stats.kv_compactions,
+                                "kv_tokens_evicted": stats.kv_tokens_evicted,
                                 "prefill_tok_s": stats.prefill_tok_s(),
                                 "decode_tok_s": stats.decode_tok_s()
                             }
@@ -936,6 +940,8 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                             },
                             "forge_perf": {
                                 "cached_prompt_tokens": stats.cached_prompt_tokens,
+                                "kv_compactions": stats.kv_compactions,
+                                "kv_tokens_evicted": stats.kv_tokens_evicted,
                                 "prefill_tok_s": stats.prefill_tok_s(),
                                 "decode_tok_s": stats.decode_tok_s()
                             }
@@ -1010,6 +1016,8 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                     },
                     "forge_perf": {
                         "cached_prompt_tokens": stats.cached_prompt_tokens,
+                        "kv_compactions": stats.kv_compactions,
+                        "kv_tokens_evicted": stats.kv_tokens_evicted,
                         "prefill_tok_s": stats.prefill_tok_s(),
                         "decode_tok_s": stats.decode_tok_s()
                     }

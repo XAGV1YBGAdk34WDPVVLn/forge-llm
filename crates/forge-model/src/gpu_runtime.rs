@@ -560,13 +560,15 @@ impl Drop for GpuPrefixSnapshot {
     }
 }
 
-/// Full GPU-resident session state (Hadamard-Q8_0 KV cache, VRAM DeltaNet states, and scratch buffers).
+/// Full GPU-resident session state (Hadamard-Q8_0 KV cache, SnapKV importance scores,
+/// VRAM DeltaNet states, and scratch buffers).
 pub(crate) struct GpuSessionState {
     backend: Arc<dyn ComputeBackend>,
     max_seq: usize,
     kv_dim: usize,
     n_kv_heads: usize,
     kv: Vec<Option<GpuKvQ8Layer>>,
+    kv_imp: Vec<Option<DeviceBuf>>,
     ssm: Vec<Option<GpuDeltaNetState>>,
     d_x: DeviceBuf,
     d_xb: DeviceBuf,
@@ -610,6 +612,7 @@ impl GpuSessionState {
         let state_len = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
 
         let mut kv = Vec::with_capacity(cfg.n_layers);
+        let mut kv_imp = Vec::with_capacity(cfg.n_layers);
         let mut ssm = Vec::with_capacity(cfg.n_layers);
         let mut has_attn = false;
         let mut has_gated_q = false;
@@ -628,11 +631,13 @@ impl GpuSessionState {
                         v_q8: gpu.alloc_bytes(cfg.max_seq_len * kv_dim).ok()?,
                         v_scale: gpu.alloc_f32(cfg.max_seq_len * cfg.n_kv_heads).ok()?,
                     }));
+                    kv_imp.push(Some(gpu.alloc_f32(cfg.max_seq_len).ok()?));
                     ssm.push(None);
                 }
                 LayerMixer::DeltaNet(_) => {
                     has_ssm = true;
                     kv.push(None);
+                    kv_imp.push(None);
                     ssm.push(Some(GpuDeltaNetState {
                         conv_hist: gpu.alloc_f32(conv_hist_len).ok()?,
                         conv_hist_len,
@@ -650,6 +655,7 @@ impl GpuSessionState {
             kv_dim,
             n_kv_heads: cfg.n_kv_heads,
             kv,
+            kv_imp,
             ssm,
             d_x: gpu.alloc_f32(b * cfg.dim).ok()?,
             d_xb: gpu.alloc_f32(b * cfg.dim).ok()?,
@@ -683,6 +689,9 @@ impl GpuSessionState {
             gpu.zero_f32(layer.k_scale, sc_floats)?;
             gpu.zero_bytes(layer.v_q8, kv_bytes)?;
             gpu.zero_f32(layer.v_scale, sc_floats)?;
+        }
+        for imp in self.kv_imp.iter().flatten() {
+            gpu.zero_f32(*imp, self.max_seq)?;
         }
         for s in self.ssm.iter().flatten() {
             gpu.zero_f32(s.conv_hist, s.conv_hist_len)?;
@@ -769,7 +778,91 @@ impl GpuSessionState {
                 gpu.copy_d2d_f32(dst.state, 0, src.state, 0, dst.state_len)?;
             }
         }
+        for imp in self.kv_imp.iter().flatten() {
+            gpu.zero_f32(*imp, self.max_seq)?;
+        }
         Ok(snap.tokens.len())
+    }
+
+    /// Engine-level ForgeStream KV-Cache Compaction (Attention-Sink + SnapKV Heavy-Hitter) in VRAM:
+    /// - Lazily allocates 1 single-layer temporary gather buffer (0 VRAM overhead during normal decode)
+    /// - Keeps first `sink_tokens` + top-K heavy-hitter middle tokens + verbatim recent sliding window
+    /// - Leaves DeltaNet SSM layers untouched (constant O(1) recurrent state!)
+    ///
+    /// Returns the number of evicted KV slots (`kv_len - target_len`).
+    pub(crate) fn compact_kv(
+        &mut self,
+        kv_len: usize,
+        head_dim: usize,
+        sink_tokens: usize,
+        target_len: usize,
+    ) -> Result<usize> {
+        if target_len >= kv_len || kv_len == 0 {
+            return Ok(0);
+        }
+        let Some(gpu) = self.backend.as_gpu() else {
+            return Ok(0);
+        };
+        let has_any_kv = self.kv.iter().any(Option::is_some);
+        if !has_any_kv {
+            return Ok(0);
+        }
+
+        let q8_span = target_len * self.kv_dim;
+        let sc_span = target_len * self.n_kv_heads;
+        let tmp_k = gpu.alloc_bytes(q8_span)?;
+        let tmp_ks = gpu.alloc_f32(sc_span)?;
+        let tmp_v = gpu.alloc_bytes(q8_span)?;
+        let tmp_vs = gpu.alloc_f32(sc_span)?;
+        let d_keep = gpu.alloc_bytes(target_len * std::mem::size_of::<i32>())?;
+
+        let mut host_imp = vec![0.0f32; kv_len];
+        let mut keep_bytes = Vec::<u8>::with_capacity(target_len * 4);
+
+        let res: Result<usize> = (|| {
+            for l in 0..self.kv.len() {
+                let (Some(layer), Some(imp_buf)) = (&self.kv[l], self.kv_imp[l]) else {
+                    continue;
+                };
+                gpu.download_f32(imp_buf, &mut host_imp)?;
+                let keep = crate::select_kv_keep_indices(&host_imp, kv_len, sink_tokens, target_len);
+                keep_bytes.clear();
+                for &idx in &keep {
+                    keep_bytes.extend_from_slice(&(idx as i32).to_ne_bytes());
+                }
+                gpu.upload_bytes(d_keep, &keep_bytes)?;
+                gpu.gpu_kv_compact_gather_q8(
+                    layer.k_q8,
+                    layer.k_scale,
+                    layer.v_q8,
+                    layer.v_scale,
+                    tmp_k,
+                    tmp_ks,
+                    tmp_v,
+                    tmp_vs,
+                    d_keep,
+                    keep.len(),
+                    self.n_kv_heads,
+                    head_dim,
+                )?;
+                let cp_q8 = keep.len() * self.kv_dim;
+                let cp_sc = keep.len() * self.n_kv_heads;
+                gpu.copy_d2d_bytes(layer.k_q8, 0, tmp_k, 0, cp_q8)?;
+                gpu.copy_d2d_f32(layer.k_scale, 0, tmp_ks, 0, cp_sc)?;
+                gpu.copy_d2d_bytes(layer.v_q8, 0, tmp_v, 0, cp_q8)?;
+                gpu.copy_d2d_f32(layer.v_scale, 0, tmp_vs, 0, cp_sc)?;
+                gpu.zero_f32(imp_buf, self.max_seq)?;
+            }
+            Ok(kv_len - target_len)
+        })();
+
+        // Always free lazy scratch buffers (zero persistent VRAM cost!)
+        let _ = gpu.free_buf(tmp_k);
+        let _ = gpu.free_buf(tmp_ks);
+        let _ = gpu.free_buf(tmp_v);
+        let _ = gpu.free_buf(tmp_vs);
+        let _ = gpu.free_buf(d_keep);
+        res
     }
 }
 
@@ -781,6 +874,9 @@ impl Drop for GpuSessionState {
                 let _ = gpu.free_buf(layer.k_scale);
                 let _ = gpu.free_buf(layer.v_q8);
                 let _ = gpu.free_buf(layer.v_scale);
+            }
+            for imp in self.kv_imp.iter().flatten() {
+                let _ = gpu.free_buf(*imp);
             }
             for s in self.ssm.iter().flatten() {
                 let _ = gpu.free_buf(s.conv_hist);
@@ -810,13 +906,16 @@ impl Drop for GpuSessionState {
     }
 }
 
-/// Execute `tokens` (`1..=MAX_GPU_TILE`) starting at `start_pos` using ForgeStream:
+/// Execute `tokens` (`1..=MAX_GPU_TILE`) starting at physical `kv_start_pos` and logical `rope_start_pos`.
 /// Tier-0 layers run from static GDDR7 VRAM; Tier-1 overflow layers stream asynchronously
 /// over PCIe via `copy_stream` into a 2-slot ping-pong ring overlapped with `compute_stream`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_gpu_batch(
     model: &TransformerModel,
     tokens: &[u32],
-    start_pos: usize,
+    kv_start_pos: usize,
+    rope_start_pos: usize,
+    record_importance: bool,
     st: &mut GpuSessionState,
     logits_out: Option<&mut [f32]>,
 ) -> Result<()> {
@@ -829,11 +928,11 @@ pub(crate) fn forward_gpu_batch(
             "GPU batch {batch} exceeds MAX_GPU_TILE {MAX_GPU_TILE}"
         )));
     }
-    if start_pos + batch > st.max_seq {
+    if kv_start_pos + batch > st.max_seq {
         return Err(ForgeError::Bounds(format!(
             "GPU position {}..{} exceeds max_seq {}",
-            start_pos,
-            start_pos + batch,
+            kv_start_pos,
+            kv_start_pos + batch,
             st.max_seq
         )));
     }
@@ -932,7 +1031,20 @@ pub(crate) fn forward_gpu_batch(
                 gpu.gpu_matvec_raw(wk.buf, wk.dtype, wk.rows, wk.cols, st.d_xb, st.d_k, batch)?;
                 gpu.gpu_matvec_raw(wv.buf, wv.dtype, wv.rows, wv.cols, st.d_xb, st.d_v, batch)?;
 
-                apply_attn_core(gpu, cfg, att, gatt, st, l, start_pos, batch, q_dim, kv_dim)?;
+                apply_attn_core(
+                    gpu,
+                    cfg,
+                    att,
+                    gatt,
+                    st,
+                    l,
+                    kv_start_pos,
+                    rope_start_pos,
+                    record_importance,
+                    batch,
+                    q_dim,
+                    kv_dim,
+                )?;
 
                 gpu.gpu_matvec_raw(wo.buf, wo.dtype, wo.rows, wo.cols, st.d_attn_out, st.d_xb2, batch)?;
             }
@@ -1008,7 +1120,9 @@ fn apply_attn_core(
     gatt: &GpuAttnNorms,
     st: &GpuSessionState,
     l: usize,
-    start_pos: usize,
+    kv_start_pos: usize,
+    rope_start_pos: usize,
+    record_importance: bool,
     batch: usize,
     q_dim: usize,
     kv_dim: usize,
@@ -1036,7 +1150,7 @@ fn apply_attn_core(
             n_heads: cfg.n_heads,
             head_dim: cfg.head_dim,
             rot_dim: cfg.rot_dim,
-            pos: start_pos,
+            pos: rope_start_pos,
             freq_base: cfg.rope_freq_base,
             neox: cfg.neox_rope,
         },
@@ -1048,7 +1162,7 @@ fn apply_attn_core(
             n_heads: cfg.n_kv_heads,
             head_dim: cfg.head_dim,
             rot_dim: cfg.rot_dim,
-            pos: start_pos,
+            pos: rope_start_pos,
             freq_base: cfg.rope_freq_base,
             neox: cfg.neox_rope,
         },
@@ -1057,6 +1171,13 @@ fn apply_attn_core(
     let kv_layer = st.kv[l]
         .as_ref()
         .ok_or_else(|| ForgeError::Backend("missing GPU Q8_0 KV layer".into()))?;
+    let attn_params = GpuAttnParams {
+        n_heads: cfg.n_heads,
+        n_kv_heads: cfg.n_kv_heads,
+        head_dim: cfg.head_dim,
+        start_pos: kv_start_pos,
+        batch,
+    };
     gpu.gpu_attn_gqa_q8(
         st.d_q,
         st.d_k,
@@ -1067,14 +1188,14 @@ fn apply_attn_core(
         kv_layer.v_scale,
         att.gated_q.then_some(st.d_q_gate),
         st.d_attn_out,
-        GpuAttnParams {
-            n_heads: cfg.n_heads,
-            n_kv_heads: cfg.n_kv_heads,
-            head_dim: cfg.head_dim,
-            start_pos,
-            batch,
-        },
-    )
+        attn_params,
+    )?;
+    if record_importance
+        && let Some(imp_buf) = st.kv_imp[l]
+    {
+        gpu.gpu_kv_score_q8(st.d_q, kv_layer.k_q8, kv_layer.k_scale, imp_buf, attn_params)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

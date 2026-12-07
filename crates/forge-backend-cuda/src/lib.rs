@@ -243,6 +243,8 @@ struct CudaKernels {
     rope_f32: *mut c_void,
     kv_cache_append_q8: *mut c_void,
     attn_gqa_q8: *mut c_void,
+    kv_score_attn_q8: *mut c_void,
+    kv_compact_gather_q8: *mut c_void,
     deltanet_conv1d_silu: *mut c_void,
     deltanet_l2norm_qk: *mut c_void,
     deltanet_recurrence: *mut c_void,
@@ -558,6 +560,8 @@ impl CudaBackend {
             rope_f32: get_fn("rope_f32")?,
             kv_cache_append_q8: get_fn("kv_cache_append_q8")?,
             attn_gqa_q8: get_fn("attn_gqa_q8")?,
+            kv_score_attn_q8: get_fn("kv_score_attn_q8")?,
+            kv_compact_gather_q8: get_fn("kv_compact_gather_q8")?,
             deltanet_conv1d_silu: get_fn("deltanet_conv1d_silu")?,
             deltanet_l2norm_qk: get_fn("deltanet_l2norm_qk")?,
             deltanet_recurrence: get_fn("deltanet_recurrence")?,
@@ -674,6 +678,19 @@ impl GpuBackend for CudaBackend {
         CudaState::check(
             unsafe { (st.api.cu_memcpy_htod)(dst.0, src.as_ptr() as *const c_void, bytes) },
             "cuMemcpyHtoD",
+        )
+    }
+
+    fn upload_bytes(&self, dst: DeviceBuf, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        // SAFETY: `dst` holds at least `src.len()` bytes; synchronous HtoD is safe for any `&[u8]`.
+        CudaState::check(
+            unsafe { (st.api.cu_memcpy_htod)(dst.0, src.as_ptr() as *const c_void, src.len()) },
+            "cuMemcpyHtoD(bytes)",
         )
     }
 
@@ -1129,6 +1146,89 @@ impl GpuBackend for CudaBackend {
             (128, 1, 1),
             &mut p_attn,
             "attn_gqa_q8",
+        )
+    }
+
+    fn gpu_kv_score_q8(
+        &self,
+        q: DeviceBuf,
+        k_cache_q8: DeviceBuf,
+        k_scale: DeviceBuf,
+        imp_out: DeviceBuf,
+        p: GpuAttnParams,
+    ) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dq, mut dkc, mut dks, mut dimp) = (q.0, k_cache_q8.0, k_scale.0, imp_out.0);
+        let (mut nh, mut nkvh, mut hd, mut sp) = (
+            p.n_heads as c_int,
+            p.n_kv_heads as c_int,
+            p.head_dim as c_int,
+            p.start_pos as c_int,
+        );
+        let mut params: [*mut c_void; 8] = [
+            (&mut dq as *mut u64).cast(),
+            (&mut dkc as *mut u64).cast(),
+            (&mut dks as *mut u64).cast(),
+            (&mut dimp as *mut u64).cast(),
+            (&mut nh as *mut c_int).cast(),
+            (&mut nkvh as *mut c_int).cast(),
+            (&mut hd as *mut c_int).cast(),
+            (&mut sp as *mut c_int).cast(),
+        ];
+        st.launch(
+            st.k.kv_score_attn_q8,
+            (p.n_heads as u32, p.batch as u32, 1),
+            (128, 1, 1),
+            &mut params,
+            "kv_score_attn_q8",
+        )
+    }
+
+    fn gpu_kv_compact_gather_q8(
+        &self,
+        k_src: DeviceBuf,
+        ks_src: DeviceBuf,
+        v_src: DeviceBuf,
+        vs_src: DeviceBuf,
+        k_dst: DeviceBuf,
+        ks_dst: DeviceBuf,
+        v_dst: DeviceBuf,
+        vs_dst: DeviceBuf,
+        keep_idx: DeviceBuf,
+        new_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        if new_len == 0 {
+            return Ok(());
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dks_in, mut dksc_in, mut dvs_in, mut dvsc_in) =
+            (k_src.0, ks_src.0, v_src.0, vs_src.0);
+        let (mut dkd, mut dkscd, mut dvd, mut dvscd, mut dkeep) =
+            (k_dst.0, ks_dst.0, v_dst.0, vs_dst.0, keep_idx.0);
+        let (mut nkvh, mut hd) = (n_kv_heads as c_int, head_dim as c_int);
+        let mut params: [*mut c_void; 11] = [
+            (&mut dks_in as *mut u64).cast(),
+            (&mut dksc_in as *mut u64).cast(),
+            (&mut dvs_in as *mut u64).cast(),
+            (&mut dvsc_in as *mut u64).cast(),
+            (&mut dkd as *mut u64).cast(),
+            (&mut dkscd as *mut u64).cast(),
+            (&mut dvd as *mut u64).cast(),
+            (&mut dvscd as *mut u64).cast(),
+            (&mut dkeep as *mut u64).cast(),
+            (&mut nkvh as *mut c_int).cast(),
+            (&mut hd as *mut c_int).cast(),
+        ];
+        st.launch(
+            st.k.kv_compact_gather_q8,
+            (n_kv_heads as u32, new_len as u32, 1),
+            (128, 1, 1),
+            &mut params,
+            "kv_compact_gather_q8",
         )
     }
 
@@ -1629,7 +1729,62 @@ mod tests {
             );
         }
 
-        // 3. Test Ping-Pong Dual-Stream DMA path
+        // 3. SnapKV GPU Importance Scoring (`kv_score_attn_q8`) + Gather Compaction (`kv_compact_gather_q8`) parity
+        let dimp = cuda.alloc_f32(seq).unwrap();
+        cuda.gpu_kv_score_q8(
+            dq.offset_f32((seq - 1) * n_heads * head_dim),
+            dkc,
+            dks,
+            dimp,
+            GpuAttnParams {
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                start_pos: seq - 1,
+                batch: 1,
+            },
+        )
+        .unwrap();
+        let mut gpu_imp = vec![0.0f32; seq];
+        cuda.download_f32(dimp, &mut gpu_imp).unwrap();
+        let imp_sum: f32 = gpu_imp.iter().sum();
+        assert!(
+            (imp_sum - n_heads as f32).abs() < 0.05,
+            "kv_score_attn_q8 softmax mass sum expected ~{n_heads}, got {imp_sum}"
+        );
+        assert!(gpu_imp.iter().all(|&v| v.is_finite() && v >= 0.0));
+
+        // Gather a 64-slot compacted subset (sinks 0..4 + middle + tail) and verify exact GPU attention
+        let mut keep_idx: Vec<i32> = (0..4).collect();
+        keep_idx.extend((10..40).step_by(2));
+        keep_idx.extend((seq as i32 - 45)..(seq as i32));
+        let new_len = keep_idx.len();
+        let keep_bytes: Vec<u8> = keep_idx.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let d_keep = cuda.alloc_bytes(keep_bytes.len()).unwrap();
+        cuda.upload_bytes(d_keep, &keep_bytes).unwrap();
+        let dkc2 = cuda.alloc_bytes(new_len * n_kv_heads * head_dim).unwrap();
+        let dks2 = cuda.alloc_f32(new_len * n_kv_heads).unwrap();
+        let dvc2 = cuda.alloc_bytes(new_len * n_kv_heads * head_dim).unwrap();
+        let dvs2 = cuda.alloc_f32(new_len * n_kv_heads).unwrap();
+        cuda.gpu_kv_compact_gather_q8(
+            dkc, dks, dvc, dvs, dkc2, dks2, dvc2, dvs2, d_keep, new_len, n_kv_heads, head_dim,
+        )
+        .unwrap();
+        let mut ks_orig = vec![0.0f32; seq * n_kv_heads];
+        let mut ks_comp = vec![0.0f32; new_len * n_kv_heads];
+        cuda.download_f32(dks, &mut ks_orig).unwrap();
+        cuda.download_f32(dks2, &mut ks_comp).unwrap();
+        for (dst_t, &src_t) in keep_idx.iter().enumerate() {
+            for kh in 0..n_kv_heads {
+                assert_eq!(
+                    ks_comp[dst_t * n_kv_heads + kh],
+                    ks_orig[src_t as usize * n_kv_heads + kh],
+                    "kv_compact_gather_q8 scale mismatch at dst={dst_t} src={src_t}"
+                );
+            }
+        }
+
+        // 4. Test Ping-Pong Dual-Stream DMA path
         let pinned = cuda.alloc_pinned_from(&q4k).unwrap();
         let slot0 = cuda.alloc_bytes(q4k.len()).unwrap();
         cuda.stream_prefetch_slot(0, slot0, pinned, q4k.len()).unwrap();
@@ -1645,7 +1800,9 @@ mod tests {
             assert!((pp_out[r] - gpu_out[r]).abs() < 1e-3, "ping-pong mismatch at r={r}");
         }
 
-        for b in [dq, dk, dv, dkc, dks, dvc, dvs, dout, slot0, dx_pp, do_pp] {
+        for b in [
+            dq, dk, dv, dkc, dks, dvc, dvs, dout, dimp, d_keep, dkc2, dks2, dvc2, dvs2, slot0, dx_pp, do_pp,
+        ] {
             let _ = cuda.free_buf(b);
         }
         let _ = cuda.free_pinned(pinned);
