@@ -1,0 +1,1847 @@
+//! Modular Transformer & Hybrid SSM runtime (Llama, Qwen2, Qwen3, Qwen3.5 Gated DeltaNet, Mistral, Gemma, Phi3),
+//! KV/SSM State Cache, and Sampler. Zero heap allocations inside `forward_token()` via `ScratchArena`.
+
+mod gpu_runtime;
+
+use std::sync::Arc;
+
+use forge_backend::{ComputeBackend, RopeParams};
+use forge_core::quant::dequantize_row;
+use forge_core::{ForgeError, Result, ScratchArena};
+use forge_gguf::{GgufFile, MetadataValue, TensorHandle};
+pub use forge_tokenizer::{ChatTurn, Tokenizer};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelArch {
+    Llama,
+    Qwen2,
+    Qwen3,
+    Qwen35,
+    Gemma,
+    Phi3,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelConfig {
+    pub arch: ModelArch,
+    pub arch_name: String,
+    pub name: String,
+    pub n_layers: usize,
+    pub dim: usize,
+    pub hidden_dim: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub rot_dim: usize,
+    pub vocab_size: usize,
+    pub max_seq_len: usize,
+    pub rms_eps: f32,
+    pub rope_freq_base: f32,
+    pub neox_rope: bool,
+    pub tie_embeddings: bool,
+    // Hybrid SSM / Gated DeltaNet parameters (Qwen3.5)
+    pub ssm_conv_kernel: usize,
+    pub ssm_state_size: usize,
+    pub ssm_group_count: usize,
+    pub ssm_time_step_rank: usize,
+    pub ssm_inner_size: usize,
+}
+
+impl ModelConfig {
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
+        let arch_name = gguf
+            .get_str("general.architecture")
+            .unwrap_or("llama")
+            .to_owned();
+        let arch = match arch_name.as_str() {
+            "llama" | "mistral" => ModelArch::Llama,
+            "qwen2" | "qwen2moe" => ModelArch::Qwen2,
+            "qwen3" => ModelArch::Qwen3,
+            "qwen35" => ModelArch::Qwen35,
+            "gemma" | "gemma2" => ModelArch::Gemma,
+            "phi3" => ModelArch::Phi3,
+            other => return Err(ForgeError::UnsupportedArch(other.to_owned())),
+        };
+        let get_u = |suffix: &str| -> Result<usize> {
+            let key = format!("{arch_name}.{suffix}");
+            gguf.get_u32(&key)
+                .map(|v| v as usize)
+                .ok_or(ForgeError::Missing(key))
+        };
+        let total_blocks = get_u("block_count")?;
+        let nextn_layers = gguf
+            .get_u32(&format!("{arch_name}.nextn_predict_layers"))
+            .map(|v| v as usize)
+            .unwrap_or(0);
+        // Skip trailing MTP next-token-prediction blocks if their weights aren't standard layers
+        let mut n_layers = total_blocks.saturating_sub(nextn_layers).max(1);
+        while n_layers > 1 && !gguf.has_tensor(&format!("blk.{}.attn_norm.weight", n_layers - 1)) {
+            n_layers -= 1;
+        }
+
+        let dim = get_u("embedding_length")?;
+        let hidden_dim = get_u("feed_forward_length")?;
+        let n_heads = get_u("attention.head_count")?;
+        let n_kv_heads = gguf
+            .get_u32(&format!("{arch_name}.attention.head_count_kv"))
+            .map(|v| v as usize)
+            .unwrap_or(n_heads);
+        let head_dim = gguf
+            .get_u32(&format!("{arch_name}.attention.key_length"))
+            .map(|v| v as usize)
+            .unwrap_or(dim / n_heads);
+        let rot_dim = gguf
+            .get_u32(&format!("{arch_name}.rope.dimension_count"))
+            .map(|v| v as usize)
+            .unwrap_or(head_dim);
+        let max_seq_len = gguf
+            .get_u32(&format!("{arch_name}.context_length"))
+            .map(|v| (v as usize).min(4096))
+            .unwrap_or(2048);
+        let rms_eps = gguf
+            .get_f32(&format!("{arch_name}.attention.layer_norm_rms_epsilon"))
+            .unwrap_or(1e-5);
+        let rope_freq_base = gguf
+            .get_f32(&format!("{arch_name}.rope.freq_base"))
+            .unwrap_or(10000.0);
+
+        let embd = gguf.tensor("token_embd.weight")?;
+        let vocab_size = embd.rows();
+        let tie_embeddings = !gguf.has_tensor("output.weight");
+        let neox_rope = matches!(
+            arch,
+            ModelArch::Qwen2 | ModelArch::Qwen3 | ModelArch::Qwen35 | ModelArch::Gemma | ModelArch::Phi3
+        );
+        let name = gguf.get_str("general.name").unwrap_or("unknown").to_owned();
+
+        let ssm_conv_kernel = gguf
+            .get_u32(&format!("{arch_name}.ssm.conv_kernel"))
+            .map(|v| v as usize)
+            .unwrap_or(4);
+        let ssm_state_size = gguf
+            .get_u32(&format!("{arch_name}.ssm.state_size"))
+            .map(|v| v as usize)
+            .unwrap_or(128);
+        let ssm_group_count = gguf
+            .get_u32(&format!("{arch_name}.ssm.group_count"))
+            .map(|v| v as usize)
+            .unwrap_or(16);
+        let ssm_time_step_rank = gguf
+            .get_u32(&format!("{arch_name}.ssm.time_step_rank"))
+            .map(|v| v as usize)
+            .unwrap_or(32);
+        let ssm_inner_size = gguf
+            .get_u32(&format!("{arch_name}.ssm.inner_size"))
+            .map(|v| v as usize)
+            .unwrap_or(ssm_time_step_rank * ssm_state_size);
+
+        Ok(Self {
+            arch,
+            arch_name,
+            name,
+            n_layers,
+            dim,
+            hidden_dim,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rot_dim,
+            vocab_size,
+            max_seq_len,
+            rms_eps,
+            rope_freq_base,
+            neox_rope,
+            tie_embeddings,
+            ssm_conv_kernel,
+            ssm_state_size,
+            ssm_group_count,
+            ssm_time_step_rank,
+            ssm_inner_size,
+        })
+    }
+
+    #[inline]
+    pub fn ssm_qkv_dim(&self) -> usize {
+        self.ssm_group_count * self.ssm_state_size * 2 + self.ssm_inner_size
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StandardAttnWeights {
+    pub(crate) wq: TensorHandle,
+    pub(crate) wk: TensorHandle,
+    pub(crate) wv: TensorHandle,
+    pub(crate) wo: TensorHandle,
+    pub(crate) q_bias: Option<Vec<f32>>,
+    pub(crate) k_bias: Option<Vec<f32>>,
+    pub(crate) v_bias: Option<Vec<f32>>,
+    pub(crate) q_norm: Option<Vec<f32>>,
+    pub(crate) k_norm: Option<Vec<f32>>,
+    /// True when `wq` outputs `2 * n_heads * head_dim` (interleaved Q + output gate, as in Qwen3.5).
+    pub(crate) gated_q: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct DeltaNetWeights {
+    pub(crate) qkv_gate: TensorHandle,   // [dim, qkv_dim + inner_size]
+    pub(crate) beta_alpha: TensorHandle, // [dim, 2 * n_v_heads]
+    pub(crate) conv1d: Vec<f32>,         // [qkv_dim * conv_kernel]
+    pub(crate) ssm_a: Vec<f32>,          // [n_v_heads] (already negative -exp(A_log))
+    pub(crate) ssm_dt_bias: Vec<f32>,    // [n_v_heads]
+    pub(crate) ssm_norm: Vec<f32>,       // [state_size]
+    pub(crate) ssm_out: TensorHandle,    // [inner_size, dim]
+}
+
+#[derive(Debug)]
+pub(crate) enum LayerMixer {
+    Attention(StandardAttnWeights),
+    DeltaNet(DeltaNetWeights),
+}
+
+/// Pre-decoded 1D norm & bias vectors + pre-resolved O(1) tensor handles.
+#[derive(Debug)]
+pub(crate) struct LayerWeights {
+    pub(crate) attn_norm: Vec<f32>,
+    pub(crate) ffn_norm: Vec<f32>,
+    pub(crate) mixer: LayerMixer,
+    pub(crate) w_gate: TensorHandle,
+    pub(crate) w_up: TensorHandle,
+    pub(crate) w_down: TensorHandle,
+}
+
+#[derive(Debug, Clone)]
+struct DeltaNetState {
+    /// Rolling causal conv history of the last `conv_k - 1` tokens: `[conv_k - 1][qkv_dim]`
+    conv_hist: Vec<f32>,
+    /// Recurrent state matrix per V-head: `[n_v_heads][d_state * d_state]`
+    state: Vec<f32>,
+}
+
+#[derive(Debug)]
+pub struct KvCache {
+    pub max_seq: usize,
+    pub kv_dim: usize,
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    ssm: Vec<Option<DeltaNetState>>,
+}
+
+impl KvCache {
+    fn new_for_model(model: &TransformerModel) -> Self {
+        let cfg = &model.config;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let conv_hist_len = cfg.ssm_conv_kernel.saturating_sub(1) * qkv_dim;
+        let state_len = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
+
+        let mut k = Vec::with_capacity(cfg.n_layers);
+        let mut v = Vec::with_capacity(cfg.n_layers);
+        let mut ssm = Vec::with_capacity(cfg.n_layers);
+        for lw in &model.layers {
+            match lw.mixer {
+                LayerMixer::Attention(_) => {
+                    k.push(vec![0.0f32; cfg.max_seq_len * kv_dim]);
+                    v.push(vec![0.0f32; cfg.max_seq_len * kv_dim]);
+                    ssm.push(None);
+                }
+                LayerMixer::DeltaNet(_) => {
+                    k.push(Vec::new());
+                    v.push(Vec::new());
+                    ssm.push(Some(DeltaNetState {
+                        conv_hist: vec![0.0f32; conv_hist_len],
+                        state: vec![0.0f32; state_len],
+                    }));
+                }
+            }
+        }
+        Self {
+            max_seq: cfg.max_seq_len,
+            kv_dim,
+            k,
+            v,
+            ssm,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for layer in &mut self.k {
+            layer.fill(0.0);
+        }
+        for layer in &mut self.v {
+            layer.fill(0.0);
+        }
+        for slot in self.ssm.iter_mut().flatten() {
+            slot.conv_hist.fill(0.0);
+            slot.state.fill(0.0);
+        }
+    }
+
+    pub fn has_ssm(&self) -> bool {
+        self.ssm.iter().any(Option::is_some)
+    }
+
+    fn snapshot(&self, tokens: &[u32]) -> PrefixSnapshot {
+        let len = tokens.len().min(self.max_seq);
+        let k = self
+            .k
+            .iter()
+            .map(|layer| {
+                if layer.is_empty() {
+                    Vec::new()
+                } else {
+                    layer[..len * self.kv_dim].to_vec()
+                }
+            })
+            .collect();
+        let v = self
+            .v
+            .iter()
+            .map(|layer| {
+                if layer.is_empty() {
+                    Vec::new()
+                } else {
+                    layer[..len * self.kv_dim].to_vec()
+                }
+            })
+            .collect();
+        PrefixSnapshot {
+            tokens: tokens[..len].to_vec(),
+            k,
+            v,
+            ssm: self.ssm.clone(),
+        }
+    }
+
+    fn restore(&mut self, snap: &PrefixSnapshot) {
+        let len = snap.tokens.len().min(self.max_seq);
+        let span = len * self.kv_dim;
+        for (dst, src) in self.k.iter_mut().zip(snap.k.iter()) {
+            if !dst.is_empty() && src.len() >= span {
+                dst[..span].copy_from_slice(&src[..span]);
+            }
+        }
+        for (dst, src) in self.v.iter_mut().zip(snap.v.iter()) {
+            if !dst.is_empty() && src.len() >= span {
+                dst[..span].copy_from_slice(&src[..span]);
+            }
+        }
+        for (dst, src) in self.ssm.iter_mut().zip(snap.ssm.iter()) {
+            if let (Some(d), Some(s)) = (dst.as_mut(), src.as_ref()) {
+                d.conv_hist.copy_from_slice(&s.conv_hist);
+                d.state.copy_from_slice(&s.state);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PrefixSnapshot {
+    tokens: Vec<u32>,
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    ssm: Vec<Option<DeltaNetState>>,
+}
+
+/// Reusable per-model KV/SSM session cache enabling zero-config automatic prefix reuse
+/// across multi-turn chats (both Attention KV and Qwen3.5 DeltaNet SSM) plus a compact
+/// system-prompt checkpoint for instant reuse across new conversations or `/btw`.
+#[derive(Debug)]
+pub struct ModelSessionCache {
+    pub kv: KvCache,
+    pub arena: ScratchArena,
+    pub cached_tokens: Vec<u32>,
+    system_checkpoint: Option<PrefixSnapshot>,
+    gpu: Option<gpu_runtime::GpuSessionState>,
+    has_ssm_flag: bool,
+    pub cache_hits: u64,
+    pub tokens_reused: u64,
+}
+
+impl ModelSessionCache {
+    pub fn new(model: &TransformerModel) -> Self {
+        let has_ssm_flag = model
+            .layers
+            .iter()
+            .any(|l| matches!(l.mixer, LayerMixer::DeltaNet(_)));
+        let gpu = gpu_runtime::GpuSessionState::try_new(model);
+        let (kv, arena) = if gpu.is_some() {
+            // Avoid wasting ~300 MB of host RAM when KV/SSM state lives 100% in GPU VRAM.
+            (
+                KvCache {
+                    max_seq: model.config.max_seq_len,
+                    kv_dim: model.config.n_kv_heads * model.config.head_dim,
+                    k: Vec::new(),
+                    v: Vec::new(),
+                    ssm: Vec::new(),
+                },
+                ScratchArena::new(64),
+            )
+        } else {
+            (model.new_kv_cache(), model.new_scratch_arena())
+        };
+        Self {
+            kv,
+            arena,
+            cached_tokens: Vec::new(),
+            system_checkpoint: None,
+            gpu,
+            has_ssm_flag,
+            cache_hits: 0,
+            tokens_reused: 0,
+        }
+    }
+
+    pub fn has_ssm(&self) -> bool {
+        self.has_ssm_flag
+    }
+
+    pub fn clear(&mut self) {
+        self.kv.clear();
+        if let Some(ref mut g) = self.gpu {
+            let _ = g.clear();
+            g.system_checkpoint = None;
+        }
+        self.cached_tokens.clear();
+        self.system_checkpoint = None;
+    }
+}
+
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+#[derive(Debug, Clone)]
+pub struct SamplerConfig {
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub repeat_penalty: f32,
+    pub seed: u64,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.9,
+            repeat_penalty: 1.1,
+            seed: 42,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Sampler {
+    cfg: SamplerConfig,
+    rng_state: u64,
+}
+
+impl Sampler {
+    pub fn new(cfg: SamplerConfig) -> Self {
+        let seed = if cfg.seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { cfg.seed };
+        Self { cfg, rng_state: seed }
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    pub fn sample(&mut self, logits: &mut [f32], recent_tokens: &[u32]) -> u32 {
+        if (self.cfg.repeat_penalty - 1.0).abs() > 1e-4 {
+            for &tok in recent_tokens.iter().rev().take(64) {
+                if let Some(l) = logits.get_mut(tok as usize) {
+                    if *l > 0.0 {
+                        *l /= self.cfg.repeat_penalty;
+                    } else {
+                        *l *= self.cfg.repeat_penalty;
+                    }
+                }
+            }
+        }
+
+        if self.cfg.temperature <= 1e-5 {
+            return logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
+        }
+
+        let inv_t = 1.0 / self.cfg.temperature;
+        let mut pairs: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (i as u32, l * inv_t))
+            .collect();
+        let k = self.cfg.top_k.max(1).min(pairs.len());
+        if k < pairs.len() {
+            // O(N) partial selection instead of O(N log N) full sort (~20x faster on 248k vocab!)
+            pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+            pairs.truncate(k);
+        }
+        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+
+        let max_l = pairs[0].1;
+        let mut sum = 0.0f32;
+        for (_, p) in &mut pairs {
+            *p = (*p - max_l).exp();
+            sum += *p;
+        }
+        let inv_sum = 1.0 / sum;
+        for (_, p) in &mut pairs {
+            *p *= inv_sum;
+        }
+
+        let mut cum = 0.0f32;
+        let mut cutoff = pairs.len();
+        for (i, (_, p)) in pairs.iter().enumerate() {
+            cum += *p;
+            if cum >= self.cfg.top_p {
+                cutoff = i + 1;
+                break;
+            }
+        }
+        pairs.truncate(cutoff);
+
+        let total: f32 = pairs.iter().map(|(_, p)| *p).sum();
+        let mut r = self.next_f32() * total;
+        for (id, p) in &pairs {
+            r -= *p;
+            if r <= 0.0 {
+                return *id;
+            }
+        }
+        pairs[0].0
+    }
+}
+
+#[derive(Debug)]
+pub struct TransformerModel {
+    pub gguf: GgufFile,
+    pub config: ModelConfig,
+    pub tokenizer: Tokenizer,
+    pub backend: Arc<dyn ComputeBackend>,
+    pub(crate) layers: Vec<LayerWeights>,
+    pub(crate) output_norm: Vec<f32>,
+    pub(crate) embd_handle: TensorHandle,
+    pub(crate) out_handle: TensorHandle,
+    pub(crate) gpu_weights: Option<gpu_runtime::GpuModelWeights>,
+}
+
+fn read_tensor_f32(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
+    let tv = gguf.tensor(name)?;
+    let mut out = vec![0.0f32; tv.num_elements()];
+    dequantize_row(tv.dtype, tv.data, &mut out)?;
+    Ok(out)
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+#[inline]
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
+impl TransformerModel {
+    pub fn load_path<P: AsRef<std::path::Path>>(path: P, backend: Arc<dyn ComputeBackend>) -> Result<Self> {
+        let gguf = GgufFile::open(path)?;
+        Self::load(gguf, backend)
+    }
+
+    pub fn load(gguf: GgufFile, backend: Arc<dyn ComputeBackend>) -> Result<Self> {
+        let config = ModelConfig::from_gguf(&gguf)?;
+
+        let vocab = gguf
+            .get_str_array("tokenizer.ggml.tokens")
+            .ok_or_else(|| ForgeError::Missing("tokenizer.ggml.tokens".into()))?;
+        let model_type = gguf.get_str("tokenizer.ggml.model").unwrap_or("llama");
+        let scores = gguf.get_f32_array("tokenizer.ggml.scores");
+        let merges = gguf.get_str_array("tokenizer.ggml.merges");
+        let token_types = gguf.get_i32_array("tokenizer.ggml.token_type");
+        let bos_id = gguf.get_u32("tokenizer.ggml.bos_token_id");
+        let eos_id = gguf.get_u32("tokenizer.ggml.eos_token_id");
+        let add_bos = gguf
+            .metadata
+            .get("tokenizer.ggml.add_bos_token")
+            .and_then(|v| match v {
+                MetadataValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(model_type != "gpt2");
+        let chat_template = gguf.get_str("tokenizer.chat_template").map(str::to_owned);
+
+        let tokenizer = Tokenizer::from_gguf_metadata(
+            model_type,
+            vocab,
+            scores,
+            merges,
+            token_types,
+            bos_id,
+            eos_id,
+            add_bos,
+            chat_template,
+        )?;
+
+        let q_dim = config.n_heads * config.head_dim;
+
+        let mut layers = Vec::with_capacity(config.n_layers);
+        for l in 0..config.n_layers {
+            let mut attn_norm = read_tensor_f32(&gguf, &format!("blk.{l}.attn_norm.weight"))?;
+            let ffn_norm_name = if gguf.has_tensor(&format!("blk.{l}.ffn_norm.weight")) {
+                format!("blk.{l}.ffn_norm.weight")
+            } else {
+                format!("blk.{l}.post_attention_norm.weight")
+            };
+            let mut ffn_norm = read_tensor_f32(&gguf, &ffn_norm_name)?;
+            if config.arch == ModelArch::Gemma {
+                for v in &mut attn_norm { *v += 1.0; }
+                for v in &mut ffn_norm { *v += 1.0; }
+            }
+
+            let mixer = if gguf.has_tensor(&format!("blk.{l}.ssm_out.weight")) {
+                LayerMixer::DeltaNet(DeltaNetWeights {
+                    qkv_gate: gguf.tensor_handle(&format!("blk.{l}.attn_qkv_gate.weight"))?,
+                    beta_alpha: gguf.tensor_handle(&format!("blk.{l}.ssm_beta_alpha.weight"))?,
+                    conv1d: read_tensor_f32(&gguf, &format!("blk.{l}.ssm_conv1d.weight"))?,
+                    ssm_a: read_tensor_f32(&gguf, &format!("blk.{l}.ssm_a"))?,
+                    ssm_dt_bias: read_tensor_f32(&gguf, &format!("blk.{l}.ssm_dt.bias"))?,
+                    ssm_norm: read_tensor_f32(&gguf, &format!("blk.{l}.ssm_norm.weight"))?,
+                    ssm_out: gguf.tensor_handle(&format!("blk.{l}.ssm_out.weight"))?,
+                })
+            } else {
+                let wq = gguf.tensor_handle(&format!("blk.{l}.attn_q.weight"))?;
+                let gated_q = wq.dims[1] == q_dim * 2;
+                let q_bias = gguf
+                    .has_tensor(&format!("blk.{l}.attn_q.bias"))
+                    .then(|| read_tensor_f32(&gguf, &format!("blk.{l}.attn_q.bias")))
+                    .transpose()?;
+                let k_bias = gguf
+                    .has_tensor(&format!("blk.{l}.attn_k.bias"))
+                    .then(|| read_tensor_f32(&gguf, &format!("blk.{l}.attn_k.bias")))
+                    .transpose()?;
+                let v_bias = gguf
+                    .has_tensor(&format!("blk.{l}.attn_v.bias"))
+                    .then(|| read_tensor_f32(&gguf, &format!("blk.{l}.attn_v.bias")))
+                    .transpose()?;
+                let q_norm = gguf
+                    .has_tensor(&format!("blk.{l}.attn_q_norm.weight"))
+                    .then(|| read_tensor_f32(&gguf, &format!("blk.{l}.attn_q_norm.weight")))
+                    .transpose()?;
+                let k_norm = gguf
+                    .has_tensor(&format!("blk.{l}.attn_k_norm.weight"))
+                    .then(|| read_tensor_f32(&gguf, &format!("blk.{l}.attn_k_norm.weight")))
+                    .transpose()?;
+                LayerMixer::Attention(StandardAttnWeights {
+                    wq,
+                    wk: gguf.tensor_handle(&format!("blk.{l}.attn_k.weight"))?,
+                    wv: gguf.tensor_handle(&format!("blk.{l}.attn_v.weight"))?,
+                    wo: gguf.tensor_handle(&format!("blk.{l}.attn_output.weight"))?,
+                    q_bias,
+                    k_bias,
+                    v_bias,
+                    q_norm,
+                    k_norm,
+                    gated_q,
+                })
+            };
+
+            layers.push(LayerWeights {
+                attn_norm,
+                ffn_norm,
+                mixer,
+                w_gate: gguf.tensor_handle(&format!("blk.{l}.ffn_gate.weight"))?,
+                w_up: gguf.tensor_handle(&format!("blk.{l}.ffn_up.weight"))?,
+                w_down: gguf.tensor_handle(&format!("blk.{l}.ffn_down.weight"))?,
+            });
+        }
+
+        let mut output_norm = read_tensor_f32(&gguf, "output_norm.weight")?;
+        if config.arch == ModelArch::Gemma {
+            for v in &mut output_norm { *v += 1.0; }
+        }
+        let embd_handle = gguf.tensor_handle("token_embd.weight")?;
+        let out_handle = if config.tie_embeddings {
+            embd_handle
+        } else {
+            gguf.tensor_handle("output.weight")?
+        };
+
+        let mut model = Self {
+            gguf,
+            config,
+            tokenizer,
+            backend,
+            layers,
+            output_norm,
+            embd_handle,
+            out_handle,
+            gpu_weights: None,
+        };
+        model.gpu_weights = gpu_runtime::GpuModelWeights::try_build(&model);
+        Ok(model)
+    }
+
+    pub fn new_kv_cache(&self) -> KvCache {
+        KvCache::new_for_model(self)
+    }
+
+    pub fn new_scratch_arena(&self) -> ScratchArena {
+        let cfg = &self.config;
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let ssm_qkv = cfg.ssm_qkv_dim();
+        let ssm_total = ssm_qkv + cfg.ssm_inner_size;
+        let floats = cfg.dim * 4
+            + q_dim * 4
+            + kv_dim * 2
+            + cfg.hidden_dim * 2
+            + cfg.max_seq_len
+            + ssm_total * 2
+            + cfg.ssm_time_step_rank * 4
+            + cfg.ssm_inner_size
+            + 8192;
+        ScratchArena::new(floats * std::mem::size_of::<f32>() + 8192)
+    }
+
+    /// Zero-allocation forward pass for a single token at `pos`. Writes output logits into `logits_out`.
+    pub fn forward_token(
+        &self,
+        token_id: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        arena: &mut ScratchArena,
+        logits_out: &mut [f32],
+    ) -> Result<()> {
+        if pos >= kv.max_seq {
+            return Err(ForgeError::Bounds(format!(
+                "position {pos} exceeds max_seq {}",
+                kv.max_seq
+            )));
+        }
+        arena.reset();
+        let cfg = &self.config;
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let ssm_qkv_dim = cfg.ssm_qkv_dim();
+        let ssm_qkv_gate_dim = ssm_qkv_dim + cfg.ssm_inner_size;
+
+        let x = arena.alloc_f32(cfg.dim);
+        let xb = arena.alloc_f32(cfg.dim);
+        let xb2 = arena.alloc_f32(cfg.dim);
+        let q_buf = arena.alloc_f32(q_dim * 2);
+        let q = arena.alloc_f32(q_dim);
+        let q_gate = arena.alloc_f32(q_dim);
+        let k = arena.alloc_f32(kv_dim);
+        let v = arena.alloc_f32(kv_dim);
+        let attn_out = arena.alloc_f32(q_dim);
+        let scores = arena.alloc_f32(pos + 1);
+        let ffn_gate = arena.alloc_f32(cfg.hidden_dim);
+        let ffn_up = arena.alloc_f32(cfg.hidden_dim);
+        let ssm_qkv_gate = arena.alloc_f32(ssm_qkv_gate_dim);
+        let ssm_conv_out = arena.alloc_f32(ssm_qkv_dim);
+        let ssm_ba = arena.alloc_f32(cfg.ssm_time_step_rank * 2);
+        let ssm_out_buf = arena.alloc_f32(cfg.ssm_inner_size);
+
+        let embd = self.gguf.tensor_from_handle(&self.embd_handle);
+        self.backend.embed_lookup(&embd, token_id as usize, x)?;
+        if cfg.arch == ModelArch::Gemma {
+            let scale = (cfg.dim as f32).sqrt();
+            for val in x.iter_mut() {
+                *val *= scale;
+            }
+        }
+
+        let heads_per_kv = cfg.n_heads / cfg.n_kv_heads;
+        let inv_sqrt_hd = 1.0f32 / (cfg.head_dim as f32).sqrt();
+
+        for (l, lw) in self.layers.iter().enumerate() {
+            self.backend.rmsnorm(x, &lw.attn_norm, cfg.rms_eps, xb);
+
+            match &lw.mixer {
+                LayerMixer::Attention(att) => {
+                    let wq = self.gguf.tensor_from_handle(&att.wq);
+                    let wk = self.gguf.tensor_from_handle(&att.wk);
+                    let wv = self.gguf.tensor_from_handle(&att.wv);
+                    let wo = self.gguf.tensor_from_handle(&att.wo);
+
+                    if att.gated_q {
+                        self.backend.matvec(&wq, xb, q_buf)?;
+                        // Interleaved per head: [head_dim q, head_dim gate]
+                        for h in 0..cfg.n_heads {
+                            let src = h * cfg.head_dim * 2;
+                            let dst = h * cfg.head_dim;
+                            q[dst..dst + cfg.head_dim].copy_from_slice(&q_buf[src..src + cfg.head_dim]);
+                            q_gate[dst..dst + cfg.head_dim]
+                                .copy_from_slice(&q_buf[src + cfg.head_dim..src + cfg.head_dim * 2]);
+                        }
+                    } else {
+                        self.backend.matvec(&wq, xb, q)?;
+                    }
+                    self.backend.matvec_dual(&wk, &wv, xb, k, v)?;
+
+                    if let Some(qb) = &att.q_bias {
+                        for (a, &b) in q.iter_mut().zip(qb.iter()) { *a += b; }
+                    }
+                    if let Some(kb) = &att.k_bias {
+                        for (a, &b) in k.iter_mut().zip(kb.iter()) { *a += b; }
+                    }
+                    if let Some(vb) = &att.v_bias {
+                        for (a, &b) in v.iter_mut().zip(vb.iter()) { *a += b; }
+                    }
+
+                    // Per-head QK-Norm (Qwen3 / Qwen3.5)
+                    if let Some(qn) = &att.q_norm {
+                        for h in 0..cfg.n_heads {
+                            let sl = &mut q[h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                            let ss: f32 = sl.iter().map(|&val| val * val).sum();
+                            let inv = 1.0f32 / (ss / (cfg.head_dim as f32) + cfg.rms_eps).sqrt();
+                            for (val, &w) in sl.iter_mut().zip(qn.iter()) {
+                                *val = *val * inv * w;
+                            }
+                        }
+                    }
+                    if let Some(kn) = &att.k_norm {
+                        for kh in 0..cfg.n_kv_heads {
+                            let sl = &mut k[kh * cfg.head_dim..(kh + 1) * cfg.head_dim];
+                            let ss: f32 = sl.iter().map(|&val| val * val).sum();
+                            let inv = 1.0f32 / (ss / (cfg.head_dim as f32) + cfg.rms_eps).sqrt();
+                            for (val, &w) in sl.iter_mut().zip(kn.iter()) {
+                                *val = *val * inv * w;
+                            }
+                        }
+                    }
+
+                    self.backend.rope(
+                        q,
+                        RopeParams {
+                            n_heads: cfg.n_heads,
+                            head_dim: cfg.head_dim,
+                            rot_dim: cfg.rot_dim,
+                            pos,
+                            freq_base: cfg.rope_freq_base,
+                            neox: cfg.neox_rope,
+                        },
+                    );
+                    self.backend.rope(
+                        k,
+                        RopeParams {
+                            n_heads: cfg.n_kv_heads,
+                            head_dim: cfg.head_dim,
+                            rot_dim: cfg.rot_dim,
+                            pos,
+                            freq_base: cfg.rope_freq_base,
+                            neox: cfg.neox_rope,
+                        },
+                    );
+
+                    let cache_off = pos * kv_dim;
+                    kv.k[l][cache_off..cache_off + kv_dim].copy_from_slice(k);
+                    kv.v[l][cache_off..cache_off + kv_dim].copy_from_slice(v);
+
+                    attn_out.fill(0.0);
+                    for h in 0..cfg.n_heads {
+                        let q_head = &q[h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                        let kv_h = h / heads_per_kv;
+                        for (t, score_slot) in scores.iter_mut().enumerate() {
+                            let k_off = t * kv_dim + kv_h * cfg.head_dim;
+                            let k_head = &kv.k[l][k_off..k_off + cfg.head_dim];
+                            let mut dot = 0.0f32;
+                            for i in 0..cfg.head_dim {
+                                dot += q_head[i] * k_head[i];
+                            }
+                            *score_slot = dot * inv_sqrt_hd;
+                        }
+                        self.backend.softmax(scores);
+
+                        let out_head = &mut attn_out[h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                        for (t, &w) in scores.iter().enumerate() {
+                            let v_off = t * kv_dim + kv_h * cfg.head_dim;
+                            let v_head = &kv.v[l][v_off..v_off + cfg.head_dim];
+                            for i in 0..cfg.head_dim {
+                                out_head[i] += w * v_head[i];
+                            }
+                        }
+                    }
+
+                    if att.gated_q {
+                        for (o, &g) in attn_out.iter_mut().zip(q_gate.iter()) {
+                            *o *= sigmoid(g);
+                        }
+                    }
+
+                    self.backend.matvec(&wo, attn_out, xb2)?;
+                }
+                LayerMixer::DeltaNet(dn) => {
+                    let w_qkv_gate = self.gguf.tensor_from_handle(&dn.qkv_gate);
+                    let w_ba = self.gguf.tensor_from_handle(&dn.beta_alpha);
+                    let w_out = self.gguf.tensor_from_handle(&dn.ssm_out);
+
+                    self.backend.matvec_dual(&w_qkv_gate, &w_ba, xb, ssm_qkv_gate, ssm_ba)?;
+                    let qkv_in = &ssm_qkv_gate[..ssm_qkv_dim];
+                    let z_gate = &ssm_qkv_gate[ssm_qkv_dim..];
+
+                    let st = kv.ssm[l]
+                        .as_mut()
+                        .ok_or_else(|| ForgeError::Backend("missing DeltaNet state".into()))?;
+                    let conv_k = cfg.ssm_conv_kernel;
+                    let hist_frames = conv_k.saturating_sub(1);
+
+                    // Causal depthwise Conv1d (kernel=4) + SiLU
+                    for c in 0..ssm_qkv_dim {
+                        let w_base = c * conv_k;
+                        let mut acc = 0.0f32;
+                        for f in 0..hist_frames {
+                            acc += st.conv_hist[f * ssm_qkv_dim + c] * dn.conv1d[w_base + f];
+                        }
+                        acc += qkv_in[c] * dn.conv1d[w_base + hist_frames];
+                        ssm_conv_out[c] = silu(acc);
+                    }
+                    // Roll history window left by 1 frame and store current raw `qkv_in`
+                    if hist_frames > 0 {
+                        if hist_frames > 1 {
+                            st.conv_hist.copy_within(ssm_qkv_dim.., 0);
+                        }
+                        let last_off = (hist_frames - 1) * ssm_qkv_dim;
+                        st.conv_hist[last_off..last_off + ssm_qkv_dim].copy_from_slice(qkv_in);
+                    }
+
+                    let d_state = cfg.ssm_state_size;
+                    let n_k_heads = cfg.ssm_group_count;
+                    let n_v_heads = cfg.ssm_time_step_rank;
+                    let qk_dim = n_k_heads * d_state;
+                    let q_scale = 1.0f32 / (d_state as f32).sqrt();
+
+                    let (q_all, rest) = ssm_conv_out.split_at_mut(qk_dim);
+                    let (k_all, v_all) = rest.split_at_mut(qk_dim);
+
+                    // L2-normalize Q (with 1/sqrt(d_state) scale) and K per head
+                    for kh in 0..n_k_heads {
+                        let qh = &mut q_all[kh * d_state..(kh + 1) * d_state];
+                        let q_norm = (qh.iter().map(|&v| v * v).sum::<f32>() + cfg.rms_eps).sqrt();
+                        let q_inv = q_scale / q_norm;
+                        for val in qh.iter_mut() { *val *= q_inv; }
+
+                        let kh_sl = &mut k_all[kh * d_state..(kh + 1) * d_state];
+                        let k_norm = (kh_sl.iter().map(|&v| v * v).sum::<f32>() + cfg.rms_eps).sqrt();
+                        let k_inv = 1.0f32 / k_norm;
+                        for val in kh_sl.iter_mut() { *val *= k_inv; }
+                    }
+
+                    // Gated Delta Rule per V-head (ggml_gated_delta_net uses modulo head mapping: kh = vh % n_k_heads):
+                    // S <- g * S; delta = beta * (v - S * k); S += delta * k^T; o = S * q
+                    let s_stride = d_state * d_state;
+                    for vh in 0..n_v_heads {
+                        let kh = vh % n_k_heads;
+                        let qh = &q_all[kh * d_state..(kh + 1) * d_state];
+                        let kh_sl = &k_all[kh * d_state..(kh + 1) * d_state];
+                        let vh_sl = &v_all[vh * d_state..(vh + 1) * d_state];
+                        let z_sl = &z_gate[vh * d_state..(vh + 1) * d_state];
+                        let o_sl = &mut ssm_out_buf[vh * d_state..(vh + 1) * d_state];
+
+                        let beta = sigmoid(ssm_ba[vh]);
+                        let alpha = ssm_ba[n_v_heads + vh];
+                        let decay = (dn.ssm_a[vh] * softplus(alpha + dn.ssm_dt_bias[vh])).exp();
+                        let s_mat = &mut st.state[vh * s_stride..(vh + 1) * s_stride];
+
+                        let mut ss = 0.0f32;
+                        for row in 0..d_state {
+                            let s_row = &mut s_mat[row * d_state..(row + 1) * d_state];
+                            let mut v_pred = 0.0f32;
+                            for col in 0..d_state {
+                                let decayed = s_row[col] * decay;
+                                s_row[col] = decayed;
+                                v_pred += decayed * kh_sl[col];
+                            }
+                            let delta = (vh_sl[row] - v_pred) * beta;
+                            let mut out_val = 0.0f32;
+                            for col in 0..d_state {
+                                let updated = s_row[col] + delta * kh_sl[col];
+                                s_row[col] = updated;
+                                out_val += updated * qh[col];
+                            }
+                            o_sl[row] = out_val;
+                            ss += out_val * out_val;
+                        }
+                        // Gated RMSNorm: rmsnorm(o, ssm_norm) * silu(z_gate)
+                        let inv_rms = 1.0f32 / (ss / (d_state as f32) + cfg.rms_eps).sqrt();
+                        for row in 0..d_state {
+                            o_sl[row] = o_sl[row] * inv_rms * dn.ssm_norm[row] * silu(z_sl[row]);
+                        }
+                    }
+
+                    self.backend.matvec(&w_out, ssm_out_buf, xb2)?;
+                }
+            }
+
+            for (xi, &o) in x.iter_mut().zip(xb2.iter()) {
+                *xi += o;
+            }
+
+            // FFN block (SwiGLU / GeGLU)
+            self.backend.rmsnorm(x, &lw.ffn_norm, cfg.rms_eps, xb);
+            let w_gate = self.gguf.tensor_from_handle(&lw.w_gate);
+            let w_up = self.gguf.tensor_from_handle(&lw.w_up);
+            let w_down = self.gguf.tensor_from_handle(&lw.w_down);
+            self.backend.matvec_dual(&w_gate, &w_up, xb, ffn_gate, ffn_up)?;
+            if cfg.arch == ModelArch::Gemma {
+                self.backend.gelu_mul(ffn_gate, ffn_up);
+            } else {
+                self.backend.silu_mul(ffn_gate, ffn_up);
+            }
+            self.backend.matvec(&w_down, ffn_gate, xb2)?;
+            for (xi, &o) in x.iter_mut().zip(xb2.iter()) {
+                *xi += o;
+            }
+        }
+
+        self.backend.rmsnorm(x, &self.output_norm, cfg.rms_eps, xb);
+        let out_weight = self.gguf.tensor_from_handle(&self.out_handle);
+        self.backend.matvec(&out_weight, xb, logits_out)?;
+        Ok(())
+    }
+
+    /// Batched prompt prefill over `tokens` starting at `start_pos`.
+    /// Uses `ComputeBackend::matvec_batch` so every quantized weight matrix is read ONCE per tile,
+    /// and skips the expensive output vocabulary projection (`lm_head`) unless `logits_out` is `Some`.
+    pub fn forward_prefill_batch(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let batch = tokens.len();
+        if batch == 0 {
+            return Ok(());
+        }
+        if start_pos + batch > kv.max_seq {
+            return Err(ForgeError::Bounds(format!(
+                "prefill range {}..{} exceeds max_seq {}",
+                start_pos,
+                start_pos + batch,
+                kv.max_seq
+            )));
+        }
+
+        let cfg = &self.config;
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let ssm_qkv_dim = cfg.ssm_qkv_dim();
+        let ssm_qkv_gate_dim = ssm_qkv_dim + cfg.ssm_inner_size;
+
+        let mut x = vec![0.0f32; batch * cfg.dim];
+        let mut xb = vec![0.0f32; batch * cfg.dim];
+        let mut xb2 = vec![0.0f32; batch * cfg.dim];
+
+        let embd = self.gguf.tensor_from_handle(&self.embd_handle);
+        let gemma_scale = (cfg.dim as f32).sqrt();
+        for (t, &tok) in tokens.iter().enumerate() {
+            let row = &mut x[t * cfg.dim..(t + 1) * cfg.dim];
+            self.backend.embed_lookup(&embd, tok as usize, row)?;
+            if cfg.arch == ModelArch::Gemma {
+                for val in row.iter_mut() {
+                    *val *= gemma_scale;
+                }
+            }
+        }
+
+        let has_attn = self.layers.iter().any(|l| matches!(l.mixer, LayerMixer::Attention(_)));
+        let has_gated_q = self.layers.iter().any(|l| {
+            matches!(&l.mixer, LayerMixer::Attention(att) if att.gated_q)
+        });
+        let has_ssm = self.layers.iter().any(|l| matches!(l.mixer, LayerMixer::DeltaNet(_)));
+
+        let mut q_raw = if has_attn {
+            vec![0.0f32; batch * q_dim * if has_gated_q { 2 } else { 1 }]
+        } else {
+            Vec::new()
+        };
+        let mut q_tok = if has_attn { vec![0.0f32; q_dim] } else { Vec::new() };
+        let mut q_gate = if has_gated_q { vec![0.0f32; q_dim] } else { Vec::new() };
+        let mut k_all = if has_attn { vec![0.0f32; batch * kv_dim] } else { Vec::new() };
+        let mut v_all = if has_attn { vec![0.0f32; batch * kv_dim] } else { Vec::new() };
+        let mut attn_out = if has_attn { vec![0.0f32; batch * q_dim] } else { Vec::new() };
+        let mut scores = if has_attn { vec![0.0f32; start_pos + batch] } else { Vec::new() };
+
+        let mut ssm_qkv_gate_all = if has_ssm {
+            vec![0.0f32; batch * ssm_qkv_gate_dim]
+        } else {
+            Vec::new()
+        };
+        let mut ssm_ba_all = if has_ssm {
+            vec![0.0f32; batch * cfg.ssm_time_step_rank * 2]
+        } else {
+            Vec::new()
+        };
+        let mut ssm_conv_out = if has_ssm { vec![0.0f32; ssm_qkv_dim] } else { Vec::new() };
+        let mut ssm_out_all = if has_ssm {
+            vec![0.0f32; batch * cfg.ssm_inner_size]
+        } else {
+            Vec::new()
+        };
+
+        let mut ffn_gate = vec![0.0f32; batch * cfg.hidden_dim];
+        let mut ffn_up = vec![0.0f32; batch * cfg.hidden_dim];
+
+        let heads_per_kv = cfg.n_heads / cfg.n_kv_heads;
+        let inv_sqrt_hd = 1.0f32 / (cfg.head_dim as f32).sqrt();
+
+        for (l, lw) in self.layers.iter().enumerate() {
+            for t in 0..batch {
+                self.backend.rmsnorm(
+                    &x[t * cfg.dim..(t + 1) * cfg.dim],
+                    &lw.attn_norm,
+                    cfg.rms_eps,
+                    &mut xb[t * cfg.dim..(t + 1) * cfg.dim],
+                );
+            }
+
+            match &lw.mixer {
+                LayerMixer::Attention(att) => {
+                    let wq = self.gguf.tensor_from_handle(&att.wq);
+                    let wk = self.gguf.tensor_from_handle(&att.wk);
+                    let wv = self.gguf.tensor_from_handle(&att.wv);
+                    let wo = self.gguf.tensor_from_handle(&att.wo);
+
+                    let q_stride = if att.gated_q { q_dim * 2 } else { q_dim };
+                    self.backend
+                        .matvec_batch(&wq, &xb, &mut q_raw[..batch * q_stride], batch)?;
+                    self.backend.matvec_batch(&wk, &xb, &mut k_all, batch)?;
+                    self.backend.matvec_batch(&wv, &xb, &mut v_all, batch)?;
+
+                    for t in 0..batch {
+                        let pos = start_pos + t;
+                        if att.gated_q {
+                            let src_row = &q_raw[t * q_stride..(t + 1) * q_stride];
+                            for h in 0..cfg.n_heads {
+                                let src = h * cfg.head_dim * 2;
+                                let dst = h * cfg.head_dim;
+                                q_tok[dst..dst + cfg.head_dim]
+                                    .copy_from_slice(&src_row[src..src + cfg.head_dim]);
+                                q_gate[dst..dst + cfg.head_dim].copy_from_slice(
+                                    &src_row[src + cfg.head_dim..src + cfg.head_dim * 2],
+                                );
+                            }
+                        } else {
+                            q_tok.copy_from_slice(&q_raw[t * q_dim..(t + 1) * q_dim]);
+                        }
+                        let k_sl = &mut k_all[t * kv_dim..(t + 1) * kv_dim];
+                        let v_sl = &mut v_all[t * kv_dim..(t + 1) * kv_dim];
+
+                        if let Some(qb) = &att.q_bias {
+                            for (a, &b) in q_tok.iter_mut().zip(qb.iter()) { *a += b; }
+                        }
+                        if let Some(kb) = &att.k_bias {
+                            for (a, &b) in k_sl.iter_mut().zip(kb.iter()) { *a += b; }
+                        }
+                        if let Some(vb) = &att.v_bias {
+                            for (a, &b) in v_sl.iter_mut().zip(vb.iter()) { *a += b; }
+                        }
+
+                        if let Some(qn) = &att.q_norm {
+                            for h in 0..cfg.n_heads {
+                                let sl = &mut q_tok[h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                                let ss: f32 = sl.iter().map(|&val| val * val).sum();
+                                let inv = 1.0f32 / (ss / (cfg.head_dim as f32) + cfg.rms_eps).sqrt();
+                                for (val, &w) in sl.iter_mut().zip(qn.iter()) {
+                                    *val = *val * inv * w;
+                                }
+                            }
+                        }
+                        if let Some(kn) = &att.k_norm {
+                            for kh in 0..cfg.n_kv_heads {
+                                let sl = &mut k_sl[kh * cfg.head_dim..(kh + 1) * cfg.head_dim];
+                                let ss: f32 = sl.iter().map(|&val| val * val).sum();
+                                let inv = 1.0f32 / (ss / (cfg.head_dim as f32) + cfg.rms_eps).sqrt();
+                                for (val, &w) in sl.iter_mut().zip(kn.iter()) {
+                                    *val = *val * inv * w;
+                                }
+                            }
+                        }
+
+                        self.backend.rope(
+                            &mut q_tok,
+                            RopeParams {
+                                n_heads: cfg.n_heads,
+                                head_dim: cfg.head_dim,
+                                rot_dim: cfg.rot_dim,
+                                pos,
+                                freq_base: cfg.rope_freq_base,
+                                neox: cfg.neox_rope,
+                            },
+                        );
+                        self.backend.rope(
+                            k_sl,
+                            RopeParams {
+                                n_heads: cfg.n_kv_heads,
+                                head_dim: cfg.head_dim,
+                                rot_dim: cfg.rot_dim,
+                                pos,
+                                freq_base: cfg.rope_freq_base,
+                                neox: cfg.neox_rope,
+                            },
+                        );
+
+                        let cache_off = pos * kv_dim;
+                        kv.k[l][cache_off..cache_off + kv_dim].copy_from_slice(k_sl);
+                        kv.v[l][cache_off..cache_off + kv_dim].copy_from_slice(v_sl);
+
+                        let ao = &mut attn_out[t * q_dim..(t + 1) * q_dim];
+                        ao.fill(0.0);
+                        let sc = &mut scores[..=pos];
+                        for h in 0..cfg.n_heads {
+                            let q_head = &q_tok[h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                            let kv_h = h / heads_per_kv;
+                            for (tp, score_slot) in sc.iter_mut().enumerate() {
+                                let k_off = tp * kv_dim + kv_h * cfg.head_dim;
+                                let k_head = &kv.k[l][k_off..k_off + cfg.head_dim];
+                                let mut dot = 0.0f32;
+                                for i in 0..cfg.head_dim {
+                                    dot += q_head[i] * k_head[i];
+                                }
+                                *score_slot = dot * inv_sqrt_hd;
+                            }
+                            self.backend.softmax(sc);
+
+                            let out_head = &mut ao[h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                            for (tp, &w) in sc.iter().enumerate() {
+                                let v_off = tp * kv_dim + kv_h * cfg.head_dim;
+                                let v_head = &kv.v[l][v_off..v_off + cfg.head_dim];
+                                for i in 0..cfg.head_dim {
+                                    out_head[i] += w * v_head[i];
+                                }
+                            }
+                        }
+
+                        if att.gated_q {
+                            for (o, &g) in ao.iter_mut().zip(q_gate.iter()) {
+                                *o *= sigmoid(g);
+                            }
+                        }
+                    }
+
+                    self.backend.matvec_batch(&wo, &attn_out, &mut xb2, batch)?;
+                }
+                LayerMixer::DeltaNet(dn) => {
+                    let w_qkv_gate = self.gguf.tensor_from_handle(&dn.qkv_gate);
+                    let w_ba = self.gguf.tensor_from_handle(&dn.beta_alpha);
+                    let w_out = self.gguf.tensor_from_handle(&dn.ssm_out);
+
+                    self.backend
+                        .matvec_batch(&w_qkv_gate, &xb, &mut ssm_qkv_gate_all, batch)?;
+                    self.backend
+                        .matvec_batch(&w_ba, &xb, &mut ssm_ba_all, batch)?;
+
+                    let st = kv.ssm[l]
+                        .as_mut()
+                        .ok_or_else(|| ForgeError::Backend("missing DeltaNet state".into()))?;
+                    let conv_k = cfg.ssm_conv_kernel;
+                    let hist_frames = conv_k.saturating_sub(1);
+                    let d_state = cfg.ssm_state_size;
+                    let n_k_heads = cfg.ssm_group_count;
+                    let n_v_heads = cfg.ssm_time_step_rank;
+                    let qk_dim = n_k_heads * d_state;
+                    let q_scale = 1.0f32 / (d_state as f32).sqrt();
+                    let s_stride = d_state * d_state;
+
+                    for t in 0..batch {
+                        let qkv_gate_t = &ssm_qkv_gate_all[t * ssm_qkv_gate_dim..(t + 1) * ssm_qkv_gate_dim];
+                        let qkv_in = &qkv_gate_t[..ssm_qkv_dim];
+                        let z_gate = &qkv_gate_t[ssm_qkv_dim..];
+                        let ssm_ba = &ssm_ba_all[t * n_v_heads * 2..(t + 1) * n_v_heads * 2];
+                        let ssm_out_buf = &mut ssm_out_all[t * cfg.ssm_inner_size..(t + 1) * cfg.ssm_inner_size];
+
+                        for c in 0..ssm_qkv_dim {
+                            let w_base = c * conv_k;
+                            let mut acc = 0.0f32;
+                            for f in 0..hist_frames {
+                                acc += st.conv_hist[f * ssm_qkv_dim + c] * dn.conv1d[w_base + f];
+                            }
+                            acc += qkv_in[c] * dn.conv1d[w_base + hist_frames];
+                            ssm_conv_out[c] = silu(acc);
+                        }
+                        if hist_frames > 0 {
+                            if hist_frames > 1 {
+                                st.conv_hist.copy_within(ssm_qkv_dim.., 0);
+                            }
+                            let last_off = (hist_frames - 1) * ssm_qkv_dim;
+                            st.conv_hist[last_off..last_off + ssm_qkv_dim].copy_from_slice(qkv_in);
+                        }
+
+                        let (q_all, rest) = ssm_conv_out.split_at_mut(qk_dim);
+                        let (k_all, v_all) = rest.split_at_mut(qk_dim);
+
+                        for kh in 0..n_k_heads {
+                            let qh = &mut q_all[kh * d_state..(kh + 1) * d_state];
+                            let q_norm = (qh.iter().map(|&v| v * v).sum::<f32>() + cfg.rms_eps).sqrt();
+                            let q_inv = q_scale / q_norm;
+                            for val in qh.iter_mut() { *val *= q_inv; }
+
+                            let kh_sl = &mut k_all[kh * d_state..(kh + 1) * d_state];
+                            let k_norm = (kh_sl.iter().map(|&v| v * v).sum::<f32>() + cfg.rms_eps).sqrt();
+                            let k_inv = 1.0f32 / k_norm;
+                            for val in kh_sl.iter_mut() { *val *= k_inv; }
+                        }
+
+                        for vh in 0..n_v_heads {
+                            let kh = vh % n_k_heads;
+                            let qh = &q_all[kh * d_state..(kh + 1) * d_state];
+                            let kh_sl = &k_all[kh * d_state..(kh + 1) * d_state];
+                            let vh_sl = &v_all[vh * d_state..(vh + 1) * d_state];
+                            let z_sl = &z_gate[vh * d_state..(vh + 1) * d_state];
+                            let o_sl = &mut ssm_out_buf[vh * d_state..(vh + 1) * d_state];
+
+                            let beta = sigmoid(ssm_ba[vh]);
+                            let alpha = ssm_ba[n_v_heads + vh];
+                            let decay = (dn.ssm_a[vh] * softplus(alpha + dn.ssm_dt_bias[vh])).exp();
+                            let s_mat = &mut st.state[vh * s_stride..(vh + 1) * s_stride];
+
+                            let mut ss = 0.0f32;
+                            for row in 0..d_state {
+                                let s_row = &mut s_mat[row * d_state..(row + 1) * d_state];
+                                let mut v_pred = 0.0f32;
+                                for col in 0..d_state {
+                                    let decayed = s_row[col] * decay;
+                                    s_row[col] = decayed;
+                                    v_pred += decayed * kh_sl[col];
+                                }
+                                let delta = (vh_sl[row] - v_pred) * beta;
+                                let mut out_val = 0.0f32;
+                                for col in 0..d_state {
+                                    let updated = s_row[col] + delta * kh_sl[col];
+                                    s_row[col] = updated;
+                                    out_val += updated * qh[col];
+                                }
+                                o_sl[row] = out_val;
+                                ss += out_val * out_val;
+                            }
+                            let inv_rms = 1.0f32 / (ss / (d_state as f32) + cfg.rms_eps).sqrt();
+                            for row in 0..d_state {
+                                o_sl[row] = o_sl[row] * inv_rms * dn.ssm_norm[row] * silu(z_sl[row]);
+                            }
+                        }
+                    }
+
+                    self.backend.matvec_batch(&w_out, &ssm_out_all, &mut xb2, batch)?;
+                }
+            }
+
+            for (xi, &o) in x.iter_mut().zip(xb2.iter()) {
+                *xi += o;
+            }
+
+            // FFN block (batched GEMM across all `batch` tokens)
+            for t in 0..batch {
+                self.backend.rmsnorm(
+                    &x[t * cfg.dim..(t + 1) * cfg.dim],
+                    &lw.ffn_norm,
+                    cfg.rms_eps,
+                    &mut xb[t * cfg.dim..(t + 1) * cfg.dim],
+                );
+            }
+            let w_gate = self.gguf.tensor_from_handle(&lw.w_gate);
+            let w_up = self.gguf.tensor_from_handle(&lw.w_up);
+            let w_down = self.gguf.tensor_from_handle(&lw.w_down);
+            self.backend.matvec_batch(&w_gate, &xb, &mut ffn_gate, batch)?;
+            self.backend.matvec_batch(&w_up, &xb, &mut ffn_up, batch)?;
+            if cfg.arch == ModelArch::Gemma {
+                self.backend.gelu_mul(&mut ffn_gate, &ffn_up);
+            } else {
+                self.backend.silu_mul(&mut ffn_gate, &ffn_up);
+            }
+            self.backend.matvec_batch(&w_down, &ffn_gate, &mut xb2, batch)?;
+            for (xi, &o) in x.iter_mut().zip(xb2.iter()) {
+                *xi += o;
+            }
+        }
+
+        if let Some(logits) = logits_out {
+            let last_x = &x[(batch - 1) * cfg.dim..batch * cfg.dim];
+            let last_xb = &mut xb[..cfg.dim];
+            self.backend.rmsnorm(last_x, &self.output_norm, cfg.rms_eps, last_xb);
+            let out_weight = self.gguf.tensor_from_handle(&self.out_handle);
+            self.backend.matvec(&out_weight, last_xb, logits)?;
+        }
+        Ok(())
+    }
+
+    /// Generate up to `max_tokens`, invoking `on_token(text_piece)` for streaming output.
+    pub fn generate<F>(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        sampler_cfg: SamplerConfig,
+        on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(&str),
+    {
+        self.generate_with_progress(prompt, max_tokens, sampler_cfg, |_, _, _| {}, on_token)
+    }
+
+    /// Generate up to `max_tokens` with batched prefill, emitting both prefill progress
+    /// `(done, total, tok_s)` and streamed tokens. Uses a fresh `ModelSessionCache`.
+    pub fn generate_with_progress<P, F>(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        sampler_cfg: SamplerConfig,
+        on_prefill: P,
+        on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        P: FnMut(usize, usize, f64),
+        F: FnMut(&str),
+    {
+        let mut cache = ModelSessionCache::new(self);
+        self.generate_with_cache(prompt, None, max_tokens, sampler_cfg, &mut cache, on_prefill, on_token)
+    }
+
+    /// Generate up to `max_tokens` reusing a persistent `ModelSessionCache` (KV + DeltaNet SSM)
+    /// and batched CPU/GPU prefill. `checkpoint_prefix` (optional, e.g. system prompt text)
+    /// is snapshotted once so new conversations or `/btw` skip re-prefilling system+tools.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_cache<P, F>(
+        &self,
+        prompt: &str,
+        checkpoint_prefix: Option<&str>,
+        max_tokens: usize,
+        sampler_cfg: SamplerConfig,
+        cache: &mut ModelSessionCache,
+        mut on_prefill: P,
+        mut on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        P: FnMut(usize, usize, f64),
+        F: FnMut(&str),
+    {
+        let prompt_tokens = self.tokenizer.encode(prompt, true);
+        if prompt_tokens.is_empty() {
+            return Err(ForgeError::Tokenizer("prompt encoded to 0 tokens".into()));
+        }
+        let total_prompt = prompt_tokens.len();
+        if total_prompt > cache.kv.max_seq {
+            return Err(ForgeError::Bounds(format!(
+                "prompt length {total_prompt} exceeds max_seq {}",
+                cache.kv.max_seq
+            )));
+        }
+
+        // Fast-path: 100% GPU-resident execution (VRAM KV/SSM cache, zero intermediate PCIe syncs).
+        if cache.gpu.is_some() {
+            return self.generate_with_gpu_cache(
+                &prompt_tokens,
+                checkpoint_prefix,
+                max_tokens,
+                sampler_cfg,
+                cache,
+                on_prefill,
+                on_token,
+            );
+        }
+
+        // Determine how many prefix tokens can be safely reused from live cache or system checkpoint.
+        let max_reusable = total_prompt.saturating_sub(1);
+        let has_ssm = cache.kv.has_ssm();
+        let lcp_live = common_prefix_len(&cache.cached_tokens, &prompt_tokens);
+
+        let reuse = if !has_ssm && lcp_live > 0 {
+            lcp_live.min(max_reusable)
+        } else if has_ssm
+            && !cache.cached_tokens.is_empty()
+            && lcp_live == cache.cached_tokens.len()
+            && lcp_live <= max_reusable
+        {
+            lcp_live
+        } else if let Some(snap) = cache.system_checkpoint.clone()
+            && !snap.tokens.is_empty()
+            && snap.tokens.len() <= max_reusable
+            && prompt_tokens[..snap.tokens.len()] == snap.tokens[..]
+        {
+            cache.kv.restore(&snap);
+            snap.tokens.len()
+        } else {
+            cache.kv.clear();
+            0
+        };
+
+        if reuse > 0 {
+            cache.cache_hits += 1;
+            cache.tokens_reused += reuse as u64;
+        }
+
+        // Optional system-prompt checkpoint boundary (if caller provided a system prefix).
+        let checkpoint_len = checkpoint_prefix
+            .map(|p| self.tokenizer.encode(p, true))
+            .filter(|toks| {
+                toks.len() >= 16
+                    && toks.len() <= max_reusable
+                    && prompt_tokens[..toks.len()] == toks[..]
+            })
+            .map(|toks| toks.len());
+        let need_checkpoint = checkpoint_len.is_some_and(|cl| {
+            cl > reuse
+                && cache
+                    .system_checkpoint
+                    .as_ref()
+                    .is_none_or(|s| s.tokens != prompt_tokens[..cl])
+        });
+
+        let mut logits = vec![0.0f32; self.config.vocab_size];
+        let mut sampler = Sampler::new(sampler_cfg);
+        let mut history = prompt_tokens.clone();
+
+        const PREFILL_TILE: usize = 32;
+        let t_prefill = std::time::Instant::now();
+        on_prefill(reuse, total_prompt, 0.0);
+
+        let mut cursor = reuse;
+        while cursor < total_prompt {
+            let mut tile_end = (cursor + PREFILL_TILE).min(total_prompt);
+            if need_checkpoint
+                && let Some(cl) = checkpoint_len
+                && cursor < cl
+                && tile_end > cl
+            {
+                tile_end = cl;
+            }
+            let is_last = tile_end == total_prompt;
+            let slice = &prompt_tokens[cursor..tile_end];
+            if slice.len() == 1 && is_last {
+                self.forward_token(slice[0], cursor, &mut cache.kv, &mut cache.arena, &mut logits)?;
+            } else {
+                self.forward_prefill_batch(
+                    slice,
+                    cursor,
+                    &mut cache.kv,
+                    if is_last { Some(&mut logits) } else { None },
+                )?;
+            }
+            cursor = tile_end;
+            if need_checkpoint && checkpoint_len == Some(cursor) {
+                cache.system_checkpoint = Some(cache.kv.snapshot(&prompt_tokens[..cursor]));
+            }
+            let computed = cursor - reuse;
+            let elapsed = t_prefill.elapsed().as_secs_f64().max(0.001);
+            on_prefill(cursor, total_prompt, (computed as f64) / elapsed);
+        }
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+        let t_decode = std::time::Instant::now();
+        let mut generated_tokens = 0usize;
+        let mut full_text = String::new();
+        let mut forwarded_tokens = prompt_tokens;
+
+        for pos in (total_prompt..).take(max_tokens) {
+            let next_id = sampler.sample(&mut logits, &history);
+            if self.tokenizer.is_stop_token(next_id) {
+                break;
+            }
+            let piece = self.tokenizer.decode_token(next_id);
+            on_token(&piece);
+            full_text.push_str(&piece);
+            history.push(next_id);
+            generated_tokens += 1;
+
+            if pos >= cache.kv.max_seq {
+                break;
+            }
+            self.forward_token(next_id, pos, &mut cache.kv, &mut cache.arena, &mut logits)?;
+            forwarded_tokens.push(next_id);
+        }
+        let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        cache.cached_tokens = forwarded_tokens;
+
+        Ok(GenerationStats {
+            prompt_tokens: total_prompt,
+            cached_prompt_tokens: reuse,
+            generated_tokens,
+            prefill_ms,
+            decode_ms,
+            text: full_text,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_with_gpu_cache<P, F>(
+        &self,
+        prompt_tokens: &[u32],
+        checkpoint_prefix: Option<&str>,
+        max_tokens: usize,
+        sampler_cfg: SamplerConfig,
+        cache: &mut ModelSessionCache,
+        mut on_prefill: P,
+        mut on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        P: FnMut(usize, usize, f64),
+        F: FnMut(&str),
+    {
+        let total_prompt = prompt_tokens.len();
+        let max_reusable = total_prompt.saturating_sub(1);
+        let has_ssm = cache.has_ssm_flag;
+        let lcp_live = common_prefix_len(&cache.cached_tokens, prompt_tokens);
+
+        let gpu_st = cache
+            .gpu
+            .as_mut()
+            .ok_or_else(|| ForgeError::Backend("missing GPU session state".into()))?;
+
+        let reuse = if !has_ssm && lcp_live > 0 {
+            lcp_live.min(max_reusable)
+        } else if has_ssm
+            && !cache.cached_tokens.is_empty()
+            && lcp_live == cache.cached_tokens.len()
+            && lcp_live <= max_reusable
+        {
+            lcp_live
+        } else if let Some(ref snap) = gpu_st.system_checkpoint
+            && !snap.tokens.is_empty()
+            && snap.tokens.len() <= max_reusable
+            && prompt_tokens[..snap.tokens.len()] == snap.tokens[..]
+        {
+            gpu_st.restore_checkpoint()?
+        } else {
+            gpu_st.clear()?;
+            0
+        };
+
+        if reuse > 0 {
+            cache.cache_hits += 1;
+            cache.tokens_reused += reuse as u64;
+        }
+
+        let checkpoint_len = checkpoint_prefix
+            .map(|p| self.tokenizer.encode(p, true))
+            .filter(|toks| {
+                toks.len() >= 16
+                    && toks.len() <= max_reusable
+                    && prompt_tokens[..toks.len()] == toks[..]
+            })
+            .map(|toks| toks.len());
+        let need_checkpoint = checkpoint_len.is_some_and(|cl| {
+            cl > reuse
+                && gpu_st
+                    .system_checkpoint
+                    .as_ref()
+                    .is_none_or(|s| s.tokens != prompt_tokens[..cl])
+        });
+
+        let mut logits = vec![0.0f32; self.config.vocab_size];
+        let mut sampler = Sampler::new(sampler_cfg);
+        let mut history = prompt_tokens.to_vec();
+
+        let t_prefill = std::time::Instant::now();
+        on_prefill(reuse, total_prompt, 0.0);
+
+        let mut cursor = reuse;
+        while cursor < total_prompt {
+            let mut tile_end = (cursor + gpu_runtime::MAX_GPU_TILE).min(total_prompt);
+            if need_checkpoint
+                && let Some(cl) = checkpoint_len
+                && cursor < cl
+                && tile_end > cl
+            {
+                tile_end = cl;
+            }
+            let is_last = tile_end == total_prompt;
+            gpu_runtime::forward_gpu_batch(
+                self,
+                &prompt_tokens[cursor..tile_end],
+                cursor,
+                gpu_st,
+                if is_last { Some(&mut logits) } else { None },
+            )?;
+            cursor = tile_end;
+            if need_checkpoint && checkpoint_len == Some(cursor) {
+                gpu_st.save_checkpoint(&prompt_tokens[..cursor])?;
+            }
+            let computed = cursor - reuse;
+            let elapsed = t_prefill.elapsed().as_secs_f64().max(0.001);
+            on_prefill(cursor, total_prompt, (computed as f64) / elapsed);
+        }
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+        let t_decode = std::time::Instant::now();
+        let mut generated_tokens = 0usize;
+        let mut full_text = String::new();
+        let mut forwarded_tokens = prompt_tokens.to_vec();
+
+        for pos in (total_prompt..).take(max_tokens) {
+            let next_id = sampler.sample(&mut logits, &history);
+            if self.tokenizer.is_stop_token(next_id) {
+                break;
+            }
+            let piece = self.tokenizer.decode_token(next_id);
+            on_token(&piece);
+            full_text.push_str(&piece);
+            history.push(next_id);
+            generated_tokens += 1;
+
+            if pos >= self.config.max_seq_len {
+                break;
+            }
+            gpu_runtime::forward_gpu_batch(self, &[next_id], pos, gpu_st, Some(&mut logits))?;
+            forwarded_tokens.push(next_id);
+        }
+        let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        cache.cached_tokens = forwarded_tokens;
+
+        Ok(GenerationStats {
+            prompt_tokens: total_prompt,
+            cached_prompt_tokens: reuse,
+            generated_tokens,
+            prefill_ms,
+            decode_ms,
+            text: full_text,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerationStats {
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub text: String,
+}
+
+impl GenerationStats {
+    pub fn prefill_tok_s(&self) -> f64 {
+        let computed = self.prompt_tokens.saturating_sub(self.cached_prompt_tokens);
+        if self.prefill_ms > 0.0 {
+            (computed as f64) / (self.prefill_ms / 1000.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn decode_tok_s(&self) -> f64 {
+        if self.decode_ms > 0.0 {
+            (self.generated_tokens as f64) / (self.decode_ms / 1000.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_backend::BackendInfo;
+    use forge_core::quant::{dequantize_row, vec_dot_scalar};
+    use forge_core::TensorView;
+
+    #[derive(Debug)]
+    struct ScalarTestBackend;
+
+    impl ComputeBackend for ScalarTestBackend {
+        fn info(&self) -> BackendInfo {
+            BackendInfo { name: "test", device: "scalar".into(), simd_isa: "scalar", threads: 1 }
+        }
+        fn matvec(&self, w: &TensorView<'_>, x: &[f32], out: &mut [f32]) -> Result<()> {
+            let stride = w.row_bytes()?;
+            for (r, slot) in out.iter_mut().enumerate() {
+                *slot = vec_dot_scalar(w.dtype, &w.data[r * stride..(r + 1) * stride], x)?;
+            }
+            Ok(())
+        }
+        fn rmsnorm(&self, x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+            let ss: f32 = x.iter().map(|v| v * v).sum();
+            let inv = 1.0 / (ss / (x.len() as f32) + eps).sqrt();
+            for ((o, &xv), &wv) in out.iter_mut().zip(x.iter()).zip(w.iter()) {
+                *o = xv * inv * wv;
+            }
+        }
+        fn rope(&self, vec: &mut [f32], p: RopeParams) {
+            let half = p.rot_dim / 2;
+            for i in 0..half {
+                let freq = 1.0 / p.freq_base.powf((2 * i) as f32 / (p.rot_dim as f32));
+                let (s, c) = ((p.pos as f32) * freq).sin_cos();
+                for h in 0..p.n_heads {
+                    let b = h * p.head_dim + 2 * i;
+                    let (x0, x1) = (vec[b], vec[b + 1]);
+                    vec[b] = x0 * c - x1 * s;
+                    vec[b + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+        fn silu_mul(&self, gate: &mut [f32], up: &[f32]) {
+            for (g, &u) in gate.iter_mut().zip(up.iter()) {
+                *g = (*g / (1.0 + (-*g).exp())) * u;
+            }
+        }
+        fn gelu_mul(&self, gate: &mut [f32], up: &[f32]) {
+            self.silu_mul(gate, up);
+        }
+        fn softmax(&self, x: &mut [f32]) {
+            let m = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut s = 0.0;
+            for v in x.iter_mut() { *v = (*v - m).exp(); s += *v; }
+            for v in x.iter_mut() { *v /= s; }
+        }
+        fn embed_lookup(&self, embd: &TensorView<'_>, token_id: usize, out: &mut [f32]) -> Result<()> {
+            dequantize_row(embd.dtype, embd.row_slice(token_id)?, out)
+        }
+    }
+
+    #[test]
+    fn batched_prefill_and_prefix_cache_match_single_token() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/tiny_llama_f32.gguf");
+        if !path.exists() {
+            return;
+        }
+        let model = TransformerModel::load_path(&path, Arc::new(ScalarTestBackend)).unwrap();
+        let tokens = [1u32, 2, 3, 4, 5, 6];
+
+        // Reference: single-token forward_token
+        let mut kv_ref = model.new_kv_cache();
+        let mut arena = model.new_scratch_arena();
+        let mut logits_ref = vec![0.0f32; model.config.vocab_size];
+        for (pos, &tok) in tokens.iter().enumerate() {
+            model.forward_token(tok, pos, &mut kv_ref, &mut arena, &mut logits_ref).unwrap();
+        }
+
+        // Batched prefill
+        let mut kv_bat = model.new_kv_cache();
+        let mut logits_bat = vec![0.0f32; model.config.vocab_size];
+        model.forward_prefill_batch(&tokens, 0, &mut kv_bat, Some(&mut logits_bat)).unwrap();
+
+        for (i, (&a, &b)) in logits_ref.iter().zip(logits_bat.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-4, "logit mismatch at {i}: {a} vs {b}");
+        }
+
+        // Prefix cache reuse on second turn with shared prefix (tiny fixture vocab has "a" and "b")
+        let mut cache = ModelSessionCache::new(&model);
+        let cfg = SamplerConfig { temperature: 0.0, ..Default::default() };
+        let s1 = model.generate_with_cache("ab", None, 2, cfg.clone(), &mut cache, |_, _, _| {}, |_| {}).unwrap();
+        assert_eq!(s1.cached_prompt_tokens, 0);
+        let s2 = model.generate_with_cache("abab", None, 2, cfg, &mut cache, |_, _, _| {}, |_| {}).unwrap();
+        assert!(s2.cached_prompt_tokens > 0, "expected prefix cache hit on shared prefix");
+        assert_eq!(cache.cache_hits, 1);
+    }
+}

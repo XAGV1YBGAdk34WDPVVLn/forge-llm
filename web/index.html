@@ -1,0 +1,548 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ForgeLLM — Local Rust Inference Hub</title>
+  <style>
+    :root {
+      --bg: #0d1017; --card: #151a24; --card2: #1b2230; --border: #283142;
+      --text: #e8edf7; --muted: #93a1ba; --accent: #4f8cff; --green: #2ecc71; --red: #e74c3c; --amber: #f5b041;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    header {
+      padding: 14px 22px; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+      background: #11151e;
+    }
+    .nav { display: flex; gap: 8px; flex-wrap: wrap; }
+    .tab {
+      background: transparent; color: var(--muted); border: 1px solid var(--border);
+      border-radius: 7px; padding: 7px 14px; cursor: pointer; font-weight: 600;
+    }
+    .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .tab.has-jobs { border-color: var(--amber); color: var(--amber); }
+    .tab.active.has-jobs { color: #fff; border-color: var(--accent); }
+    .active-banner {
+      display: none; background: #141e30; border-bottom: 1px solid #294169;
+      padding: 9px 22px; font-size: 13px; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .active-banner.show { display: flex; }
+    main { max-width: 1180px; margin: 20px auto; padding: 0 18px 40px; }
+    .view { display: none; gap: 16px; }
+    .view.active { display: grid; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input, select, textarea, button {
+      background: #0b0e14; color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 8px 11px; font: inherit;
+    }
+    input, textarea, select { flex: 1; min-width: 180px; }
+    button { background: var(--accent); border-color: var(--accent); cursor: pointer; font-weight: 600; color: #fff; }
+    button.sec { background: #232b3b; border-color: var(--border); color: var(--text); }
+    button.danger { background: #3b1c20; border-color: #6b2930; color: #ff8e8e; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .pill {
+      background: #111622; border: 1px solid var(--border); color: var(--muted);
+      border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; font-weight: 500;
+    }
+    .pill.active { background: #1e3358; border-color: var(--accent); color: #fff; }
+    .source-section { margin-top: 18px; }
+    .source-header {
+      display: flex; justify-content: space-between; align-items: center;
+      border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 12px;
+    }
+    .cat-block { margin-bottom: 16px; }
+    .cat-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px; }
+    .mcard {
+      background: var(--card2); border: 1px solid var(--border); border-radius: 9px;
+      padding: 12px; display: flex; flex-direction: column; justify-content: space-between; gap: 8px;
+    }
+    .mcard-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .mname { font-weight: 600; font-size: 14px; word-break: break-word; }
+    .tag {
+      font-size: 11px; padding: 2px 7px; border-radius: 5px;
+      background: #101521; border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
+    }
+    .tag.src-huggingface { color: #ffd166; border-color: #5c4b1e; }
+    .tag.src-ollama { color: #8ecae6; border-color: #244a5e; }
+    .tag.src-llamacpp { color: #c77dff; border-color: #4b2a66; }
+    .tag.installed { color: var(--green); border-color: #1f5c3a; background: #102419; }
+    .tag.downloading { color: var(--amber); border-color: #6b4e16; background: #241b0b; }
+    .tag.failed { color: var(--red); border-color: #6b2930; background: #261013; }
+    .mdesc { font-size: 12.5px; color: var(--muted); line-height: 1.4; }
+    .mmeta { font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .job-card {
+      background: var(--card2); border: 1px solid var(--border); border-radius: 9px;
+      padding: 13px 15px; display: grid; gap: 8px;
+    }
+    .pbar-wrap {
+      width: 100%; height: 9px; background: #0a0d13; border-radius: 999px;
+      overflow: hidden; border: 1px solid var(--border);
+    }
+    .pbar-fill {
+      height: 100%; background: linear-gradient(90deg, #3b7bff, #6aa6ff);
+      transition: width 0.2s ease; width: 0%;
+    }
+    .pbar-fill.done { background: var(--green); }
+    .pbar-fill.fail { background: var(--red); }
+    pre { white-space: pre-wrap; background: #0b0e14; border: 1px solid var(--border); border-radius: 7px; padding: 12px; min-height: 150px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>ForgeLLM</strong> <span id="health" class="muted">connecting...</span></div>
+    <nav class="nav">
+      <button class="tab active" data-tab="discover">Model Explorer</button>
+      <button class="tab" data-tab="jobs" id="jobsTabBtn">Jobs (<span id="jobsCount">0</span>)</button>
+      <button class="tab" data-tab="chat">Chat Playground</button>
+      <button class="tab" data-tab="installed">Installed (<span id="instCount">0</span>)</button>
+    </nav>
+  </header>
+
+  <div id="activeBanner" class="active-banner">
+    <span id="bannerText">Downloading...</span>
+    <button id="bannerViewBtn" class="sec" style="padding:4px 10px;font-size:12px;">View Jobs</button>
+  </div>
+
+  <main>
+    <!-- TAB 1: MODEL EXPLORER -->
+    <section id="view-discover" class="view active">
+      <div class="card">
+        <div class="row" style="margin-bottom: 10px;">
+          <input id="searchBox" placeholder="Filter models by name, repo, or description...">
+          <button id="syncBtn">Sync Latest from HF &amp; Ollama</button>
+        </div>
+        <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
+          <div class="pills" id="sourcePills"></div>
+          <span id="discoverStats" class="muted">Loading catalog...</span>
+        </div>
+        <div class="pills" id="catPills"></div>
+        <div id="discoverStatus" class="muted" style="margin-top:8px;"></div>
+      </div>
+      <div id="discoverContainer"></div>
+    </section>
+
+    <!-- TAB 2: JOBS -->
+    <section id="view-jobs" class="view">
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+          <div>
+            <strong style="font-size:16px;">Background Pull Jobs</strong>
+            <span class="muted" style="margin-left:8px;">Pull multiple models concurrently</span>
+          </div>
+          <div class="row">
+            <button id="refreshJobsBtn" class="sec">Refresh</button>
+            <button id="clearJobsBtn" class="sec">Clear Finished</button>
+          </div>
+        </div>
+        <div id="jobsList" style="display:grid; gap:10px;"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: CHAT PLAYGROUND -->
+    <section id="view-chat" class="view">
+      <div class="card">
+        <div class="row" style="margin-bottom:10px;">
+          <select id="modelSelect"></select>
+          <input id="maxTokens" type="number" value="512" min="16" max="4096" style="max-width:110px;" title="Max tokens">
+          <input id="temperature" type="number" value="0.7" step="0.1" min="0" max="2" style="max-width:100px;" title="Temperature">
+          <button id="refreshBtn" class="sec">Refresh</button>
+        </div>
+        <div class="row">
+          <textarea id="prompt" rows="3" placeholder="Ask something..."></textarea>
+          <button id="sendBtn" style="align-self:stretch;">Send</button>
+        </div>
+        <pre id="output"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 4: INSTALLED MODELS -->
+    <section id="view-installed" class="view">
+      <div class="card">
+        <h3 style="margin-top:0;">Pull Custom Model Spec</h3>
+        <div class="row">
+          <input id="pullSpec" placeholder="ollama:smollm2:135m or hf:bartowski/SmolLM2-135M-Instruct-GGUF">
+          <button id="pullBtn">Pull in Background</button>
+        </div>
+        <div id="pullStatus" class="muted" style="margin-top:8px;"></div>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">Local Content-Addressed Catalog</h3>
+        <table>
+          <thead><tr><th>Model</th><th>Size</th><th>SHA-256</th><th>Action</th></tr></thead>
+          <tbody id="installedBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    const SOURCES = [
+      { id: 'all', label: 'All Sources' },
+      { id: 'huggingface', label: 'Hugging Face' },
+      { id: 'ollama', label: 'Ollama' },
+      { id: 'llama.cpp', label: 'llama.cpp / GGUF' }
+    ];
+    const CATEGORIES = [
+      'All Types', 'Chat / General', 'Coding', 'Reasoning', 'Small / Edge', 'Vision / Multimodal', 'Embeddings'
+    ];
+
+    let allDiscover = [];
+    let allJobs = [];
+    let prevActiveCount = 0;
+    let pollTimer = null;
+    let selectedSource = 'all';
+    let selectedCategory = 'All Types';
+
+    const $ = id => document.getElementById(id);
+
+    function switchTab(tabName) {
+      document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+      document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${tabName}`));
+    }
+    document.querySelectorAll('.tab').forEach(btn => { btn.onclick = () => switchTab(btn.dataset.tab); });
+    $('bannerViewBtn').onclick = () => switchTab('jobs');
+
+    function fmtMiB(bytes) { return `${(bytes / 1048576).toFixed(1)} MiB`; }
+
+    function renderFilterPills() {
+      const sp = $('sourcePills');
+      sp.innerHTML = '';
+      for (const s of SOURCES) {
+        const b = document.createElement('button');
+        b.className = `pill ${selectedSource === s.id ? 'active' : ''}`;
+        b.textContent = s.label;
+        b.onclick = () => { selectedSource = s.id; renderFilterPills(); renderDiscover(); };
+        sp.appendChild(b);
+      }
+      const cp = $('catPills');
+      cp.innerHTML = '';
+      for (const c of CATEGORIES) {
+        const b = document.createElement('button');
+        b.className = `pill ${selectedCategory === c ? 'active' : ''}`;
+        b.textContent = c;
+        b.onclick = () => { selectedCategory = c; renderFilterPills(); renderDiscover(); };
+        cp.appendChild(b);
+      }
+    }
+
+    function srcLabel(src) {
+      if (src === 'huggingface') return 'Hugging Face';
+      if (src === 'ollama') return 'Ollama Registry';
+      if (src === 'llama.cpp') return 'llama.cpp / GGUF';
+      return src;
+    }
+
+    function srcClass(src) {
+      return src === 'llama.cpp' ? 'src-llamacpp' : `src-${src}`;
+    }
+
+    async function startPullJob(spec, statusEl) {
+      const res = await fetch('/api/jobs/pull', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: spec})
+      }).then(r => r.json());
+      if (res.error) {
+        if (statusEl) statusEl.textContent = `Error: ${res.error}`;
+      } else {
+        if (statusEl) statusEl.textContent = `Queued background pull #${res.job.id} for ${spec} — track progress in Jobs.`;
+        await refreshJobs();
+        ensurePolling();
+      }
+    }
+
+    function ensurePolling() {
+      if (pollTimer) return;
+      pollTimer = setInterval(async () => {
+        const active = await refreshJobs();
+        if (active === 0) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }, 500);
+    }
+
+    async function refreshJobs() {
+      const res = await fetch('/api/jobs').then(r => r.json());
+      allJobs = res.jobs || [];
+      const active = res.active || 0;
+
+      $('jobsCount').textContent = active > 0 ? `${active} active` : `${allJobs.length}`;
+      $('jobsTabBtn').classList.toggle('has-jobs', active > 0);
+
+      const banner = $('activeBanner');
+      if (active > 0) {
+        const summary = allJobs
+          .filter(j => j.status === 'downloading')
+          .map(j => `${j.model} (${j.percent != null ? j.percent.toFixed(0) + '%' : j.phase} · ${j.speed_mb_s.toFixed(1)} MiB/s)`)
+          .join('  |  ');
+        $('bannerText').textContent = `Pulling (${active}): ${summary}`;
+        banner.classList.add('show');
+      } else {
+        banner.classList.remove('show');
+      }
+
+      renderJobs();
+      renderDiscover();
+
+      // When any active job finishes, refresh Installed & Model Explorer automatically
+      if (prevActiveCount > 0 && active < prevActiveCount) {
+        await Promise.all([refreshInstalled(), loadDiscover()]);
+      }
+      prevActiveCount = active;
+      return active;
+    }
+
+    function renderJobs() {
+      const list = $('jobsList');
+      list.innerHTML = '';
+      if (!allJobs.length) {
+        list.innerHTML = '<div class="muted">No pull jobs yet. Click Pull on any model in Model Explorer to start downloading.</div>';
+        return;
+      }
+      for (const j of allJobs) {
+        const card = document.createElement('div');
+        card.className = 'job-card';
+        const pct = j.percent != null ? j.percent : (j.status === 'completed' ? 100 : 0);
+        const fillClass = j.status === 'completed' ? 'done' : (j.status === 'failed' ? 'fail' : '');
+        const tagClass = j.status === 'completed' ? 'installed' : (j.status === 'failed' ? 'failed' : 'downloading');
+        const bytesTxt = j.total_bytes
+          ? `${fmtMiB(j.downloaded_bytes)} / ${fmtMiB(j.total_bytes)} (${pct.toFixed(1)}%)`
+          : `${fmtMiB(j.downloaded_bytes)}`;
+        card.innerHTML = `
+          <div class="row" style="justify-content:space-between;">
+            <div><strong>#${j.id} ${j.model}</strong> <span class="muted">· ${j.phase}</span></div>
+            <span class="tag ${tagClass}">${j.status}</span>
+          </div>
+          <div class="pbar-wrap"><div class="pbar-fill ${fillClass}" style="width:${pct.toFixed(1)}%"></div></div>
+          <div class="row" style="justify-content:space-between; font-size:12.5px;" class="muted">
+            <span class="muted">${bytesTxt}</span>
+            <span class="muted">${j.status === 'downloading' ? `${j.speed_mb_s.toFixed(1)} MiB/s` : (j.error ? `Error: ${j.error}` : 'Ready to run')}</span>
+          </div>
+        `;
+        list.appendChild(card);
+      }
+    }
+
+    function renderDiscover() {
+      const q = $('searchBox').value.trim().toLowerCase();
+      const filtered = allDiscover.filter(m => {
+        if (selectedSource !== 'all' && m.source !== selectedSource) return false;
+        if (selectedCategory !== 'All Types' && m.category !== selectedCategory) return false;
+        if (q && !(m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) || m.description.toLowerCase().includes(q))) return false;
+        return true;
+      });
+      $('discoverStats').textContent = `${filtered.length} of ${allDiscover.length} models (cached in SQLite WAL)`;
+
+      const activeByModel = new Map(allJobs.filter(j => j.status === 'downloading').map(j => [j.model, j]));
+      const container = $('discoverContainer');
+      container.innerHTML = '';
+      if (!filtered.length) {
+        container.innerHTML = '<div class="card muted">No models match this filter. Click "Sync Latest" or clear filters.</div>';
+        return;
+      }
+
+      const bySource = new Map();
+      for (const m of filtered) {
+        if (!bySource.has(m.source)) bySource.set(m.source, new Map());
+        const byCat = bySource.get(m.source);
+        if (!byCat.has(m.category)) byCat.set(m.category, []);
+        byCat.get(m.category).push(m);
+      }
+
+      for (const [source, byCat] of bySource.entries()) {
+        const sec = document.createElement('div');
+        sec.className = 'card source-section';
+        const totalInSrc = Array.from(byCat.values()).reduce((a, b) => a + b.length, 0);
+        sec.innerHTML = `<div class="source-header"><strong>${srcLabel(source)}</strong><span class="tag ${srcClass(source)}">${totalInSrc} models</span></div>`;
+
+        for (const [cat, models] of byCat.entries()) {
+          const cb = document.createElement('div');
+          cb.className = 'cat-block';
+          const h = document.createElement('h4');
+          h.className = 'cat-title';
+          h.textContent = `${cat} (${models.length})`;
+          cb.appendChild(h);
+
+          const grid = document.createElement('div');
+          grid.className = 'grid';
+          for (const m of models) {
+            const card = document.createElement('div');
+            card.className = 'mcard';
+            const dl = m.downloads > 0 ? `${m.downloads.toLocaleString()} dl` : 'registry';
+            card.innerHTML = `
+              <div>
+                <div class="mcard-top">
+                  <span class="mname">${m.name}</span>
+                  <span class="tag">${m.params}</span>
+                </div>
+                <div class="mdesc" style="margin-top:4px;">${m.description}</div>
+              </div>
+              <div class="mmeta">
+                <span>${dl}${m.likes ? ` · ♥ ${m.likes}` : ''}</span>
+                <span class="action-slot"></span>
+              </div>
+            `;
+            const slot = card.querySelector('.action-slot');
+            const activeJob = activeByModel.get(m.id);
+            if (activeJob) {
+              const badge = document.createElement('span');
+              badge.className = 'tag downloading';
+              badge.textContent = activeJob.percent != null ? `Pulling ${activeJob.percent.toFixed(0)}%` : 'Pulling...';
+              slot.appendChild(badge);
+            } else if (m.installed) {
+              const badge = document.createElement('span');
+              badge.className = 'tag installed';
+              badge.textContent = 'Installed ✓';
+              slot.appendChild(badge);
+            } else {
+              const btn = document.createElement('button');
+              btn.textContent = 'Pull';
+              btn.style.padding = '4px 10px';
+              btn.style.fontSize = '12px';
+              btn.onclick = () => startPullJob(m.id, $('discoverStatus'));
+              slot.appendChild(btn);
+            }
+            grid.appendChild(card);
+          }
+          cb.appendChild(grid);
+          sec.appendChild(cb);
+        }
+        container.appendChild(sec);
+      }
+    }
+
+    async function loadDiscover() {
+      const res = await fetch('/api/discover').then(r => r.json());
+      allDiscover = res.models || [];
+      renderDiscover();
+    }
+
+    async function refreshInstalled() {
+      const h = await fetch('/api/health').then(r => r.json());
+      $('health').textContent = `${h.backend} | ${h.simd_isa}`;
+      const tags = await fetch('/api/tags').then(r => r.json());
+      const models = tags.models || [];
+      $('instCount').textContent = models.length;
+
+      const sel = $('modelSelect');
+      sel.innerHTML = '';
+      const tbody = $('installedBody');
+      tbody.innerHTML = '';
+
+      if (!models.length) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No models installed — pull one in Model Explorer';
+        sel.appendChild(opt);
+        tbody.innerHTML = '<tr><td colspan="4" class="muted">No models installed yet.</td></tr>';
+        return;
+      }
+
+      for (const m of models) {
+        const opt = document.createElement('option');
+        opt.value = m.name;
+        opt.textContent = `${m.name} (${fmtMiB(m.size)})`;
+        sel.appendChild(opt);
+
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${m.name}</td><td>${fmtMiB(m.size)}</td><td class="muted">${(m.digest || '').slice(0, 12)}</td><td></td>`;
+        const del = document.createElement('button');
+        del.className = 'danger';
+        del.textContent = 'Delete';
+        del.style.padding = '4px 10px';
+        del.onclick = async () => {
+          await fetch('/api/delete', {
+            method: 'DELETE', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: m.name})
+          });
+          await Promise.all([refreshInstalled(), loadDiscover()]);
+        };
+        tr.lastElementChild.appendChild(del);
+        tbody.appendChild(tr);
+      }
+    }
+
+    $('searchBox').oninput = renderDiscover;
+    $('syncBtn').onclick = async () => {
+      $('syncBtn').disabled = true;
+      $('discoverStatus').textContent = 'Syncing latest models from Hugging Face & Ollama into SQLite...';
+      const res = await fetch('/api/discover/sync', { method: 'POST' }).then(r => r.json());
+      allDiscover = res.models || [];
+      $('discoverStatus').textContent = res.error ? `Sync error: ${res.error}` : `Synced ${res.count} models into SQLite WAL.`;
+      $('syncBtn').disabled = false;
+      renderDiscover();
+    };
+    $('refreshJobsBtn').onclick = refreshJobs;
+    $('clearJobsBtn').onclick = async () => {
+      await fetch('/api/jobs/clear', { method: 'DELETE' });
+      await refreshJobs();
+    };
+    $('refreshBtn').onclick = refreshInstalled;
+    $('pullBtn').onclick = async () => {
+      const spec = $('pullSpec').value.trim();
+      if (spec) await startPullJob(spec, $('pullStatus'));
+    };
+    $('sendBtn').onclick = async () => {
+      const model = $('modelSelect').value;
+      const content = $('prompt').value.trim();
+      if (!model || !content) return;
+      $('output').textContent = '';
+      $('sendBtn').disabled = true;
+      try {
+        const resp = await fetch('/v1/chat/completions', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            model,
+            messages: [{role: 'user', content}],
+            max_tokens: parseInt($('maxTokens').value, 10) || 512,
+            temperature: parseFloat($('temperature').value) || 0.7,
+            stream: true
+          })
+        });
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        let perf = null;
+        while (true) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, {stream: true});
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (payload === '[DONE]') continue;
+            try {
+              const obj = JSON.parse(payload);
+              if (obj.forge_perf) perf = obj.forge_perf;
+              const delta = obj.choices?.[0]?.delta?.content;
+              if (delta) $('output').textContent += delta;
+            } catch {}
+          }
+        }
+        if (perf) {
+          $('output').textContent += `\n\n[prefill: ${perf.prefill_tok_s.toFixed(1)} tok/s | decode: ${perf.decode_tok_s.toFixed(1)} tok/s]`;
+        }
+      } catch (e) {
+        $('output').textContent = `Error: ${e}`;
+      } finally {
+        $('sendBtn').disabled = false;
+      }
+    };
+
+    renderFilterPills();
+    await Promise.all([refreshInstalled(), loadDiscover()]);
+    const active = await refreshJobs();
+    if (active > 0) ensurePolling();
+  </script>
+</body>
+</html>

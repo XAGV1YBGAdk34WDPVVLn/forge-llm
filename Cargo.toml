@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/forge-core",
+    "crates/forge-gguf",
+    "crates/forge-safetensors",
+    "crates/forge-tokenizer",
+    "crates/forge-backend",
+    "crates/forge-backend-cpu",
+    "crates/forge-backend-cuda",
+    "crates/forge-backend-vulkan",
+    "crates/forge-model",
+    "crates/forge-hub",
+    "crates/forge-server",
+    "crates/forge-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+chunks_exact_to_as_chunks = "allow"
+
+[workspace.dependencies]
+# Internal crates
+forge-core = { path = "crates/forge-core" }
+forge-gguf = { path = "crates/forge-gguf" }
+forge-safetensors = { path = "crates/forge-safetensors" }
+forge-tokenizer = { path = "crates/forge-tokenizer" }
+forge-backend = { path = "crates/forge-backend" }
+forge-backend-cpu = { path = "crates/forge-backend-cpu" }
+forge-backend-cuda = { path = "crates/forge-backend-cuda" }
+forge-backend-vulkan = { path = "crates/forge-backend-vulkan" }
+forge-model = { path = "crates/forge-model" }
+forge-hub = { path = "crates/forge-hub" }
+forge-server = { path = "crates/forge-server" }
+
+# Minimal, audited external dependencies
+thiserror = "2"
+memmap2 = "0.9"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+futures-core = "0.3"
+rusqlite = { version = "0.34", features = ["bundled"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.bench]
+inherits = "release"
+debug = true
+strip = false

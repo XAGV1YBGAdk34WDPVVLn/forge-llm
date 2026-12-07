@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""ForgeLLM Local Agentic Coding & Document CLI (`forge`).
+
+Lean interactive terminal shell importing:
+- `forge_tools.py`   : Sandboxed workspace coding/document tools, colored diffs, /undo
+- `forge_context.py` : Multi-tier compaction (/shake, /compact), Aider-style /map,
+                       Claude-style pinned project rules, oh-my-pi /btw, SQLite WAL sessions
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import readline
+import shlex
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from forge_context import ContextManager, build_repo_map, load_project_rules  # noqa: E402
+from forge_tools import AGENT_TOOLS, WorkspaceTools  # noqa: E402
+
+PROJECT_DIR = TOOLS_DIR.parent
+CONTAINER_NAME = "forge-llm-ui"
+BIN_PATH = "./target/release/forge"
+HISTORY_FILE = Path.home() / ".forge_history"
+SERVER_URL = os.environ.get("FORGE_URL", "http://127.0.0.1:8205")
+
+IS_TTY = sys.stdout.isatty()
+C_BOLD = "\033[1m" if IS_TTY else ""
+C_DIM = "\033[2m" if IS_TTY else ""
+C_CYAN = "\033[36m" if IS_TTY else ""
+C_GREEN = "\033[32m" if IS_TTY else ""
+C_YELLOW = "\033[33m" if IS_TTY else ""
+C_RED = "\033[31m" if IS_TTY else ""
+C_MAGENTA = "\033[35m" if IS_TTY else ""
+C_RESET = "\033[0m" if IS_TTY else ""
+
+
+def container_running() -> bool:
+    res = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER_NAME],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0 and res.stdout.strip() == "true"
+
+
+def build_docker_cmd(forge_args: list[str], interactive: bool = True) -> list[str]:
+    use_tty = interactive and sys.stdin.isatty() and sys.stdout.isatty()
+    if container_running():
+        cmd = ["docker", "exec"]
+        if use_tty:
+            cmd.append("-it")
+        cmd.extend([CONTAINER_NAME, BIN_PATH, *forge_args])
+        return cmd
+    cmd = ["docker", "compose", "-f", str(PROJECT_DIR / "docker-compose.yml"), "run", "--rm"]
+    if not use_tty:
+        cmd.append("-T")
+    cmd.extend(["forge-dev", BIN_PATH, *forge_args])
+    return cmd
+
+
+def run_forge_docker(forge_args: list[str], interactive: bool = True) -> int:
+    return subprocess.run(build_docker_cmd(forge_args, interactive=interactive), cwd=PROJECT_DIR).returncode
+
+
+def start_web_server(quiet: bool = False) -> None:
+    if container_running():
+        if not quiet:
+            print(f"{C_GREEN}ForgeLLM server already running at http://localhost:8205{C_RESET}")
+        return
+    subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
+    res = subprocess.run(
+        [
+            "docker", "compose", "-f", str(PROJECT_DIR / "docker-compose.yml"),
+            "run", "-d", "--name", CONTAINER_NAME, "-p", "8205:8205",
+            "forge-dev", BIN_PATH, "serve", "--host", "0.0.0.0", "--port", "8205", "--web-dir", "web",
+        ],
+        cwd=PROJECT_DIR,
+        capture_output=True,
+        text=True,
+    )
+    if not quiet:
+        if res.returncode == 0:
+            print(f"{C_GREEN}Started ForgeLLM server at http://localhost:8205{C_RESET}")
+        else:
+            print(f"{C_RED}Failed to start server:{C_RESET} {res.stderr.strip()}")
+
+
+def stop_web_server() -> None:
+    subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
+    print(f"{C_YELLOW}Stopped {CONTAINER_NAME}.{C_RESET}")
+
+
+def ensure_server_running() -> bool:
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/health", timeout=1.5) as r:
+            if r.status == 200:
+                return True
+    except Exception:
+        pass
+    print(f"{C_DIM}Starting local ForgeLLM server on {SERVER_URL}...{C_RESET}")
+    start_web_server(quiet=True)
+    for _ in range(20):
+        try:
+            with urllib.request.urlopen(f"{SERVER_URL}/api/health", timeout=1.0) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.25)
+    return False
+
+
+def fetch_installed_models() -> list[dict]:
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/tags", timeout=1.5) as r:
+            return json.loads(r.read().decode()).get("models", [])
+    except Exception:
+        return []
+
+
+def print_opencode_config(active_model: str | None = None) -> None:
+    models = fetch_installed_models()
+    model_id = active_model or (models[0]["name"] if models else "ollama:qwen2.5-coder:7b")
+    cfg = {
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            "forge": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "ForgeLLM (Local)",
+                "options": {"baseURL": "http://localhost:8205/v1", "apiKey": "forge-local"},
+                "models": {model_id: {"name": model_id}},
+            }
+        },
+        "model": f"forge/{model_id}",
+    }
+    print(f"{C_BOLD}OpenCode (`opencode.json`) / OpenAI-Compatible Client Config:{C_RESET}")
+    print(json.dumps(cfg, indent=2))
+    print(f"\n{C_DIM}Also works with Aider (`--openai-api-base http://localhost:8205/v1`), Cline, Continue, and Cursor.{C_RESET}")
+
+
+def stream_chat_completion(
+    model: str,
+    messages: list[dict],
+    tools: list[dict] | None,
+    max_tokens: int,
+    temperature: float,
+) -> tuple[str, list[dict], dict, dict]:
+    payload: dict = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": True,
+    }
+    if tools:
+        payload["tools"] = tools
+
+    req = urllib.request.Request(
+        f"{SERVER_URL}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    full_text = ""
+    tool_calls: list[dict] = []
+    perf: dict = {}
+    usage: dict = {}
+    in_think = False
+
+    sys.stdout.write(f"{C_DIM}⏳ Sending request to {model}...{C_RESET}")
+    sys.stdout.flush()
+    status_shown = True
+
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                obj = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if "forge_status" in obj:
+                st = obj["forge_status"]
+                phase = st.get("phase", "")
+                if phase == "loading":
+                    sys.stdout.write(f"\r{C_DIM}⏳ Loading {model}...{' ' * 24}{C_RESET}")
+                elif phase == "prefill":
+                    done = st.get("done", 0)
+                    total = st.get("total", 0)
+                    tps = st.get("tok_s", 0.0)
+                    eta = ((total - done) / tps) if tps > 0.1 else 0.0
+                    eta_s = f" (~{eta:.0f}s left)" if eta >= 1.0 else ""
+                    sys.stdout.write(
+                        f"\r{C_DIM}⏳ Prefilling prompt: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{' ' * 12}{C_RESET}"
+                    )
+                sys.stdout.flush()
+                status_shown = True
+                continue
+            if "error" in obj:
+                if status_shown:
+                    sys.stdout.write("\r" + " " * 72 + "\r")
+                    status_shown = False
+                print(f"{C_RED}Server error: {obj['error']}{C_RESET}")
+                break
+            if "forge_perf" in obj:
+                perf = obj["forge_perf"]
+            if "usage" in obj:
+                usage = obj["usage"]
+            choices = obj.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            if delta.get("tool_calls"):
+                tool_calls.extend(delta["tool_calls"])
+            piece = delta.get("content") or ""
+            if piece:
+                if status_shown:
+                    sys.stdout.write("\r" + " " * 72 + "\r")
+                    status_shown = False
+                full_text += piece
+                if "<think>" in piece:
+                    in_think = True
+                    sys.stdout.write(f"{C_DIM}")
+                sys.stdout.write(piece)
+                if "</think>" in piece:
+                    in_think = False
+                    sys.stdout.write(f"{C_RESET}\n")
+                sys.stdout.flush()
+
+    if status_shown:
+        sys.stdout.write("\r" + " " * 72 + "\r")
+    if in_think:
+        sys.stdout.write(C_RESET)
+    print()
+    return full_text, tool_calls, perf, usage
+
+
+def print_diagnostics() -> None:
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/diagnostics", timeout=5) as r:
+            d = json.loads(r.read().decode())
+        ping_ms = (time.perf_counter() - t0) * 1000.0
+    except Exception as e:
+        print(f"{C_RED}Server unreachable at {SERVER_URL}: {e}{C_RESET}")
+        return
+    be = d.get("backend", {})
+    lm = d.get("loaded_model")
+    lp = d.get("last_perf")
+    pc = d.get("prefix_cache")
+    gpu = d.get("gpu_readiness", {})
+    print(f"{C_BOLD}ForgeLLM Diagnostics{C_RESET} ({SERVER_URL}, ping {ping_ms:.1f} ms)")
+    print(f"  Backend  : {C_CYAN}{be.get('device')}{C_RESET} | ISA: {be.get('simd_isa')} | threads={be.get('threads')}")
+    if gpu:
+        print(f"  GPU      : {C_DIM}{gpu.get('hint', 'unknown')}{C_RESET}")
+    print(f"  Catalog  : {d.get('installed_models')} installed | {d.get('active_jobs')} active pull jobs")
+    if lm:
+        print(f"  Loaded   : {C_GREEN}{lm['name']}{C_RESET} (arch={lm['arch']}, {lm['layers']}L, dim={lm['dim']}, vocab={lm['vocab']})")
+    else:
+        print(f"  Loaded   : {C_DIM}(none — will load on first prompt){C_RESET}")
+    if pc:
+        print(
+            f"  Cache    : {pc.get('cached_tokens', 0)} tok cached | "
+            f"{pc.get('cache_hits', 0)} hits | {pc.get('tokens_reused', 0)} prompt tok saved"
+        )
+    if lp:
+        cached = lp.get("cached_prompt_tokens", 0)
+        cached_s = f", cached={cached}" if cached else ""
+        print(
+            f"  Last Run : prompt={lp['prompt_tokens']} tok{cached_s} ({lp['prefill_tok_s']:.1f} tok/s, TTFT={lp['prefill_ms']:.0f} ms) | "
+            f"gen={lp['generated_tokens']} tok ({lp['decode_tok_s']:.1f} tok/s)"
+        )
+
+
+def run_benchmark(model: str, gen_tokens: int = 24) -> None:
+    print(f"{C_DIM}Running benchmark on {model} ({gen_tokens} tokens)...{C_RESET}")
+    req = urllib.request.Request(
+        f"{SERVER_URL}/api/bench",
+        data=json.dumps({"model": model, "gen_tokens": gen_tokens}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            b = json.loads(r.read().decode())
+        print(f"{C_BOLD}Benchmark Result — {b['model']} ({b['arch']}){C_RESET}")
+        print(f"  Load / TTFT : {b['load_ms']} ms load | {b['prefill_ms']} ms prefill ({b['prompt_tokens']} tok)")
+        print(f"  Prefill     : {C_CYAN}{b['prefill_tok_s']} tok/s{C_RESET}")
+        print(f"  Decode      : {C_GREEN}{b['decode_tok_s']} tok/s{C_RESET} ({b['generated_tokens']} tok in {b['decode_ms']} ms)")
+        print(f"  Bandwidth   : {b['eff_bw_gbs']} GB/s effective weight read")
+    except Exception as e:
+        print(f"{C_RED}Benchmark failed: {e}{C_RESET}")
+
+
+def short_model_label(name: str | None) -> str:
+    if not name:
+        return "no-model"
+    tail = name.split("/")[-1]
+    return tail[:22] + ("…" if len(tail) > 22 else "")
+
+
+def resolve_model_choice(arg: str, cached_models: list[dict]) -> str | None:
+    if arg.isdigit():
+        idx = int(arg) - 1
+        return cached_models[idx]["name"] if 0 <= idx < len(cached_models) else None
+    for m in cached_models:
+        if m["name"] == arg:
+            return m["name"]
+    low = arg.lower()
+    matches = [m["name"] for m in cached_models if low in m["name"].lower()]
+    return matches[0] if len(matches) == 1 else (arg if matches else None)
+
+
+def print_help() -> None:
+    print(f"""{C_BOLD}ForgeLLM Local Agent Commands:{C_RESET}
+  {C_CYAN}/mode code|ask{C_RESET}        Switch between coding/doc agent (`code`) and pure chat (`ask`)
+  {C_CYAN}/shake{C_RESET}                Zero-LLM observation masking (elide stale verbose tool outputs)
+  {C_CYAN}/compact [--llm]{C_RESET}      Compact older turns into structured CompactionEntry (fast default, or --llm)
+  {C_CYAN}/btw <question>{C_RESET}       Ask an isolated side question without polluting session context
+  {C_CYAN}/map{C_RESET}                  Print Aider-style compact structural repo map of this workspace
+  {C_CYAN}/sessions{C_RESET} | {C_CYAN}/resume <id>{C_RESET} List or resume persisted SQLite WAL sessions
+  {C_CYAN}/new{C_RESET} | {C_CYAN}/export <file>{C_RESET} Start fresh session or export full raw transcript to Markdown
+  {C_CYAN}/undo{C_RESET}                 Revert the last file write/edit made by the agent
+  {C_CYAN}/list{C_RESET} | {C_CYAN}/model <#|name>{C_RESET} List or switch active model
+  {C_CYAN}/pull <spec>{C_RESET} | {C_CYAN}/rm <#>{C_RESET} Pull from Ollama/HF or remove model
+  {C_CYAN}/diag{C_RESET} | {C_CYAN}/bench [N]{C_RESET}    Live server/backend diagnostics & speed benchmark
+  {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} Tune max_tokens (default 1024) and temperature (default 0.3)
+  {C_CYAN}/opencode{C_RESET}             Print `opencode.json` config to connect OpenCode to ForgeLLM
+  {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit""")
+
+
+def run_repl() -> int:
+    try:
+        if HISTORY_FILE.exists():
+            readline.read_history_file(HISTORY_FILE)
+    except Exception:
+        pass
+
+    workspace = Path.cwd()
+    tools_exec = WorkspaceTools(workspace)
+    ctx = ContextManager(workspace)
+    pinned_rules = load_project_rules(workspace)
+
+    ensure_server_running()
+    models = fetch_installed_models()
+    active_model: str | None = models[0]["name"] if models else None
+    mode = "code"
+    max_tokens = 1024
+    temperature = 0.3
+    custom_system: str | None = None
+
+    print(f"{C_BOLD}ForgeLLM Agent{C_RESET} {C_DIM}({workspace} | session {ctx.session_id}){C_RESET}")
+    if pinned_rules:
+        print(f"{C_DIM}Pinned project rules loaded (survives compaction).{C_RESET}")
+    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET} | Mode: {C_GREEN}{mode}{C_RESET} | Type {C_CYAN}/help{C_RESET} for commands.")
+
+    def make_system_prompt() -> str:
+        base = custom_system or (
+            f"You are Forge, a concise local coding and document agent in `{workspace}`. "
+            "Use tools to read/edit/create files, make documents, and verify changes."
+            if mode == "code"
+            else "You are Forge, a helpful, concise local AI assistant."
+        )
+        if pinned_rules:
+            base = f"{base}\n\n{pinned_rules}"
+        return base
+
+    while True:
+        label = short_model_label(active_model)
+        pct = ctx.usage_pct(make_system_prompt())
+        pct_color = C_RED if pct >= 80 else (C_YELLOW if pct >= 60 else C_DIM)
+        prompt_str = (
+            f"\n{C_BOLD}forge{C_RESET} [{C_GREEN}{mode}{C_RESET} {C_CYAN}{label}{C_RESET} "
+            f"{pct_color}ctx:{pct:.0f}%{C_RESET} {C_DIM}n={max_tokens}{C_RESET}] > "
+        )
+        try:
+            line = input(prompt_str).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+
+        if line.startswith("/"):
+            parts = shlex.split(line)
+            cmd = parts[0].lower()
+            arg = line[len(parts[0]):].strip()
+            if cmd in ("/exit", "/quit", "/q"):
+                break
+            elif cmd in ("/help", "/?"):
+                print_help()
+            elif cmd == "/mode":
+                if arg in ("code", "ask"):
+                    mode = arg
+                    print(f"Mode -> {C_GREEN}{mode}{C_RESET}")
+                else:
+                    print(f"Current mode: {mode}. Usage: /mode code | /mode ask")
+            elif cmd == "/shake":
+                pruned, saved = ctx.shake()
+                print(f"Shook {pruned} stale tool outputs (saved ~{saved} tokens, zero LLM cost).")
+            elif cmd == "/compact":
+                use_llm = "--llm" in arg
+                summarizer = None
+                if use_llm and active_model:
+                    def _llm_sum(p: str) -> str:
+                        txt, _, _, _ = stream_chat_completion(
+                            active_model, [{"role": "user", "content": p}], None, 256, 0.0
+                        )
+                        return txt
+                    summarizer = _llm_sum
+                res = ctx.compact(files_touched=tools_exec.files_touched, summarizer=summarizer)
+                print(
+                    f"Compaction ({'LLM' if use_llm else 'fast'}): {res['tokens_before']} → {res['tokens_after']} est tok "
+                    f"(saved ~{res['saved_tokens']} tok)."
+                )
+            elif cmd == "/btw":
+                if not arg or not active_model:
+                    print("Usage: /btw <side question> (runs isolated without polluting session history)")
+                else:
+                    stream_chat_completion(
+                        active_model,
+                        [{"role": "system", "content": "Answer concisely."}, {"role": "user", "content": arg}],
+                        None,
+                        max_tokens,
+                        temperature,
+                    )
+            elif cmd == "/map":
+                print(f"{C_BOLD}Workspace Repo Map:{C_RESET}\n{build_repo_map(workspace)}")
+            elif cmd == "/sessions":
+                for s in ctx.list_sessions():
+                    mark = f"{C_GREEN}*{C_RESET}" if s["id"] == ctx.session_id else " "
+                    print(f" {mark} {C_CYAN}{s['id']}{C_RESET} | msgs={s['messages']:3d} cmp={s['compactions']} | {s['title']}")
+            elif cmd == "/resume":
+                if arg and ctx.resume_session(arg):
+                    print(f"Resumed session {C_GREEN}{ctx.session_id}{C_RESET} ({len(ctx.active_messages)} active msgs).")
+                else:
+                    print("Usage: /resume <session_id> (see /sessions)")
+            elif cmd == "/export":
+                out_p = Path(arg) if arg else workspace / f"forge-session-{ctx.session_id}.md"
+                n = ctx.export_markdown(out_p)
+                print(f"Exported {n} raw messages to {out_p}")
+            elif cmd == "/new":
+                sid = ctx.new_session()
+                print(f"Started fresh session {C_GREEN}{sid}{C_RESET}")
+            elif cmd == "/undo":
+                print(tools_exec.undo_last())
+            elif cmd == "/list":
+                models = fetch_installed_models()
+                for i, m in enumerate(models, 1):
+                    mark = f"{C_GREEN}*{C_RESET}" if m["name"] == active_model else " "
+                    print(f" {mark} [{i}] {m['name']} {C_DIM}({m['size'] / 1048576:.1f} MiB){C_RESET}")
+            elif cmd == "/model":
+                models = fetch_installed_models()
+                chosen = resolve_model_choice(arg, models) if arg else None
+                if chosen:
+                    active_model = chosen
+                    print(f"Active model -> {C_GREEN}{active_model}{C_RESET}")
+                else:
+                    print(f"Active model: {active_model or 'none'}")
+            elif cmd == "/pull":
+                if arg and run_forge_docker(["pull", arg]) == 0:
+                    active_model = arg
+            elif cmd == "/rm":
+                models = fetch_installed_models()
+                target = resolve_model_choice(arg, models) if arg else None
+                if target:
+                    run_forge_docker(["rm", target])
+                    models = fetch_installed_models()
+                    if active_model == target:
+                        active_model = models[0]["name"] if models else None
+            elif cmd == "/info":
+                if active_model:
+                    run_forge_docker(["info", active_model])
+            elif cmd == "/diag":
+                print_diagnostics()
+            elif cmd == "/bench":
+                if active_model:
+                    run_benchmark(active_model, int(arg) if arg.isdigit() else 24)
+            elif cmd == "/tokens":
+                if arg.isdigit() and int(arg) > 0:
+                    max_tokens = int(arg)
+                    print(f"max_tokens = {max_tokens}")
+            elif cmd == "/temp":
+                try:
+                    temperature = float(arg)
+                    print(f"temperature = {temperature}")
+                except ValueError:
+                    pass
+            elif cmd == "/system":
+                custom_system = None if arg.lower() in ("off", "clear", "none") else (arg or custom_system)
+                print(f"System prompt: {custom_system or '(default)'}")
+            elif cmd == "/opencode":
+                print_opencode_config(active_model)
+            elif cmd in ("/web", "/serve"):
+                start_web_server()
+            elif cmd == "/stop":
+                stop_web_server()
+            else:
+                print(f"{C_RED}Unknown command '{cmd}'. Type /help.{C_RESET}")
+            continue
+
+        if not active_model:
+            print(f"{C_YELLOW}No model selected. Run /list or /pull first.{C_RESET}")
+            continue
+        if not ensure_server_running():
+            print(f"{C_RED}Could not connect to ForgeLLM server at {SERVER_URL}.{C_RESET}")
+            continue
+
+        ctx.append("user", line)
+        sys_prompt = make_system_prompt()
+
+        # Auto-compaction gate (Tier 1 shake -> Tier 2 fast structured compaction if still over budget)
+        if ctx.needs_auto_compact(sys_prompt):
+            pruned, saved = ctx.shake()
+            if ctx.needs_auto_compact(sys_prompt):
+                res = ctx.compact(files_touched=tools_exec.files_touched)
+                print(f"{C_YELLOW}[auto-compact] {res['tokens_before']} → {res['tokens_after']} est tok (full history saved in SQLite){C_RESET}")
+            elif pruned > 0:
+                print(f"{C_DIM}[auto-shake] elided {pruned} stale tool outputs (~{saved} tok saved){C_RESET}")
+
+        max_steps = 6 if mode == "code" else 1
+        for _step in range(max_steps):
+            req_messages = ctx.build_request_messages(sys_prompt)
+            tools_param = AGENT_TOOLS if mode == "code" else None
+            text, tool_calls, perf, usage = stream_chat_completion(
+                active_model, req_messages, tools_param, max_tokens, temperature
+            )
+            if usage.get("total_tokens"):
+                ctx.last_prompt_tokens = int(usage["total_tokens"])
+            if perf:
+                cached = perf.get("cached_prompt_tokens", 0)
+                cache_tag = f" | cached: {cached} tok" if cached else ""
+                print(
+                    f"{C_DIM}[prefill: {perf.get('prefill_tok_s', 0):.1f} tok/s{cache_tag} | "
+                    f"decode: {perf.get('decode_tok_s', 0):.1f} tok/s | ctx: {ctx.usage_pct(sys_prompt):.0f}%]{C_RESET}"
+                )
+
+            if not tool_calls:
+                ctx.append("assistant", text)
+                break
+
+            ctx.append("assistant", text, tool_calls=tool_calls)
+            for tc in tool_calls:
+                fn = tc.get("function", {})
+                tname = fn.get("name", "")
+                raw_args = fn.get("arguments", "{}")
+                try:
+                    targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except json.JSONDecodeError:
+                    targs = {}
+                print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
+                result = tools_exec.execute(tname, targs)
+                print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
+                ctx.append("tool", result)
+
+    try:
+        readline.write_history_file(HISTORY_FILE)
+    except Exception:
+        pass
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) == 1:
+        return run_repl()
+    cmd = sys.argv[1]
+    if cmd == "serve":
+        start_web_server()
+        return 0
+    if cmd == "stop":
+        stop_web_server()
+        return 0
+    if cmd == "status":
+        print(f"{CONTAINER_NAME}: {'running (http://localhost:8205)' if container_running() else 'stopped'}")
+        return 0
+    if cmd == "opencode-config":
+        print_opencode_config()
+        return 0
+    if cmd == "diag":
+        ensure_server_running()
+        print_diagnostics()
+        return 0
+    if cmd == "bench":
+        ensure_server_running()
+        models = fetch_installed_models()
+        target = sys.argv[2] if len(sys.argv) > 2 else (models[0]["name"] if models else None)
+        if not target:
+            print("No model installed.")
+            return 1
+        n = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 24
+        run_benchmark(target, n)
+        return 0
+    return run_forge_docker(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

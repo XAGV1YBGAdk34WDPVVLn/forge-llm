@@ -1,0 +1,20 @@
+[package]
+name = "forge-hub"
+description = "Async resumable Model Hub for Ollama OCI Registry, Hugging Face Hub, and local SQLite catalog."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-core.workspace = true
+forge-gguf.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rusqlite.workspace = true

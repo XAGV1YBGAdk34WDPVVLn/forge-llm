@@ -1,0 +1,25 @@
+# Optional GPU passthrough override for NVIDIA CUDA (nvidia-container-toolkit) + Vulkan (/dev/dri).
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile serve up -d
+#
+# Prerequisites for NVIDIA GPU users:
+#   - Host NVIDIA driver installed (nvidia-smi works)
+#   - nvidia-container-toolkit installed and configured (`sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`)
+#
+# Without this override, ForgeLLM runs automatically on optimized multi-threaded CPU SIMD
+# with batched GEMM prefill and automatic KV/SSM prefix caching (zero configuration required).
+
+services:
+  forge-server:
+    devices:
+      - /dev/dri:/dev/dri
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility

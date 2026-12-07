@@ -1,0 +1,36 @@
+[package]
+name = "forge-cli"
+description = "Unified ForgeLLM CLI binary (pull, run, serve, list, rm, info, convert, quantize, bench)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "forge"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cuda = []
+vulkan = ["dep:forge-backend-vulkan", "forge-backend-vulkan/vulkan"]
+
+[dependencies]
+forge-core.workspace = true
+forge-gguf.workspace = true
+forge-safetensors.workspace = true
+forge-tokenizer.workspace = true
+forge-backend.workspace = true
+forge-backend-cpu.workspace = true
+forge-backend-cuda.workspace = true
+forge-backend-vulkan = { workspace = true, optional = true }
+forge-model.workspace = true
+forge-hub.workspace = true
+forge-server.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

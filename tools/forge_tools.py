@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Modular, sandboxed workspace coding & document tools for ForgeLLM CLI."""
+
+from __future__ import annotations
+
+import difflib
+import html as html_lib
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+IS_TTY = sys.stdout.isatty()
+C_DIM = "\033[2m" if IS_TTY else ""
+C_CYAN = "\033[36m" if IS_TTY else ""
+C_GREEN = "\033[32m" if IS_TTY else ""
+C_YELLOW = "\033[33m" if IS_TTY else ""
+C_RED = "\033[31m" if IS_TTY else ""
+C_RESET = "\033[0m" if IS_TTY else ""
+
+SKIP_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
+
+AGENT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_dir",
+            "description": "List files and directories inside the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Relative path (default '.')"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file with line numbers.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a workspace file.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Exact search-and-replace edit in an existing workspace file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "target": {"type": "string"},
+                    "replacement": {"type": "string"},
+                },
+                "required": ["path", "target", "replacement"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep_search",
+            "description": "Search for a regex/text pattern across workspace files.",
+            "parameters": {
+                "type": "object",
+                "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a shell command in the workspace (tests, git, build).",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_document",
+            "description": "Create a formatted document ('md', 'html', or 'csv').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "title": {"type": "string"},
+                    "format": {"type": "string", "enum": ["md", "html", "csv"]},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "title", "format", "content"],
+            },
+        },
+    },
+]
+
+
+def safe_workspace_path(workspace: Path, rel: str) -> Path:
+    p = (workspace / rel).resolve()
+    ws = workspace.resolve()
+    if p != ws and ws not in p.parents:
+        raise ValueError(f"Path '{rel}' escapes workspace {ws}")
+    return p
+
+
+def show_colored_diff(path_str: str, old: str, new: str) -> None:
+    diff = list(
+        difflib.unified_diff(
+            old.splitlines(), new.splitlines(), fromfile=f"a/{path_str}", tofile=f"b/{path_str}", lineterm=""
+        )
+    )
+    if not diff:
+        return
+    for line in diff[:60]:
+        if line.startswith("+") and not line.startswith("+++"):
+            print(f"{C_GREEN}{line}{C_RESET}")
+        elif line.startswith("-") and not line.startswith("---"):
+            print(f"{C_RED}{line}{C_RESET}")
+        elif line.startswith("@@"):
+            print(f"{C_CYAN}{line}{C_RESET}")
+        else:
+            print(f"{C_DIM}{line}{C_RESET}")
+    if len(diff) > 60:
+        print(f"{C_DIM}... ({len(diff) - 60} more diff lines){C_RESET}")
+
+
+class WorkspaceTools:
+    def __init__(self, workspace: Path, auto_approve_shell: bool = False) -> None:
+        self.workspace = workspace.resolve()
+        self.auto_approve_shell = auto_approve_shell
+        self.undo_stack: list[tuple[Path, str | None]] = []
+        self.files_touched: list[str] = []
+
+    def _track_file(self, rel_path: str) -> None:
+        if rel_path not in self.files_touched:
+            self.files_touched.append(rel_path)
+
+    def undo_last(self) -> str:
+        if not self.undo_stack:
+            return "Nothing to undo."
+        path, prev = self.undo_stack.pop()
+        rel = path.relative_to(self.workspace)
+        if prev is None:
+            if path.exists():
+                path.unlink()
+            return f"Reverted: deleted newly created {rel}"
+        path.write_text(prev, encoding="utf-8")
+        return f"Reverted: restored {rel}"
+
+    def execute(self, name: str, args: dict) -> str:
+        try:
+            if name == "list_dir":
+                target = safe_workspace_path(self.workspace, args.get("path", "."))
+                if not target.is_dir():
+                    return f"Error: {target} is not a directory"
+                entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+                lines = [
+                    f"{'[dir] ' if e.is_dir() else '      '}{e.name}"
+                    for e in entries
+                    if e.name not in SKIP_DIRS
+                ]
+                return "\n".join(lines[:100]) or "(empty directory)"
+
+            if name == "read_file":
+                p = safe_workspace_path(self.workspace, args["path"])
+                if not p.is_file():
+                    return f"Error: file not found: {args['path']}"
+                self._track_file(args["path"])
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                s = max(1, int(args.get("start_line", 1)))
+                e = min(len(lines), int(args.get("end_line", s + 199)))
+                out = [f"{i}: {lines[i - 1]}" for i in range(s, e + 1)]
+                return f"File: {args['path']} (lines {s}-{e} of {len(lines)})\n" + "\n".join(out)
+
+            if name == "write_file":
+                p = safe_workspace_path(self.workspace, args["path"])
+                old = p.read_text(encoding="utf-8", errors="replace") if p.exists() else None
+                new = args["content"]
+                self.undo_stack.append((p, old))
+                self._track_file(args["path"])
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(new, encoding="utf-8")
+                show_colored_diff(args["path"], old or "", new)
+                return f"Wrote {len(new)} bytes to {args['path']}."
+
+            if name == "edit_file":
+                p = safe_workspace_path(self.workspace, args["path"])
+                if not p.is_file():
+                    return f"Error: file not found: {args['path']}"
+                old = p.read_text(encoding="utf-8")
+                target_txt = args["target"]
+                if target_txt not in old:
+                    return f"Error: target text not found in {args['path']}"
+                new = old.replace(target_txt, args["replacement"], 1)
+                self.undo_stack.append((p, old))
+                self._track_file(args["path"])
+                p.write_text(new, encoding="utf-8")
+                show_colored_diff(args["path"], old, new)
+                return f"Edited {args['path']} successfully."
+
+            if name == "grep_search":
+                base = safe_workspace_path(self.workspace, args.get("path", "."))
+                rx = re.compile(args["pattern"], re.IGNORECASE)
+                hits = []
+                for root, dirs, files in os.walk(base):
+                    dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+                    for fn in sorted(files):
+                        fp = Path(root) / fn
+                        try:
+                            for idx, ln in enumerate(fp.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                                if rx.search(ln):
+                                    hits.append(f"{fp.relative_to(self.workspace)}:{idx}: {ln.strip()[:120]}")
+                                    if len(hits) >= 40:
+                                        return "\n".join(hits)
+                        except Exception:
+                            continue
+                return "\n".join(hits) or "No matches found."
+
+            if name == "create_document":
+                p = safe_workspace_path(self.workspace, args["path"])
+                fmt = args.get("format", "md").lower()
+                title = args.get("title", "Document")
+                body = args.get("content", "")
+                old = p.read_text(encoding="utf-8", errors="replace") if p.exists() else None
+                if fmt == "html":
+                    doc = (
+                        f"<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+                        f"<title>{html_lib.escape(title)}</title>"
+                        f"<style>body{{font-family:system-ui,sans-serif;max-width:860px;margin:40px auto;padding:0 20px;line-height:1.6;color:#1e293b;}}"
+                        f"pre{{background:#f1f5f9;padding:12px;border-radius:6px;overflow:auto;}}</style>"
+                        f"</head><body><h1>{html_lib.escape(title)}</h1>\n{body}\n</body></html>\n"
+                    )
+                elif fmt == "md":
+                    doc = body if body.lstrip().startswith("#") else f"# {title}\n\n{body}\n"
+                else:
+                    doc = body
+                self.undo_stack.append((p, old))
+                self._track_file(args["path"])
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(doc, encoding="utf-8")
+                return f"Created {fmt.upper()} document at {args['path']} ({len(doc)} bytes)."
+
+            if name == "run_command":
+                cmd = args["command"]
+                if not self.auto_approve_shell:
+                    if sys.stdin.isatty():
+                        ans = input(f"{C_YELLOW}Allow shell command `{cmd}`? [y]es / [n]o / [a]lways: {C_RESET}").strip().lower()
+                        if ans == "a":
+                            self.auto_approve_shell = True
+                        elif ans != "y":
+                            return "Command cancelled by user."
+                    else:
+                        return "Command requires interactive approval."
+                res = subprocess.run(cmd, shell=True, cwd=self.workspace, capture_output=True, text=True, timeout=60)
+                out = (res.stdout + ("\nSTDERR:\n" + res.stderr if res.stderr else "")).strip()
+                return f"Exit code: {res.returncode}\n{out[:4000]}"
+
+            return f"Unknown tool: {name}"
+        except Exception as e:
+            return f"Tool error ({name}): {e}"

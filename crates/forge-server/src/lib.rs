@@ -1,0 +1,973 @@
+//! Axum async server on :8205 implementing OpenAI /v1/* (with SSE streaming & tool_calls),
+//! Ollama /api/*, concurrent Pull Jobs, Discovery Catalog, and local zero-CDN Web UI.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Json};
+use axum::routing::{delete, get, post};
+use axum::Router;
+use forge_backend::ComputeBackend;
+use forge_hub::ModelHub;
+use forge_model::{ChatTurn, ModelSessionCache, SamplerConfig, TransformerModel};
+use futures_core::Stream;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PullJob {
+    pub id: u64,
+    pub model: String,
+    pub status: String, // "downloading" | "completed" | "failed"
+    pub phase: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<f64>,
+    pub speed_mb_s: f64,
+    pub error: Option<String>,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LastPerf {
+    pub model: String,
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub prefill_tok_s: f64,
+    pub decode_tok_s: f64,
+    pub timestamp: u64,
+}
+
+#[derive(Debug)]
+pub struct LoadedModel {
+    pub name: String,
+    pub model: Arc<TransformerModel>,
+    pub cache: Arc<Mutex<ModelSessionCache>>,
+}
+
+#[derive(Debug)]
+pub struct AppState {
+    pub hub: ModelHub,
+    pub backend: Arc<dyn ComputeBackend>,
+    pub web_dir: PathBuf,
+    pub loaded: Mutex<Option<LoadedModel>>,
+    pub jobs: Mutex<Vec<PullJob>>,
+    pub next_job_id: AtomicU64,
+    pub last_perf: Mutex<Option<LastPerf>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    role: String,
+    #[serde(default)]
+    content: serde_json::Value,
+    #[serde(default)]
+    tool_calls: Option<Vec<serde_json::Value>>,
+}
+
+impl ChatMessage {
+    fn text_content(&self) -> String {
+        match &self.content {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            serde_json::Value::Null => {
+                if let Some(tcs) = &self.tool_calls {
+                    tcs.iter()
+                        .map(|tc| format!("<tool_call>\n{}\n</tool_call>", tc))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    String::new()
+                }
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiChatReq {
+    model: String,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaGenerateReq {
+    model: String,
+    prompt: String,
+    #[serde(default)]
+    options: Option<OllamaOptions>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChatReq {
+    model: String,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    options: Option<OllamaOptions>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaOptions {
+    #[serde(default)]
+    num_predict: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullReq {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscoverQuery {
+    source: Option<String>,
+    category: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BenchReq {
+    model: String,
+    #[serde(default)]
+    gen_tokens: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct HealthResp {
+    status: &'static str,
+    backend: String,
+    simd_isa: &'static str,
+}
+
+struct MpscSseStream {
+    rx: mpsc::Receiver<Result<Event, Infallible>>,
+}
+
+impl Stream for MpscSseStream {
+    type Item = Result<Event, Infallible>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn get_or_load_model(
+    state: &Arc<AppState>,
+    model_name: &str,
+) -> Result<(Arc<TransformerModel>, Arc<Mutex<ModelSessionCache>>), String> {
+    {
+        let guard = state.loaded.lock().map_err(|e| e.to_string())?;
+        if let Some(ref loaded) = *guard
+            && loaded.name == model_name
+        {
+            return Ok((Arc::clone(&loaded.model), Arc::clone(&loaded.cache)));
+        }
+    }
+    let path = state.hub.resolve(model_name).map_err(|e| e.to_string())?;
+    let model = Arc::new(
+        TransformerModel::load_path(&path, Arc::clone(&state.backend)).map_err(|e| e.to_string())?,
+    );
+    let cache = Arc::new(Mutex::new(ModelSessionCache::new(&model)));
+    let mut guard = state.loaded.lock().map_err(|e| e.to_string())?;
+    *guard = Some(LoadedModel {
+        name: model_name.to_owned(),
+        model: Arc::clone(&model),
+        cache: Arc::clone(&cache),
+    });
+    Ok((model, cache))
+}
+
+fn system_checkpoint_prefix(
+    tokenizer: &forge_model::Tokenizer,
+    turns: &[ChatTurn],
+) -> Option<String> {
+    let first = turns.first()?;
+    if first.role != "system" || first.content.is_empty() {
+        return None;
+    }
+    let full = tokenizer.format_messages(&turns[..1]);
+    let trimmed = full
+        .strip_suffix("<|im_start|>assistant\n")
+        .or_else(|| full.strip_suffix("<|start_header_id|>assistant<|end_header_id|>\n\n"))
+        .or_else(|| full.strip_suffix("assistant:"))
+        .unwrap_or(&full);
+    Some(trimmed.to_owned())
+}
+
+fn build_turns(messages: &[ChatMessage], tools: Option<&[serde_json::Value]>) -> Vec<ChatTurn> {
+    let mut turns: Vec<ChatTurn> = Vec::with_capacity(messages.len() + 1);
+    let tools_block = tools.filter(|t| !t.is_empty()).map(|t_list| {
+        // Compact single-line tool signatures (~4x fewer prompt tokens than pretty-printed JSON!)
+        let mut lines = Vec::with_capacity(t_list.len());
+        for t in t_list {
+            let f = t.get("function").unwrap_or(t);
+            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+            let desc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let props = f
+                .get("parameters")
+                .and_then(|p| p.get("properties"))
+                .and_then(|p| p.as_object())
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            lines.push(format!("- {name}({props}): {desc}"));
+        }
+        format!(
+            "\n\nTools:\n{}\nCall tools with: <tool_call>{{\"name\":\"...\",\"arguments\":{{...}}}}</tool_call>",
+            lines.join("\n")
+        )
+    });
+
+    let mut injected_tools = false;
+    for m in messages {
+        let mut content = m.text_content();
+        if m.role == "system"
+            && let Some(ref tb) = tools_block
+        {
+            content.push_str(tb);
+            injected_tools = true;
+        }
+        turns.push(ChatTurn {
+            role: m.role.clone(),
+            content,
+        });
+    }
+    if let Some(tb) = tools_block
+        && !injected_tools
+    {
+        turns.insert(
+            0,
+            ChatTurn {
+                role: "system".into(),
+                content: format!("You are a helpful AI assistant.{tb}"),
+            },
+        );
+    }
+    turns
+}
+
+/// Extract `<tool_call>{...}</tool_call>` blocks into OpenAI-compatible `tool_calls` JSON array.
+fn extract_tool_calls(text: &str) -> (String, Vec<serde_json::Value>) {
+    let mut calls = Vec::new();
+    let mut remaining = text;
+    let mut cleaned = String::new();
+    let mut idx = 0usize;
+
+    while let Some(start) = remaining.find("<tool_call>") {
+        cleaned.push_str(&remaining[..start]);
+        let after = &remaining[start + "<tool_call>".len()..];
+        let Some(end) = after.find("</tool_call>") else {
+            cleaned.push_str(&remaining[start..]);
+            remaining = "";
+            break;
+        };
+        let raw_json = after[..end].trim();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json)
+            && let Some(name) = val.get("name").and_then(|v| v.as_str())
+        {
+            let args = val
+                .get("arguments")
+                .map(|a| if a.is_string() { a.as_str().unwrap_or("{}").to_owned() } else { a.to_string() })
+                .unwrap_or_else(|| "{}".to_owned());
+            idx += 1;
+            calls.push(serde_json::json!({
+                "id": format!("call_forge_{idx}"),
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": args
+                }
+            }));
+        }
+        remaining = &after[end + "</tool_call>".len()..];
+    }
+    cleaned.push_str(remaining);
+    (cleaned.trim().to_owned(), calls)
+}
+
+async fn index_ui(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let p = state.web_dir.join("index.html");
+    match std::fs::read_to_string(&p) {
+        Ok(html) => Html(html).into_response(),
+        Err(_) => Html("<h1>ForgeLLM</h1><p>OpenAI (/v1/*) &amp; Ollama (/api/*) server active.</p>").into_response(),
+    }
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResp> {
+    let info = state.backend.info();
+    Json(HealthResp {
+        status: "ok",
+        backend: info.device,
+        simd_isa: info.simd_isa,
+    })
+}
+
+async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let info = state.backend.info();
+    let installed_count = state.hub.list().map(|v| v.len()).unwrap_or(0);
+    let (loaded_info, prefix_cache_info) = state
+        .loaded
+        .lock()
+        .ok()
+        .map(|g| {
+            if let Some(ref loaded) = *g {
+                let m = &loaded.model;
+                let li = serde_json::json!({
+                    "name": loaded.name,
+                    "arch": m.config.arch_name,
+                    "layers": m.config.n_layers,
+                    "dim": m.config.dim,
+                    "heads": m.config.n_heads,
+                    "kv_heads": m.config.n_kv_heads,
+                    "vocab": m.config.vocab_size,
+                    "max_seq": m.config.max_seq_len
+                });
+                let pc = loaded.cache.lock().ok().map(|c| {
+                    serde_json::json!({
+                        "cached_tokens": c.cached_tokens.len(),
+                        "cache_hits": c.cache_hits,
+                        "tokens_reused": c.tokens_reused,
+                        "has_ssm": c.has_ssm()
+                    })
+                });
+                (Some(li), pc)
+            } else {
+                (None, None)
+            }
+        })
+        .unwrap_or((None, None));
+    let active_jobs = state
+        .jobs
+        .lock()
+        .map(|g| g.iter().filter(|j| j.status == "downloading").count())
+        .unwrap_or(0);
+    let last_perf = state.last_perf.lock().ok().and_then(|g| g.clone());
+    let nvidia_dev = std::path::Path::new("/dev/nvidia0").exists()
+        || std::path::Path::new("/dev/dxg").exists();
+    let dri_render = std::path::Path::new("/dev/dri/renderD128").exists();
+    let gpu_hint = if nvidia_dev || dri_render {
+        "GPU device detected inside container"
+    } else {
+        "CPU mode active (no GPU passed into container). For NVIDIA GPU: install nvidia-container-toolkit and run with docker-compose.gpu.yml"
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "backend": {
+                "name": info.name,
+                "device": info.device,
+                "simd_isa": info.simd_isa,
+                "threads": info.threads
+            },
+            "gpu_readiness": {
+                "nvidia_device": nvidia_dev,
+                "dri_render_device": dri_render,
+                "hint": gpu_hint
+            },
+            "prefix_cache": prefix_cache_info,
+            "installed_models": installed_count,
+            "active_jobs": active_jobs,
+            "loaded_model": loaded_info,
+            "last_perf": last_perf
+        })),
+    )
+}
+
+async fn bench_model(State(state): State<Arc<AppState>>, Json(req): Json<BenchReq>) -> impl IntoResponse {
+    let model_name = req.model.clone();
+    let gen_tokens = req.gen_tokens.unwrap_or(24).clamp(4, 128);
+    let state_clone = Arc::clone(&state);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let t_load = Instant::now();
+        let (model, _cache) = get_or_load_model(&state_clone, &model_name)?;
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        let prompt = model
+            .tokenizer
+            .format_chat(None, "Count from 1 to 20 separated by spaces.");
+        let cfg = SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let stats = model
+            .generate(&prompt, gen_tokens, cfg, |_| {})
+            .map_err(|e| e.to_string())?;
+        let file_bytes = state_clone
+            .hub
+            .resolve(&model_name)
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let eff_bw_gbs = (file_bytes as f64 / 1e9) * stats.decode_tok_s();
+        Ok::<_, String>(serde_json::json!({
+            "model": model_name,
+            "arch": model.config.arch_name,
+            "load_ms": (load_ms * 10.0).round() / 10.0,
+            "prompt_tokens": stats.prompt_tokens,
+            "generated_tokens": stats.generated_tokens,
+            "prefill_ms": (stats.prefill_ms * 10.0).round() / 10.0,
+            "decode_ms": (stats.decode_ms * 10.0).round() / 10.0,
+            "prefill_tok_s": (stats.prefill_tok_s() * 10.0).round() / 10.0,
+            "decode_tok_s": (stats.decode_tok_s() * 10.0).round() / 10.0,
+            "eff_bw_gbs": (eff_bw_gbs * 10.0).round() / 10.0
+        }))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(val)) => (StatusCode::OK, Json(val)).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn openai_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.hub.list() {
+        Ok(models) => {
+            let data: Vec<_> = models
+                .into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.name,
+                        "object": "model",
+                        "created": unix_secs(),
+                        "owned_by": m.source
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::json!({"object": "list", "data": data}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn ollama_tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.hub.list() {
+        Ok(models) => {
+            let data: Vec<_> = models
+                .into_iter()
+                .map(|m| serde_json::json!({"name": m.name, "model": m.name, "size": m.size_bytes, "digest": m.sha256}))
+                .collect();
+            (StatusCode::OK, Json(serde_json::json!({"models": data}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn ollama_show(State(state): State<Arc<AppState>>, Json(req): Json<PullReq>) -> impl IntoResponse {
+    match get_or_load_model(&state, &req.name) {
+        Ok((m, _cache)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "modelfile": "",
+                "parameters": "",
+                "template": m.tokenizer.chat_template.clone().unwrap_or_default(),
+                "details": {
+                    "family": m.config.arch_name,
+                    "parameter_size": format!("{}L-{}d", m.config.n_layers, m.config.dim)
+                }
+            })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+async fn ollama_pull(State(state): State<Arc<AppState>>, Json(req): Json<PullReq>) -> impl IntoResponse {
+    match state.hub.pull(&req.name).await {
+        Ok(rec) => (StatusCode::OK, Json(serde_json::json!({"status": "success", "model": rec}))).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn ollama_delete(State(state): State<Arc<AppState>>, Json(req): Json<PullReq>) -> impl IntoResponse {
+    match state.hub.remove(&req.name) {
+        Ok(freed) => (StatusCode::OK, Json(serde_json::json!({"status": "deleted", "freed_bytes": freed}))).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn discover_list(State(state): State<Arc<AppState>>, Query(q): Query<DiscoverQuery>) -> impl IntoResponse {
+    let mut items = match state.hub.list_discover(q.source.as_deref(), q.category.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    };
+    if items.is_empty() && q.source.is_none() && q.category.is_none() {
+        let _ = state.hub.sync_discover_catalog().await;
+        items = state.hub.list_discover(None, None).unwrap_or_default();
+    }
+    (StatusCode::OK, Json(serde_json::json!({"count": items.len(), "models": items}))).into_response()
+}
+
+async fn discover_sync(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.hub.sync_discover_catalog().await {
+        Ok(synced) => {
+            let items = state.hub.list_discover(None, None).unwrap_or_default();
+            (StatusCode::OK, Json(serde_json::json!({"status": "synced", "synced": synced, "count": items.len(), "models": items}))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn jobs_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut jobs = state.jobs.lock().map(|g| g.clone()).unwrap_or_default();
+    jobs.sort_by(|a, b| {
+        let a_active = a.status == "downloading";
+        let b_active = b.status == "downloading";
+        b_active.cmp(&a_active).then_with(|| b.id.cmp(&a.id))
+    });
+    let active = jobs.iter().filter(|j| j.status == "downloading").count();
+    (StatusCode::OK, Json(serde_json::json!({"active": active, "jobs": jobs}))).into_response()
+}
+
+async fn jobs_clear(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Ok(mut guard) = state.jobs.lock() {
+        guard.retain(|j| j.status == "downloading");
+    }
+    (StatusCode::OK, Json(serde_json::json!({"status": "cleared"}))).into_response()
+}
+
+async fn jobs_pull(State(state): State<Arc<AppState>>, Json(req): Json<PullReq>) -> impl IntoResponse {
+    let model_name = req.name.trim().to_owned();
+    if model_name.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "empty model name"}))).into_response();
+    }
+
+    {
+        if let Ok(guard) = state.jobs.lock()
+            && let Some(existing) = guard.iter().find(|j| j.model == model_name && j.status == "downloading")
+        {
+            return (StatusCode::ACCEPTED, Json(serde_json::json!({"status": "already_running", "job": existing}))).into_response();
+        }
+    }
+
+    let job_id = state.next_job_id.fetch_add(1, Ordering::Relaxed);
+    let job = PullJob {
+        id: job_id,
+        model: model_name.clone(),
+        status: "downloading".into(),
+        phase: "Starting".into(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        percent: None,
+        speed_mb_s: 0.0,
+        error: None,
+        started_at: unix_secs(),
+        finished_at: None,
+    };
+    if let Ok(mut guard) = state.jobs.lock() {
+        guard.push(job.clone());
+    }
+
+    let state_bg = Arc::clone(&state);
+    tokio::spawn(async move {
+        let t0 = Instant::now();
+        let hub = state_bg.hub.clone();
+        let state_cb = Arc::clone(&state_bg);
+        let res = hub
+            .pull_with_progress(&model_name, move |p| {
+                let elapsed = t0.elapsed().as_secs_f64().max(0.05);
+                let speed = (p.downloaded_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                let pct = p.total_bytes.filter(|&t| t > 0).map(|t| {
+                    ((p.downloaded_bytes as f64 / t as f64) * 100.0).min(100.0)
+                });
+                if let Ok(mut guard) = state_cb.jobs.lock()
+                    && let Some(j) = guard.iter_mut().find(|j| j.id == job_id)
+                {
+                    j.phase = p.phase;
+                    j.downloaded_bytes = p.downloaded_bytes;
+                    j.total_bytes = p.total_bytes;
+                    j.percent = pct;
+                    j.speed_mb_s = (speed * 10.0).round() / 10.0;
+                }
+            })
+            .await;
+
+        if let Ok(mut guard) = state_bg.jobs.lock()
+            && let Some(j) = guard.iter_mut().find(|j| j.id == job_id)
+        {
+            j.finished_at = Some(unix_secs());
+            match res {
+                Ok(rec) => {
+                    j.status = "completed".into();
+                    j.phase = "Complete".into();
+                    j.downloaded_bytes = rec.size_bytes;
+                    j.total_bytes = Some(rec.size_bytes);
+                    j.percent = Some(100.0);
+                }
+                Err(e) => {
+                    j.status = "failed".into();
+                    j.phase = "Failed".into();
+                    j.error = Some(e.to_string());
+                }
+            }
+        }
+    });
+
+    (StatusCode::ACCEPTED, Json(serde_json::json!({"status": "started", "job": job}))).into_response()
+}
+
+async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiChatReq>) -> impl IntoResponse {
+    let model_name = req.model.clone();
+    let max_tokens = req.max_tokens.unwrap_or(512);
+    let temp = req.temperature.unwrap_or(0.7);
+    let top_p = req.top_p.unwrap_or(0.9);
+    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let turns = build_turns(&req.messages, req.tools.as_deref());
+    let created = unix_secs();
+
+    if req.stream {
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let state_clone = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || {
+            let load_evt = serde_json::json!({
+                "forge_status": {"phase": "loading", "model": model_name}
+            });
+            let _ = tx.blocking_send(Ok(Event::default().data(load_evt.to_string())));
+
+            let (model, cache_arc) = match get_or_load_model(&state_clone, &model_name) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let err_json = serde_json::json!({"error": {"message": e}}).to_string();
+                    let _ = tx.blocking_send(Ok(Event::default().data(err_json)));
+                    return;
+                }
+            };
+            let prompt = model.tokenizer.format_messages(&turns);
+            let checkpoint = system_checkpoint_prefix(&model.tokenizer, &turns);
+            let cfg = SamplerConfig {
+                temperature: temp,
+                top_p,
+                ..Default::default()
+            };
+            let mut full_out = String::new();
+            let tx_pf = tx.clone();
+            let gen_res = match cache_arc.lock() {
+                Ok(mut cache) => model.generate_with_cache(
+                    &prompt,
+                    checkpoint.as_deref(),
+                    max_tokens,
+                    cfg,
+                    &mut cache,
+                    |done, total, tok_s| {
+                        let pf_evt = serde_json::json!({
+                            "forge_status": {
+                                "phase": "prefill",
+                                "done": done,
+                                "total": total,
+                                "tok_s": (tok_s * 10.0).round() / 10.0
+                            }
+                        });
+                        let _ = tx_pf.blocking_send(Ok(Event::default().data(pf_evt.to_string())));
+                    },
+                    |piece| {
+                        full_out.push_str(piece);
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-forge",
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"content": piece},
+                                "finish_reason": null
+                            }]
+                        });
+                        let _ = tx.blocking_send(Ok(Event::default().data(chunk.to_string())));
+                    },
+                ),
+                Err(_) => Err(forge_core::ForgeError::Backend("session cache lock poisoned".into())),
+            };
+
+            if let Ok(stats) = gen_res {
+                if let Ok(mut lp) = state_clone.last_perf.lock() {
+                    *lp = Some(LastPerf {
+                        model: model_name.clone(),
+                        prompt_tokens: stats.prompt_tokens,
+                        cached_prompt_tokens: stats.cached_prompt_tokens,
+                        generated_tokens: stats.generated_tokens,
+                        prefill_ms: stats.prefill_ms,
+                        decode_ms: stats.decode_ms,
+                        prefill_tok_s: stats.prefill_tok_s(),
+                        decode_tok_s: stats.decode_tok_s(),
+                        timestamp: unix_secs(),
+                    });
+                }
+                let (_clean, tool_calls) = if has_tools {
+                    extract_tool_calls(&full_out)
+                } else {
+                    (full_out, Vec::new())
+                };
+                if !tool_calls.is_empty() {
+                    let tc_chunk = serde_json::json!({
+                        "id": "chatcmpl-forge",
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"tool_calls": tool_calls},
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {
+                            "prompt_tokens": stats.prompt_tokens,
+                            "completion_tokens": stats.generated_tokens,
+                            "total_tokens": stats.prompt_tokens + stats.generated_tokens
+                        },
+                        "forge_perf": {
+                            "cached_prompt_tokens": stats.cached_prompt_tokens,
+                            "prefill_tok_s": stats.prefill_tok_s(),
+                            "decode_tok_s": stats.decode_tok_s()
+                        }
+                    });
+                    let _ = tx.blocking_send(Ok(Event::default().data(tc_chunk.to_string())));
+                } else {
+                    let done_chunk = serde_json::json!({
+                        "id": "chatcmpl-forge",
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": stats.prompt_tokens,
+                            "completion_tokens": stats.generated_tokens,
+                            "total_tokens": stats.prompt_tokens + stats.generated_tokens
+                        },
+                        "forge_perf": {
+                            "cached_prompt_tokens": stats.cached_prompt_tokens,
+                            "prefill_tok_s": stats.prefill_tok_s(),
+                            "decode_tok_s": stats.decode_tok_s()
+                        }
+                    });
+                    let _ = tx.blocking_send(Ok(Event::default().data(done_chunk.to_string())));
+                }
+            }
+            let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
+        });
+
+        return Sse::new(MpscSseStream { rx })
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let state_clone = Arc::clone(&state);
+    let res = tokio::task::spawn_blocking(move || {
+        let (model, cache_arc) = get_or_load_model(&state_clone, &model_name)?;
+        let prompt = model.tokenizer.format_messages(&turns);
+        let checkpoint = system_checkpoint_prefix(&model.tokenizer, &turns);
+        let cfg = SamplerConfig {
+            temperature: temp,
+            top_p,
+            ..Default::default()
+        };
+        let mut cache = cache_arc.lock().map_err(|e| e.to_string())?;
+        model
+            .generate_with_cache(&prompt, checkpoint.as_deref(), max_tokens, cfg, &mut cache, |_, _, _| {}, |_| {})
+            .map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(stats)) => {
+            let (content, tool_calls) = if has_tools {
+                extract_tool_calls(&stats.text)
+            } else {
+                (stats.text.clone(), Vec::new())
+            };
+            let finish_reason = if tool_calls.is_empty() { "stop" } else { "tool_calls" };
+            let mut msg = serde_json::json!({
+                "role": "assistant",
+                "content": content
+            });
+            if !tool_calls.is_empty() {
+                msg["tool_calls"] = serde_json::Value::Array(tool_calls);
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": "chatcmpl-forge",
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": req.model,
+                    "choices": [{
+                        "index": 0,
+                        "message": msg,
+                        "finish_reason": finish_reason
+                    }],
+                    "usage": {
+                        "prompt_tokens": stats.prompt_tokens,
+                        "completion_tokens": stats.generated_tokens,
+                        "total_tokens": stats.prompt_tokens + stats.generated_tokens
+                    },
+                    "forge_perf": {
+                        "cached_prompt_tokens": stats.cached_prompt_tokens,
+                        "prefill_tok_s": stats.prefill_tok_s(),
+                        "decode_tok_s": stats.decode_tok_s()
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {"message": e}}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": {"message": e.to_string()}}))).into_response(),
+    }
+}
+
+async fn ollama_chat(State(state): State<Arc<AppState>>, Json(req): Json<OllamaChatReq>) -> impl IntoResponse {
+    let model_name = req.model.clone();
+    let max_tokens = req.options.as_ref().and_then(|o| o.num_predict).unwrap_or(512);
+    let temp = req.options.as_ref().and_then(|o| o.temperature).unwrap_or(0.7);
+    let turns = build_turns(&req.messages, None);
+
+    let state_clone = Arc::clone(&state);
+    let res = tokio::task::spawn_blocking(move || {
+        let (model, cache_arc) = get_or_load_model(&state_clone, &model_name)?;
+        let prompt = model.tokenizer.format_messages(&turns);
+        let checkpoint = system_checkpoint_prefix(&model.tokenizer, &turns);
+        let cfg = SamplerConfig {
+            temperature: temp,
+            ..Default::default()
+        };
+        let mut cache = cache_arc.lock().map_err(|e| e.to_string())?;
+        model
+            .generate_with_cache(&prompt, checkpoint.as_deref(), max_tokens, cfg, &mut cache, |_, _, _| {}, |_| {})
+            .map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(stats)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "model": req.model,
+                "message": {"role": "assistant", "content": stats.text},
+                "done": true,
+                "eval_count": stats.generated_tokens,
+                "prompt_eval_count": stats.prompt_tokens,
+                "decode_tok_s": stats.decode_tok_s()
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn ollama_generate(State(state): State<Arc<AppState>>, Json(req): Json<OllamaGenerateReq>) -> impl IntoResponse {
+    let model_name = req.model.clone();
+    let prompt = req.prompt.clone();
+    let max_tokens = req.options.as_ref().and_then(|o| o.num_predict).unwrap_or(512);
+    let temp = req.options.as_ref().and_then(|o| o.temperature).unwrap_or(0.7);
+
+    let state_clone = Arc::clone(&state);
+    let res = tokio::task::spawn_blocking(move || {
+        let (model, cache_arc) = get_or_load_model(&state_clone, &model_name)?;
+        let cfg = SamplerConfig {
+            temperature: temp,
+            ..Default::default()
+        };
+        let mut cache = cache_arc.lock().map_err(|e| e.to_string())?;
+        model
+            .generate_with_cache(&prompt, None, max_tokens, cfg, &mut cache, |_, _, _| {}, |_| {})
+            .map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(stats)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "model": req.model,
+                "response": stats.text,
+                "done": true,
+                "eval_count": stats.generated_tokens,
+                "prompt_eval_count": stats.prompt_tokens,
+                "decode_tok_s": stats.decode_tok_s()
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+pub async fn serve(
+    addr: SocketAddr,
+    hub: ModelHub,
+    backend: Arc<dyn ComputeBackend>,
+    web_dir: PathBuf,
+) -> std::io::Result<()> {
+    let state = Arc::new(AppState {
+        hub,
+        backend,
+        web_dir,
+        loaded: Mutex::new(None),
+        jobs: Mutex::new(Vec::new()),
+        next_job_id: AtomicU64::new(1),
+        last_perf: Mutex::new(None),
+    });
+
+    let app = Router::new()
+        .route("/", get(index_ui))
+        .route("/api/health", get(health))
+        .route("/api/diagnostics", get(diagnostics))
+        .route("/api/bench", post(bench_model))
+        .route("/v1/models", get(openai_models))
+        .route("/v1/chat/completions", post(openai_chat))
+        .route("/api/tags", get(ollama_tags))
+        .route("/api/show", post(ollama_show))
+        .route("/api/pull", post(ollama_pull))
+        .route("/api/delete", delete(ollama_delete))
+        .route("/api/chat", post(ollama_chat))
+        .route("/api/generate", post(ollama_generate))
+        .route("/api/discover", get(discover_list))
+        .route("/api/discover/sync", post(discover_sync))
+        .route("/api/jobs", get(jobs_list))
+        .route("/api/jobs/pull", post(jobs_pull))
+        .route("/api/jobs/clear", delete(jobs_clear))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("ForgeLLM server listening on http://{addr}");
+    axum::serve(listener, app).await
+}

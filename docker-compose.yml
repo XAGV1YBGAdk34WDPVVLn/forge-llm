@@ -1,0 +1,63 @@
+services:
+  forge-dev:
+    build:
+      context: .
+      target: dev-cpu
+    image: forge-llm-dev:cpu
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - forge-cargo-registry:/usr/local/cargo/registry
+      - forge-cargo-target:/workspace/target
+      - forge-models:/data/models
+    environment:
+      - RUST_LOG=info
+      - FORGE_DATA_DIR=/data/models
+
+  forge-dev-gpu:
+    build:
+      context: .
+      target: dev-gpu
+    image: forge-llm-dev:gpu
+    profiles: ["gpu"]
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - forge-cargo-registry:/usr/local/cargo/registry
+      - forge-cargo-target-gpu:/workspace/target
+      - forge-models:/data/models
+    devices:
+      - /dev/dri:/dev/dri
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - RUST_LOG=info
+      - CUDA_ARCH=sm_120
+      - FORGE_DATA_DIR=/data/models
+
+  forge-server:
+    build:
+      context: .
+      target: runtime
+    image: forge-llm:latest
+    profiles: ["serve"]
+    ports:
+      - "8205:8205"
+    volumes:
+      - forge-models:/data/models
+    environment:
+      - FORGE_HOST=0.0.0.0
+      - FORGE_PORT=8205
+      - FORGE_DATA_DIR=/data/models
+    restart: unless-stopped
+
+volumes:
+  forge-cargo-registry:
+  forge-cargo-target:
+  forge-cargo-target-gpu:
+  forge-models:

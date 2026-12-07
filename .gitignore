@@ -1,0 +1,42 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Python bytecode & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local databases, logs, and runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.part
+/data/
+/models/
+fixtures/perf_ledger.db
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Local AI agent configs & personal workspace metadata
+.agents/
+AGENTS.md
+CLAUDE.md
+FORGE.md
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

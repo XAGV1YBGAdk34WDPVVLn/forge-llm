@@ -1,0 +1,219 @@
+//! Hardware abstraction layer: ComputeBackend trait and backend capabilities.
+
+use forge_core::{Result, TensorView};
+
+#[derive(Debug, Clone)]
+pub struct BackendInfo {
+    pub name: &'static str,
+    pub device: String,
+    pub simd_isa: &'static str,
+    pub threads: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RopeParams {
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub rot_dim: usize,
+    pub pos: usize,
+    pub freq_base: f32,
+    pub neox: bool,
+}
+
+/// Opaque device buffer handle (CUDA `CUdeviceptr` or Vulkan buffer ID) for zero-PCIe GPU-resident execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeviceBuf(pub u64);
+
+impl DeviceBuf {
+    pub const NULL: Self = Self(0);
+
+    #[inline]
+    pub fn offset_f32(self, float_offset: usize) -> Self {
+        Self(self.0 + (float_offset * std::mem::size_of::<f32>()) as u64)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GpuAttnParams {
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub start_pos: usize,
+    pub batch: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GpuDeltaNetParams {
+    pub qkv_dim: usize,
+    pub qkv_gate_stride: usize,
+    pub conv_k: usize,
+    pub n_k_heads: usize,
+    pub n_v_heads: usize,
+    pub d_state: usize,
+    pub batch: usize,
+    pub eps: f32,
+}
+
+/// Optional GPU-resident execution extension implemented by CUDA (and future Vulkan) backends.
+/// All compute ops enqueue asynchronously on the device stream with ZERO host synchronization;
+/// the caller synchronizes only once per token via `download_f32` (for logits).
+pub trait GpuBackend: Send + Sync {
+    fn alloc_f32(&self, len: usize) -> Result<DeviceBuf>;
+    fn free_buf(&self, buf: DeviceBuf) -> Result<()>;
+    fn zero_f32(&self, buf: DeviceBuf, len: usize) -> Result<()>;
+    fn upload_f32(&self, dst: DeviceBuf, src: &[f32]) -> Result<()>;
+    fn download_f32(&self, src: DeviceBuf, dst: &mut [f32]) -> Result<()>;
+    fn copy_d2d_f32(
+        &self,
+        dst: DeviceBuf,
+        dst_off: usize,
+        src: DeviceBuf,
+        src_off: usize,
+        len: usize,
+    ) -> Result<()>;
+
+    /// Ensure quantized weight tensor is resident in VRAM (cached once per pointer/len).
+    fn preupload_weight(&self, weight: &TensorView<'_>) -> Result<()>;
+
+    /// Async GPU-resident `out[batch, rows] = x[batch, cols] @ weight^T`.
+    fn gpu_matvec(
+        &self,
+        weight: &TensorView<'_>,
+        x: DeviceBuf,
+        out: DeviceBuf,
+        batch: usize,
+    ) -> Result<()>;
+
+    fn gpu_rmsnorm(
+        &self,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        out: DeviceBuf,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()>;
+
+    fn gpu_qk_norm(
+        &self,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        total_heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<()>;
+
+    fn gpu_add_inplace(&self, a: DeviceBuf, b: DeviceBuf, len: usize) -> Result<()>;
+    fn gpu_add_bias(&self, x: DeviceBuf, bias: DeviceBuf, rows: usize, dim: usize) -> Result<()>;
+    fn gpu_silu_mul(&self, gate: DeviceBuf, up: DeviceBuf, len: usize) -> Result<()>;
+    fn gpu_gelu_mul(&self, gate: DeviceBuf, up: DeviceBuf, len: usize) -> Result<()>;
+
+    fn gpu_split_gated_q(
+        &self,
+        q_raw: DeviceBuf,
+        q_out: DeviceBuf,
+        q_gate: DeviceBuf,
+        batch: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<()>;
+
+    fn gpu_rope(&self, vec: DeviceBuf, batch: usize, params: RopeParams) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_attn_gqa_kv(
+        &self,
+        q: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        k_cache: DeviceBuf,
+        v_cache: DeviceBuf,
+        q_gate: Option<DeviceBuf>,
+        out: DeviceBuf,
+        params: GpuAttnParams,
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_deltanet_step(
+        &self,
+        qkv_gate: DeviceBuf,
+        ba: DeviceBuf,
+        conv1d_w: DeviceBuf,
+        ssm_a: DeviceBuf,
+        dt_bias: DeviceBuf,
+        ssm_norm: DeviceBuf,
+        conv_hist: DeviceBuf,
+        conv_scratch: DeviceBuf,
+        state: DeviceBuf,
+        out: DeviceBuf,
+        params: GpuDeltaNetParams,
+    ) -> Result<()>;
+}
+
+/// Core compute backend trait implemented by CPU SIMD, CUDA (sm_120), and Vulkan SPIR-V backends.
+pub trait ComputeBackend: Send + Sync + std::fmt::Debug {
+    fn info(&self) -> BackendInfo;
+
+    /// Optional GPU-resident execution interface (returns `Some` on CUDA/Vulkan backends).
+    fn as_gpu(&self) -> Option<&dyn GpuBackend> {
+        None
+    }
+
+    /// Matrix-vector multiply: `out[r] = dot(weight.row(r), x)` for `r in 0..weight.rows()`.
+    fn matvec(&self, weight: &TensorView<'_>, x: &[f32], out: &mut [f32]) -> Result<()>;
+
+    /// Batched matrix-vector multiply (GEMM) for prompt prefill:
+    /// `x` has layout `[batch, cols]` and `out` has layout `[batch, rows]`.
+    /// Default falls back to per-token `matvec`; CPU/GPU backends override with cache-blocked GEMM.
+    fn matvec_batch(
+        &self,
+        weight: &TensorView<'_>,
+        x: &[f32],
+        out: &mut [f32],
+        batch: usize,
+    ) -> Result<()> {
+        let rows = weight.rows();
+        let cols = weight.cols();
+        for t in 0..batch {
+            self.matvec(
+                weight,
+                &x[t * cols..(t + 1) * cols],
+                &mut out[t * rows..(t + 1) * rows],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fused dual matrix-vector multiply sharing the same input vector `x` in a single parallel dispatch.
+    fn matvec_dual(
+        &self,
+        w1: &TensorView<'_>,
+        w2: &TensorView<'_>,
+        x: &[f32],
+        out1: &mut [f32],
+        out2: &mut [f32],
+    ) -> Result<()> {
+        self.matvec(w1, x, out1)?;
+        self.matvec(w2, x, out2)
+    }
+
+    /// RMSNorm: `out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]`.
+    fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]);
+
+    /// Rotary Position Embedding applied in-place to `n_heads` heads of size `head_dim`.
+    /// When `neox == false`, pairs are interleaved `(2i, 2i+1)` (Llama);
+    /// when `neox == true`, pairs are split-half `(i, i + head_dim/2)` (Qwen2 / GPT-NeoX).
+    fn rope(&self, vec: &mut [f32], params: RopeParams);
+
+    /// Fused SiLU(gate) * up in-place into `gate`.
+    fn silu_mul(&self, gate: &mut [f32], up: &[f32]);
+
+    /// Fused GELU(tanh approx)(gate) * up in-place into `gate`.
+    fn gelu_mul(&self, gate: &mut [f32], up: &[f32]);
+
+    /// Numerically stable in-place softmax.
+    fn softmax(&self, x: &mut [f32]);
+
+    /// Embedding table lookup (dequantizes row `token_id` into `out`).
+    fn embed_lookup(&self, embd: &TensorView<'_>, token_id: usize, out: &mut [f32]) -> Result<()>;
+}

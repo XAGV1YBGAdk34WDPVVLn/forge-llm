@@ -1,0 +1,15 @@
+[package]
+name = "forge-backend-cpu"
+description = "Runtime-dispatched CPU SIMD kernels (AVX2/FMA/F16C/AVX-VNNI/AVX-512) and tiled GEMM/GEMV."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-core.workspace = true
+forge-backend.workspace = true
+rayon.workspace = true
