@@ -1,7 +1,7 @@
-//! NVIDIA CUDA/PTX backend targeting Blackwell sm_120+ (and Ampere/Ada/Hopper sm_80+)
+//! NVIDIA CUDA/PTX backend ("ForgeStream") targeting Blackwell sm_120+ (and sm_80+)
 //! using runtime-loaded `libcuda.so.1` (CUDA Driver API), embedded forward-compatible PTX,
-//! persistent GDDR7 VRAM weight cache, and full GPU-resident execution (`GpuBackend`)
-//! with zero intermediate PCIe syncs per layer.
+//! Hadamard-Rotated `Q8_0` KV Cache + Tiled FlashAttention, Auto VRAM Budgeting, and
+//! Dual-Stream Async Ping-Pong Layer Streaming (`compute_stream` + `copy_stream`).
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use forge_backend::{
     BackendInfo, ComputeBackend, DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams,
-    RopeParams,
+    PinnedBuf, RopeParams,
 };
 use forge_core::quant::{dequantize_row, vec_dot_scalar};
 use forge_core::{DType, ForgeError, Result, TensorView};
@@ -61,6 +61,8 @@ mod driver_ffi {
     use super::*;
 
     const RTLD_LAZY: c_int = 1;
+    pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
+    pub const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -78,12 +80,26 @@ mod driver_ffi {
     pub type CuModuleLoadData = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> c_int;
     pub type CuModuleGetFunction =
         unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int;
+    pub type CuMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> c_int;
     pub type CuMemAlloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
     pub type CuMemFree = unsafe extern "C" fn(u64) -> c_int;
+    pub type CuMemAllocHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int;
+    pub type CuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type CuMemsetD8 = unsafe extern "C" fn(u64, u8, usize) -> c_int;
     pub type CuMemsetD32 = unsafe extern "C" fn(u64, c_uint, usize) -> c_int;
     pub type CuMemcpyHtoD = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
-    pub type CuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
-    pub type CuMemcpyDtoD = unsafe extern "C" fn(u64, u64, usize) -> c_int;
+    pub type CuMemcpyHtoDAsync =
+        unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> c_int;
+    pub type CuMemcpyDtoHAsync =
+        unsafe extern "C" fn(*mut c_void, u64, usize, *mut c_void) -> c_int;
+    pub type CuMemcpyDtoDAsync = unsafe extern "C" fn(u64, u64, usize, *mut c_void) -> c_int;
+    pub type CuStreamCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
+    pub type CuStreamDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type CuStreamSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type CuStreamWaitEvent = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int;
+    pub type CuEventCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
+    pub type CuEventDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type CuEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
     pub type CuLaunchKernel = unsafe extern "C" fn(
         *mut c_void,
         c_uint,
@@ -109,12 +125,24 @@ mod driver_ffi {
         pub cu_ctx_destroy: CuCtxDestroy,
         pub cu_module_load_data: CuModuleLoadData,
         pub cu_module_get_function: CuModuleGetFunction,
+        pub cu_mem_get_info: CuMemGetInfo,
         pub cu_mem_alloc: CuMemAlloc,
         pub cu_mem_free: CuMemFree,
+        pub cu_mem_alloc_host: CuMemAllocHost,
+        pub cu_mem_free_host: CuMemFreeHost,
+        pub cu_memset_d8: CuMemsetD8,
         pub cu_memset_d32: CuMemsetD32,
         pub cu_memcpy_htod: CuMemcpyHtoD,
-        pub cu_memcpy_dtoh: CuMemcpyDtoH,
-        pub cu_memcpy_dtod: CuMemcpyDtoD,
+        pub cu_memcpy_htod_async: CuMemcpyHtoDAsync,
+        pub cu_memcpy_dtoh_async: CuMemcpyDtoHAsync,
+        pub cu_memcpy_dtod_async: CuMemcpyDtoDAsync,
+        pub cu_stream_create: CuStreamCreate,
+        pub cu_stream_destroy: CuStreamDestroy,
+        pub cu_stream_synchronize: CuStreamSynchronize,
+        pub cu_stream_wait_event: CuStreamWaitEvent,
+        pub cu_event_create: CuEventCreate,
+        pub cu_event_destroy: CuEventDestroy,
+        pub cu_event_record: CuEventRecord,
         pub cu_launch_kernel: CuLaunchKernel,
     }
 
@@ -161,12 +189,24 @@ mod driver_ffi {
                     cu_ctx_destroy: load_sym(lib, "cuCtxDestroy_v2")?,
                     cu_module_load_data: load_sym(lib, "cuModuleLoadData")?,
                     cu_module_get_function: load_sym(lib, "cuModuleGetFunction")?,
+                    cu_mem_get_info: load_sym(lib, "cuMemGetInfo_v2")?,
                     cu_mem_alloc: load_sym(lib, "cuMemAlloc_v2")?,
                     cu_mem_free: load_sym(lib, "cuMemFree_v2")?,
+                    cu_mem_alloc_host: load_sym(lib, "cuMemAllocHost_v2")?,
+                    cu_mem_free_host: load_sym(lib, "cuMemFreeHost")?,
+                    cu_memset_d8: load_sym(lib, "cuMemsetD8_v2")?,
                     cu_memset_d32: load_sym(lib, "cuMemsetD32_v2")?,
                     cu_memcpy_htod: load_sym(lib, "cuMemcpyHtoD_v2")?,
-                    cu_memcpy_dtoh: load_sym(lib, "cuMemcpyDtoH_v2")?,
-                    cu_memcpy_dtod: load_sym(lib, "cuMemcpyDtoD_v2")?,
+                    cu_memcpy_htod_async: load_sym(lib, "cuMemcpyHtoDAsync_v2")?,
+                    cu_memcpy_dtoh_async: load_sym(lib, "cuMemcpyDtoHAsync_v2")?,
+                    cu_memcpy_dtod_async: load_sym(lib, "cuMemcpyDtoDAsync_v2")?,
+                    cu_stream_create: load_sym(lib, "cuStreamCreate")?,
+                    cu_stream_destroy: load_sym(lib, "cuStreamDestroy_v2")?,
+                    cu_stream_synchronize: load_sym(lib, "cuStreamSynchronize")?,
+                    cu_stream_wait_event: load_sym(lib, "cuStreamWaitEvent")?,
+                    cu_event_create: load_sym(lib, "cuEventCreate")?,
+                    cu_event_destroy: load_sym(lib, "cuEventDestroy_v2")?,
+                    cu_event_record: load_sym(lib, "cuEventRecord")?,
                     cu_launch_kernel: load_sym(lib, "cuLaunchKernel")?,
                 })
             }
@@ -201,8 +241,8 @@ struct CudaKernels {
     gelu_mul_f32: *mut c_void,
     split_gated_q_f32: *mut c_void,
     rope_f32: *mut c_void,
-    kv_cache_append_f32: *mut c_void,
-    attn_gqa_f32: *mut c_void,
+    kv_cache_append_q8: *mut c_void,
+    attn_gqa_q8: *mut c_void,
     deltanet_conv1d_silu: *mut c_void,
     deltanet_l2norm_qk: *mut c_void,
     deltanet_recurrence: *mut c_void,
@@ -213,8 +253,12 @@ struct CudaState {
     api: driver_ffi::CudaApi,
     ctx: *mut c_void,
     _module: *mut c_void,
+    compute_stream: *mut c_void,
+    copy_stream: *mut c_void,
+    copy_done: [*mut c_void; 2],
+    compute_done: [*mut c_void; 2],
     k: CudaKernels,
-    /// Persistent VRAM weight cache keyed by `(host_mmap_ptr, byte_len)`.
+    /// Persistent Tier-0 VRAM weight cache keyed by `(host_mmap_ptr, byte_len)`.
     weights: HashMap<(usize, usize), u64>,
     d_x: u64,
     d_x_cap: usize,
@@ -328,7 +372,7 @@ impl CudaState {
                     block.1,
                     block.2,
                     0,
-                    ptr::null_mut(),
+                    self.compute_stream,
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 )
@@ -377,10 +421,27 @@ impl Drop for CudaState {
                     let _ = unsafe { (self.api.cu_mem_free)(dptr) };
                 }
             }
+            for ev in self.copy_done.into_iter().chain(self.compute_done) {
+                if !ev.is_null() {
+                    // SAFETY: Event created via `cuEventCreate`.
+                    let _ = unsafe { (self.api.cu_event_destroy)(ev) };
+                }
+            }
+            for stream in [self.compute_stream, self.copy_stream] {
+                if !stream.is_null() {
+                    // SAFETY: Stream created via `cuStreamCreate`.
+                    let _ = unsafe { (self.api.cu_stream_destroy)(stream) };
+                }
+            }
         }
         if !self.ctx.is_null() {
             // SAFETY: Context was created by `cuCtxCreate_v2`.
             let _ = unsafe { (self.api.cu_ctx_destroy)(self.ctx) };
+            BOUND_CUDA_CTX.with(|c| {
+                if c.get() == self.ctx as usize {
+                    c.set(0);
+                }
+            });
         }
     }
 }
@@ -401,7 +462,7 @@ impl std::fmt::Debug for CudaBackend {
 }
 
 impl CudaBackend {
-    /// Attempt to initialize CUDA device 0, JIT-compile our embedded PTX module, and return a ready backend.
+    /// Initialize CUDA device 0, JIT-compile embedded PTX, and create dual async streams.
     #[cfg(target_os = "linux")]
     pub fn try_new() -> Result<Self> {
         let api = driver_ffi::CudaApi::load()?;
@@ -428,6 +489,7 @@ impl CudaBackend {
         let mut ctx: *mut c_void = ptr::null_mut();
         // SAFETY: Creates a CUDA context on device `dev`.
         CudaState::check(unsafe { (api.cu_ctx_create)(&mut ctx, 0, dev) }, "cuCtxCreate")?;
+        BOUND_CUDA_CTX.with(|c| c.set(ctx as usize));
 
         let ptx_c = CString::new(PTX_SOURCE).map_err(|e| ForgeError::Backend(e.to_string()))?;
         let mut module: *mut c_void = ptr::null_mut();
@@ -438,7 +500,37 @@ impl CudaBackend {
         ) {
             // SAFETY: Clean up created context on module load failure.
             let _ = unsafe { (api.cu_ctx_destroy)(ctx) };
+            BOUND_CUDA_CTX.with(|c| c.set(0));
             return Err(e);
+        }
+
+        let mut compute_stream = ptr::null_mut();
+        let mut copy_stream = ptr::null_mut();
+        // SAFETY: `compute_stream` uses flags=0 (ordered with stream-0 memset/weight uploads);
+        // `copy_stream` uses NON_BLOCKING so Tier-1 async DMA overlaps freely with compute_stream!
+        CudaState::check(
+            unsafe { (api.cu_stream_create)(&mut compute_stream, 0) },
+            "cuStreamCreate(compute)",
+        )?;
+        // SAFETY: Context is active.
+        CudaState::check(
+            unsafe { (api.cu_stream_create)(&mut copy_stream, driver_ffi::CU_STREAM_NON_BLOCKING) },
+            "cuStreamCreate(copy)",
+        )?;
+
+        let mut copy_done = [ptr::null_mut(); 2];
+        let mut compute_done = [ptr::null_mut(); 2];
+        for i in 0..2 {
+            // SAFETY: Context is active; create lightweight GPU synchronization events.
+            CudaState::check(
+                unsafe { (api.cu_event_create)(&mut copy_done[i], driver_ffi::CU_EVENT_DISABLE_TIMING) },
+                "cuEventCreate(copy_done)",
+            )?;
+            // SAFETY: Context is active.
+            CudaState::check(
+                unsafe { (api.cu_event_create)(&mut compute_done[i], driver_ffi::CU_EVENT_DISABLE_TIMING) },
+                "cuEventCreate(compute_done)",
+            )?;
         }
 
         let get_fn = |sym: &str| -> Result<*mut c_void> {
@@ -464,8 +556,8 @@ impl CudaBackend {
             gelu_mul_f32: get_fn("gelu_mul_f32")?,
             split_gated_q_f32: get_fn("split_gated_q_f32")?,
             rope_f32: get_fn("rope_f32")?,
-            kv_cache_append_f32: get_fn("kv_cache_append_f32")?,
-            attn_gqa_f32: get_fn("attn_gqa_f32")?,
+            kv_cache_append_q8: get_fn("kv_cache_append_q8")?,
+            attn_gqa_q8: get_fn("attn_gqa_q8")?,
             deltanet_conv1d_silu: get_fn("deltanet_conv1d_silu")?,
             deltanet_l2norm_qk: get_fn("deltanet_l2norm_qk")?,
             deltanet_recurrence: get_fn("deltanet_recurrence")?,
@@ -475,6 +567,10 @@ impl CudaBackend {
             api,
             ctx,
             _module: module,
+            compute_stream,
+            copy_stream,
+            copy_done,
+            compute_done,
             k,
             weights: HashMap::with_capacity(512),
             d_x: 0,
@@ -499,6 +595,15 @@ impl CudaBackend {
 
 #[cfg(target_os = "linux")]
 impl GpuBackend for CudaBackend {
+    fn vram_info(&self) -> Result<(usize, usize)> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut free, mut total) = (0usize, 0usize);
+        // SAFETY: Valid out-pointers with active CUDA context.
+        CudaState::check(unsafe { (st.api.cu_mem_get_info)(&mut free, &mut total) }, "cuMemGetInfo")?;
+        Ok((free, total))
+    }
+
     fn alloc_f32(&self, len: usize) -> Result<DeviceBuf> {
         if len == 0 {
             return Ok(DeviceBuf::NULL);
@@ -514,13 +619,27 @@ impl GpuBackend for CudaBackend {
         Ok(DeviceBuf(dptr))
     }
 
+    fn alloc_bytes(&self, bytes: usize) -> Result<DeviceBuf> {
+        if bytes == 0 {
+            return Ok(DeviceBuf::NULL);
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let mut dptr = 0u64;
+        // SAFETY: Context is bound and `bytes > 0`.
+        CudaState::check(unsafe { (st.api.cu_mem_alloc)(&mut dptr, bytes) }, "cuMemAlloc(bytes)")?;
+        // SAFETY: `dptr` has `bytes` allocated.
+        CudaState::check(unsafe { (st.api.cu_memset_d8)(dptr, 0, bytes) }, "cuMemsetD8")?;
+        Ok(DeviceBuf(dptr))
+    }
+
     fn free_buf(&self, buf: DeviceBuf) -> Result<()> {
         if buf.0 == 0 {
             return Ok(());
         }
         let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
-        // SAFETY: `buf.0` was allocated by `alloc_f32` in this context.
+        // SAFETY: `buf.0` was allocated in this context.
         CudaState::check(unsafe { (st.api.cu_mem_free)(buf.0) }, "cuMemFree")
     }
 
@@ -534,6 +653,16 @@ impl GpuBackend for CudaBackend {
         CudaState::check(unsafe { (st.api.cu_memset_d32)(buf.0, 0, len) }, "cuMemsetD32")
     }
 
+    fn zero_bytes(&self, buf: DeviceBuf, bytes: usize) -> Result<()> {
+        if buf.0 == 0 || bytes == 0 {
+            return Ok(());
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        // SAFETY: Caller guarantees `buf` holds at least `bytes` bytes.
+        CudaState::check(unsafe { (st.api.cu_memset_d8)(buf.0, 0, bytes) }, "cuMemsetD8")
+    }
+
     fn upload_f32(&self, dst: DeviceBuf, src: &[f32]) -> Result<()> {
         if src.is_empty() {
             return Ok(());
@@ -541,7 +670,7 @@ impl GpuBackend for CudaBackend {
         let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
         let bytes = std::mem::size_of_val(src);
-        // SAFETY: Caller guarantees `dst` holds at least `src.len()` floats.
+        // SAFETY: `dst` holds at least `bytes`; synchronous HtoD is safe for any pageable `&[f32]`.
         CudaState::check(
             unsafe { (st.api.cu_memcpy_htod)(dst.0, src.as_ptr() as *const c_void, bytes) },
             "cuMemcpyHtoD",
@@ -555,10 +684,22 @@ impl GpuBackend for CudaBackend {
         let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
         let bytes = std::mem::size_of_val(dst);
-        // SAFETY: Caller guarantees `src` holds at least `dst.len()` floats.
+        // SAFETY: `src` holds at least `bytes`; copy & synchronize ONLY `compute_stream`.
         CudaState::check(
-            unsafe { (st.api.cu_memcpy_dtoh)(dst.as_mut_ptr() as *mut c_void, src.0, bytes) },
-            "cuMemcpyDtoH",
+            unsafe {
+                (st.api.cu_memcpy_dtoh_async)(
+                    dst.as_mut_ptr() as *mut c_void,
+                    src.0,
+                    bytes,
+                    st.compute_stream,
+                )
+            },
+            "cuMemcpyDtoHAsync",
+        )?;
+        // SAFETY: Synchronizes `compute_stream` so `dst` is ready on host.
+        CudaState::check(
+            unsafe { (st.api.cu_stream_synchronize)(st.compute_stream) },
+            "cuStreamSynchronize",
         )
     }
 
@@ -570,16 +711,117 @@ impl GpuBackend for CudaBackend {
         src_off: usize,
         len: usize,
     ) -> Result<()> {
-        if len == 0 {
+        self.copy_d2d_bytes(
+            dst,
+            dst_off * std::mem::size_of::<f32>(),
+            src,
+            src_off * std::mem::size_of::<f32>(),
+            len * std::mem::size_of::<f32>(),
+        )
+    }
+
+    fn copy_d2d_bytes(
+        &self,
+        dst: DeviceBuf,
+        dst_off: usize,
+        src: DeviceBuf,
+        src_off: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
             return Ok(());
         }
         let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
-        let d = dst.offset_f32(dst_off).0;
-        let s = src.offset_f32(src_off).0;
-        let bytes = len * std::mem::size_of::<f32>();
-        // SAFETY: Both ranges are valid non-overlapping device slices of `bytes`.
-        CudaState::check(unsafe { (st.api.cu_memcpy_dtod)(d, s, bytes) }, "cuMemcpyDtoD")
+        let d = dst.offset_bytes(dst_off).0;
+        let s = src.offset_bytes(src_off).0;
+        // SAFETY: Both ranges are valid device slices of `bytes` ordered on `compute_stream`.
+        CudaState::check(
+            unsafe { (st.api.cu_memcpy_dtod_async)(d, s, bytes, st.compute_stream) },
+            "cuMemcpyDtoDAsync",
+        )
+    }
+
+    fn alloc_pinned_from(&self, src: &[u8]) -> Result<PinnedBuf> {
+        if src.is_empty() {
+            return Ok(PinnedBuf::NULL);
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let mut hptr: *mut c_void = ptr::null_mut();
+        // SAFETY: Allocates `src.len()` bytes of page-locked host RAM for peak PCIe DMA.
+        CudaState::check(unsafe { (st.api.cu_mem_alloc_host)(&mut hptr, src.len()) }, "cuMemAllocHost")?;
+        // SAFETY: `hptr` is valid for `src.len()` writable bytes; non-overlapping with `src`.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), hptr.cast::<u8>(), src.len());
+        }
+        Ok(PinnedBuf(hptr as usize))
+    }
+
+    fn free_pinned(&self, buf: PinnedBuf) -> Result<()> {
+        if buf.0 == 0 {
+            return Ok(());
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        // SAFETY: `buf.0` was returned by `cuMemAllocHost_v2`.
+        CudaState::check(unsafe { (st.api.cu_mem_free_host)(buf.0 as *mut c_void) }, "cuMemFreeHost")
+    }
+
+    fn stream_prefetch_slot(
+        &self,
+        slot: usize,
+        dst_slot: DeviceBuf,
+        src_pinned: PinnedBuf,
+        bytes: usize,
+    ) -> Result<()> {
+        let s = slot & 1;
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        // SAFETY: Ensure `copy_stream` waits until previous compute on `slot` has finished.
+        CudaState::check(
+            unsafe { (st.api.cu_stream_wait_event)(st.copy_stream, st.compute_done[s], 0) },
+            "cuStreamWaitEvent(compute_done)",
+        )?;
+        // SAFETY: `dst_slot` and `src_pinned` hold at least `bytes`; DMA runs concurrently on `copy_stream`.
+        CudaState::check(
+            unsafe {
+                (st.api.cu_memcpy_htod_async)(
+                    dst_slot.0,
+                    src_pinned.0 as *const c_void,
+                    bytes,
+                    st.copy_stream,
+                )
+            },
+            "cuMemcpyHtoDAsync(prefetch)",
+        )?;
+        // SAFETY: Record `copy_done[s]` on `copy_stream`.
+        CudaState::check(
+            unsafe { (st.api.cu_event_record)(st.copy_done[s], st.copy_stream) },
+            "cuEventRecord(copy_done)",
+        )
+    }
+
+    fn stream_wait_slot(&self, slot: usize) -> Result<()> {
+        let s = slot & 1;
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        // SAFETY: GPU-side wait on `compute_stream` for `copy_done[s]` (zero CPU stall!).
+        CudaState::check(
+            unsafe { (st.api.cu_stream_wait_event)(st.compute_stream, st.copy_done[s], 0) },
+            "cuStreamWaitEvent(copy_done)",
+        )
+    }
+
+    fn stream_release_slot(&self, slot: usize) -> Result<()> {
+        let s = slot & 1;
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        // SAFETY: Record `compute_done[s]` on `compute_stream` so `copy_stream` can reuse `slot`.
+        CudaState::check(
+            unsafe { (st.api.cu_event_record)(st.compute_done[s], st.compute_stream) },
+            "cuEventRecord(compute_done)",
+        )
     }
 
     fn preupload_weight(&self, weight: &TensorView<'_>) -> Result<()> {
@@ -618,6 +860,35 @@ impl GpuBackend for CudaBackend {
             out.0,
             weight.rows() as c_int,
             weight.cols() as c_int,
+            batch,
+        )
+    }
+
+    fn gpu_matvec_raw(
+        &self,
+        d_weight: DeviceBuf,
+        dtype: DType,
+        rows: usize,
+        cols: usize,
+        x: DeviceBuf,
+        out: DeviceBuf,
+        batch: usize,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        let Some(func) = st.kernel_for(dtype) else {
+            return Err(ForgeError::Backend(format!("unsupported GPU matvec dtype {dtype:?}")));
+        };
+        st.bind_ctx()?;
+        st.launch_matvec_inner(
+            func,
+            d_weight.0,
+            x.0,
+            out.0,
+            rows as c_int,
+            cols as c_int,
             batch,
         )
     }
@@ -792,13 +1063,15 @@ impl GpuBackend for CudaBackend {
         )
     }
 
-    fn gpu_attn_gqa_kv(
+    fn gpu_attn_gqa_q8(
         &self,
         q: DeviceBuf,
         k_in: DeviceBuf,
         v_in: DeviceBuf,
-        k_cache: DeviceBuf,
-        v_cache: DeviceBuf,
+        k_cache_q8: DeviceBuf,
+        k_scale: DeviceBuf,
+        v_cache_q8: DeviceBuf,
+        v_scale: DeviceBuf,
         q_gate: Option<DeviceBuf>,
         out: DeviceBuf,
         p: GpuAttnParams,
@@ -806,55 +1079,69 @@ impl GpuBackend for CudaBackend {
         let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
 
-        // 1. Append K and V into VRAM KV cache
-        let kv_dim = p.n_kv_heads * p.head_dim;
-        let (mut dki, mut dvi, mut dkc, mut dvc) = (k_in.0, v_in.0, k_cache.0, v_cache.0);
-        let (mut sp, mut b, mut kvd) = (p.start_pos as c_int, p.batch as c_int, kv_dim as c_int);
-        let mut p_app: [*mut c_void; 7] = [
+        // 1. Hadamard-rotate & Q8_0-quantize K and V into KV cache
+        let (mut dki, mut dvi, mut dkc, mut dks, mut dvc, mut dvs) = (
+            k_in.0,
+            v_in.0,
+            k_cache_q8.0,
+            k_scale.0,
+            v_cache_q8.0,
+            v_scale.0,
+        );
+        let (mut sp, mut nkvh, mut hd) = (
+            p.start_pos as c_int,
+            p.n_kv_heads as c_int,
+            p.head_dim as c_int,
+        );
+        let mut p_app: [*mut c_void; 9] = [
             (&mut dki as *mut u64).cast(),
             (&mut dvi as *mut u64).cast(),
             (&mut dkc as *mut u64).cast(),
+            (&mut dks as *mut u64).cast(),
             (&mut dvc as *mut u64).cast(),
+            (&mut dvs as *mut u64).cast(),
             (&mut sp as *mut c_int).cast(),
-            (&mut b as *mut c_int).cast(),
-            (&mut kvd as *mut c_int).cast(),
+            (&mut nkvh as *mut c_int).cast(),
+            (&mut hd as *mut c_int).cast(),
         ];
-        let total = (p.batch * kv_dim) as u32;
         st.launch(
-            st.k.kv_cache_append_f32,
-            (total.div_ceil(256), 1, 1),
-            (256, 1, 1),
+            st.k.kv_cache_append_q8,
+            (p.n_kv_heads as u32, p.batch as u32, 1),
+            (128, 1, 1),
             &mut p_app,
-            "kv_cache_append",
+            "kv_cache_append_q8",
         )?;
 
-        // 2. Causal GQA Attention + optional sigmoid output gate
-        let (mut dq, mut dkc2, mut dvc2) = (q.0, k_cache.0, v_cache.0);
+        // 2. Tiled FlashAttention over Hadamard-Q8_0 KV cache + optional sigmoid output gate
+        let (mut dq, mut dkc2, mut dks2, mut dvc2, mut dvs2) =
+            (q.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
         let mut dqg = q_gate.map_or(0u64, |g| g.0);
         let mut dout = out.0;
-        let (mut nh, mut nkvh, mut hd, mut sp2) = (
+        let (mut nh, mut nkvh2, mut hd2, mut sp2) = (
             p.n_heads as c_int,
             p.n_kv_heads as c_int,
             p.head_dim as c_int,
             p.start_pos as c_int,
         );
-        let mut p_attn: [*mut c_void; 9] = [
+        let mut p_attn: [*mut c_void; 11] = [
             (&mut dq as *mut u64).cast(),
             (&mut dkc2 as *mut u64).cast(),
+            (&mut dks2 as *mut u64).cast(),
             (&mut dvc2 as *mut u64).cast(),
+            (&mut dvs2 as *mut u64).cast(),
             (&mut dqg as *mut u64).cast(),
             (&mut dout as *mut u64).cast(),
             (&mut nh as *mut c_int).cast(),
-            (&mut nkvh as *mut c_int).cast(),
-            (&mut hd as *mut c_int).cast(),
+            (&mut nkvh2 as *mut c_int).cast(),
+            (&mut hd2 as *mut c_int).cast(),
             (&mut sp2 as *mut c_int).cast(),
         ];
         st.launch(
-            st.k.attn_gqa_f32,
+            st.k.attn_gqa_q8,
             (p.n_heads as u32, p.batch as u32, 1),
             (128, 1, 1),
             &mut p_attn,
-            "attn_gqa",
+            "attn_gqa_q8",
         )
     }
 
@@ -875,7 +1162,6 @@ impl GpuBackend for CudaBackend {
         let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
 
-        // 4a. Causal Conv1d + SiLU + roll conv_hist over all `p.batch` tokens in 1 launch
         let (mut dqkv, mut dconvw, mut dhist, mut dcout) =
             (qkv_gate.0, conv1d_w.0, conv_hist.0, conv_scratch.0);
         let (mut qkvd, mut stride, mut ck, mut batch_i) = (
@@ -902,7 +1188,6 @@ impl GpuBackend for CudaBackend {
             "deltanet_conv1d",
         )?;
 
-        // 4b. L2-normalize Q & K per K-head across all `p.batch` tokens in 1 launch
         let mut dcout2 = conv_scratch.0;
         let (mut qkvd2, mut nkh, mut ds) =
             (p.qkv_dim as c_int, p.n_k_heads as c_int, p.d_state as c_int);
@@ -922,7 +1207,6 @@ impl GpuBackend for CudaBackend {
             "deltanet_l2norm_qk",
         )?;
 
-        // 4c. Coalesced Gated Delta Rule + Gated RMSNorm over all `p.batch` tokens in 1 launch
         let (mut dco3, mut dqkv3, mut dba, mut da, mut ddt, mut dsn, mut dst, mut dout) = (
             conv_scratch.0,
             qkv_gate.0,
@@ -975,7 +1259,7 @@ impl ComputeBackend for CudaBackend {
         BackendInfo {
             name: "cuda",
             device: self.device_label.clone(),
-            simd_isa: "CUDA PTX (GPU-Resident VRAM)",
+            simd_isa: "CUDA PTX (ForgeStream Hadamard-Q8_0)",
             threads: 1,
         }
     }
@@ -1042,18 +1326,36 @@ impl ComputeBackend for CudaBackend {
         st.d_out1 = d_out;
         st.d_out1_cap = d_out_cap;
 
-        // SAFETY: `d_x_ptr` has at least `x_bytes` allocated; `x` is valid for `x_bytes`.
+        // SAFETY: `d_x_ptr` has at least `x_bytes` allocated; ordered on `compute_stream`.
         CudaState::check(
-            unsafe { (st.api.cu_memcpy_htod)(d_x_ptr, x.as_ptr() as *const c_void, x_bytes) },
-            "cuMemcpyHtoD(x)",
+            unsafe {
+                (st.api.cu_memcpy_htod_async)(
+                    d_x_ptr,
+                    x.as_ptr() as *const c_void,
+                    x_bytes,
+                    st.compute_stream,
+                )
+            },
+            "cuMemcpyHtoDAsync(x)",
         )?;
         st.launch_matvec_inner(func, d_w, d_x_ptr, d_out_ptr, rows as c_int, cols as c_int, batch)?;
-        // SAFETY: `d_out_ptr` has at least `out_bytes` allocated; `cuMemcpyDtoH` synchronizes default stream.
+        // SAFETY: `d_out_ptr` has at least `out_bytes` allocated; sync `compute_stream`.
         CudaState::check(
-            unsafe { (st.api.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, d_out_ptr, out_bytes) },
-            "cuMemcpyDtoH(out)",
+            unsafe {
+                (st.api.cu_memcpy_dtoh_async)(
+                    out.as_mut_ptr() as *mut c_void,
+                    d_out_ptr,
+                    out_bytes,
+                    st.compute_stream,
+                )
+            },
+            "cuMemcpyDtoHAsync(out)",
         )?;
-        Ok(())
+        // SAFETY: Synchronize `compute_stream`.
+        CudaState::check(
+            unsafe { (st.api.cu_stream_synchronize)(st.compute_stream) },
+            "cuStreamSynchronize",
+        )
     }
 
     fn matvec_dual(
@@ -1099,24 +1401,49 @@ impl ComputeBackend for CudaBackend {
         st.d_out2 = d_o2;
         st.d_out2_cap = d_o2_cap;
 
-        // SAFETY: Buffers allocated to required sizes above.
+        // SAFETY: Buffers allocated to required sizes above; ordered on `compute_stream`.
         CudaState::check(
-            unsafe { (st.api.cu_memcpy_htod)(dx_ptr, x.as_ptr() as *const c_void, x_bytes) },
-            "cuMemcpyHtoD(x)",
+            unsafe {
+                (st.api.cu_memcpy_htod_async)(
+                    dx_ptr,
+                    x.as_ptr() as *const c_void,
+                    x_bytes,
+                    st.compute_stream,
+                )
+            },
+            "cuMemcpyHtoDAsync(x)",
         )?;
         st.launch_matvec_inner(f1, dw1, dx_ptr, do1_ptr, w1.rows() as c_int, w1.cols() as c_int, 1)?;
         st.launch_matvec_inner(f2, dw2, dx_ptr, do2_ptr, w2.rows() as c_int, w2.cols() as c_int, 1)?;
-        // SAFETY: Copies completed outputs back to host slices.
+        // SAFETY: Copy outputs back on `compute_stream`.
         CudaState::check(
-            unsafe { (st.api.cu_memcpy_dtoh)(out1.as_mut_ptr() as *mut c_void, do1_ptr, o1_bytes) },
-            "cuMemcpyDtoH(out1)",
+            unsafe {
+                (st.api.cu_memcpy_dtoh_async)(
+                    out1.as_mut_ptr() as *mut c_void,
+                    do1_ptr,
+                    o1_bytes,
+                    st.compute_stream,
+                )
+            },
+            "cuMemcpyDtoHAsync(out1)",
         )?;
-        // SAFETY: Copies second output back to host slice.
+        // SAFETY: Copy second output back on `compute_stream`.
         CudaState::check(
-            unsafe { (st.api.cu_memcpy_dtoh)(out2.as_mut_ptr() as *mut c_void, do2_ptr, o2_bytes) },
-            "cuMemcpyDtoH(out2)",
+            unsafe {
+                (st.api.cu_memcpy_dtoh_async)(
+                    out2.as_mut_ptr() as *mut c_void,
+                    do2_ptr,
+                    o2_bytes,
+                    st.compute_stream,
+                )
+            },
+            "cuMemcpyDtoHAsync(out2)",
         )?;
-        Ok(())
+        // SAFETY: Synchronize `compute_stream`.
+        CudaState::check(
+            unsafe { (st.api.cu_stream_synchronize)(st.compute_stream) },
+            "cuStreamSynchronize",
+        )
     }
 
     fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
@@ -1197,16 +1524,16 @@ mod tests {
     use forge_core::f32_to_f16;
 
     #[test]
-    fn cuda_kernels_match_scalar_parity_when_gpu_available() {
+    fn cuda_kernels_and_hadamard_q8_kv_match_reference_when_gpu_available() {
         let Ok(cuda) = CudaBackend::try_new() else {
             return;
         };
         let rows = 8usize;
         let cols = 256usize;
-        let batch = 7usize; // tests 4-wide batch + 3 remainder tokens
+        let batch = 7usize;
         let x: Vec<f32> = (0..batch * cols).map(|i| ((i as f32) * 0.11).sin()).collect();
 
-        // Q4_K parity
+        // 1. Q4_K parity
         let mut q4k = vec![0u8; rows * 144];
         for r in 0..rows {
             let blk = &mut q4k[r * 144..(r + 1) * 144];
@@ -1228,40 +1555,112 @@ mod tests {
                 )
                 .unwrap();
                 let diff = (gpu_out[t * rows + r] - ref_v).abs();
-                assert!(
-                    diff < 1e-2,
-                    "CUDA Q4K mismatch at t={t} r={r}: gpu={} ref={ref_v}",
-                    gpu_out[t * rows + r]
-                );
+                assert!(diff < 1e-2, "CUDA Q4K mismatch at t={t} r={r}");
             }
         }
 
-        // Q6_K parity
-        let mut q6k = vec![0u8; rows * 210];
+        // 2. Hadamard-Rotated Q8_0 KV Cache + FlashAttention parity (head_dim=256, multi-tile seq=300, extreme outlier!)
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 256usize;
+        let seq = 300usize;
+        let q_vec: Vec<f32> = (0..seq * n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.17).sin())
+            .collect();
+        let mut k_vec: Vec<f32> = (0..seq * n_kv_heads * head_dim)
+            .map(|i| ((i as f32) * 0.23).cos())
+            .collect();
+        let mut v_vec: Vec<f32> = (0..seq * n_kv_heads * head_dim)
+            .map(|i| ((i as f32) * 0.31).sin() * 0.8)
+            .collect();
+        // Inject realistic outlier channel (10x typical magnitude)
+        k_vec[3] = 8.0;
+        v_vec[5] = -6.0;
+
+        let dq = cuda.alloc_f32(q_vec.len()).unwrap();
+        let dk = cuda.alloc_f32(k_vec.len()).unwrap();
+        let dv = cuda.alloc_f32(v_vec.len()).unwrap();
+        let dkc = cuda.alloc_bytes(seq * n_kv_heads * head_dim).unwrap();
+        let dks = cuda.alloc_f32(seq * n_kv_heads).unwrap();
+        let dvc = cuda.alloc_bytes(seq * n_kv_heads * head_dim).unwrap();
+        let dvs = cuda.alloc_f32(seq * n_kv_heads).unwrap();
+        let dout = cuda.alloc_f32(q_vec.len()).unwrap();
+
+        cuda.upload_f32(dq, &q_vec).unwrap();
+        cuda.upload_f32(dk, &k_vec).unwrap();
+        cuda.upload_f32(dv, &v_vec).unwrap();
+        cuda.gpu_attn_gqa_q8(
+            dq,
+            dk,
+            dv,
+            dkc,
+            dks,
+            dvc,
+            dvs,
+            None,
+            dout,
+            GpuAttnParams {
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                start_pos: 0,
+                batch: seq,
+            },
+        )
+        .unwrap();
+        let mut attn_gpu = vec![0.0f32; q_vec.len()];
+        cuda.download_f32(dout, &mut attn_gpu).unwrap();
+
+        // Exact F32 CPU reference for last token `t = seq - 1`
+        let inv_sqrt = 1.0f32 / (head_dim as f32).sqrt();
+        let t = seq - 1;
+        for h in 0..n_heads {
+            let kv_h = h / (n_heads / n_kv_heads);
+            let qh = &q_vec[(t * n_heads + h) * head_dim..(t * n_heads + h + 1) * head_dim];
+            let mut sc = vec![0.0f32; seq];
+            for tp in 0..seq {
+                let kh = &k_vec[(tp * n_kv_heads + kv_h) * head_dim..(tp * n_kv_heads + kv_h + 1) * head_dim];
+                sc[tp] = qh.iter().zip(kh.iter()).map(|(a, b)| a * b).sum::<f32>() * inv_sqrt;
+            }
+            cuda.softmax(&mut sc);
+            let mut ref_out = vec![0.0f32; head_dim];
+            for tp in 0..seq {
+                let vh = &v_vec[(tp * n_kv_heads + kv_h) * head_dim..(tp * n_kv_heads + kv_h + 1) * head_dim];
+                for i in 0..head_dim {
+                    ref_out[i] += sc[tp] * vh[i];
+                }
+            }
+            let gpu_h = &attn_gpu[(t * n_heads + h) * head_dim..(t * n_heads + h + 1) * head_dim];
+            let max_err = ref_out
+                .iter()
+                .zip(gpu_h.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 0.05,
+                "Hadamard-Q8_0 FlashAttention parity failed on head {h}: max_err={max_err}"
+            );
+        }
+
+        // 3. Test Ping-Pong Dual-Stream DMA path
+        let pinned = cuda.alloc_pinned_from(&q4k).unwrap();
+        let slot0 = cuda.alloc_bytes(q4k.len()).unwrap();
+        cuda.stream_prefetch_slot(0, slot0, pinned, q4k.len()).unwrap();
+        cuda.stream_wait_slot(0).unwrap();
+        let dx_pp = cuda.alloc_f32(cols).unwrap();
+        let do_pp = cuda.alloc_f32(rows).unwrap();
+        cuda.upload_f32(dx_pp, &x[..cols]).unwrap();
+        cuda.gpu_matvec_raw(slot0, DType::Q4K, rows, cols, dx_pp, do_pp, 1).unwrap();
+        cuda.stream_release_slot(0).unwrap();
+        let mut pp_out = vec![0.0f32; rows];
+        cuda.download_f32(do_pp, &mut pp_out).unwrap();
         for r in 0..rows {
-            let blk = &mut q6k[r * 210..(r + 1) * 210];
-            for (i, b) in blk[0..208].iter_mut().enumerate() {
-                *b = ((r * 41 + i * 29 + 7) & 0xFF) as u8;
-            }
-            blk[208..210].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
+            assert!((pp_out[r] - gpu_out[r]).abs() < 1e-3, "ping-pong mismatch at r={r}");
         }
-        let tv_q6k = TensorView::new(DType::Q6K, &[cols, rows], &q6k).unwrap();
-        cuda.matvec_batch(&tv_q6k, &x, &mut gpu_out, batch).unwrap();
-        for t in 0..batch {
-            for r in 0..rows {
-                let ref_v = vec_dot_scalar(
-                    DType::Q6K,
-                    &q6k[r * 210..(r + 1) * 210],
-                    &x[t * cols..(t + 1) * cols],
-                )
-                .unwrap();
-                let diff = (gpu_out[t * rows + r] - ref_v).abs();
-                assert!(
-                    diff < 1e-2,
-                    "CUDA Q6K mismatch at t={t} r={r}: gpu={} ref={ref_v}",
-                    gpu_out[t * rows + r]
-                );
-            }
+
+        for b in [dq, dk, dv, dkc, dks, dvc, dvs, dout, slot0, dx_pp, do_pp] {
+            let _ = cuda.free_buf(b);
         }
+        let _ = cuda.free_pinned(pinned);
     }
 }

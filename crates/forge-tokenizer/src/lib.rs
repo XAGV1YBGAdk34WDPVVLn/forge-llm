@@ -171,6 +171,39 @@ impl Tokenizer {
             out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
             return out;
         }
+        if tmpl.contains("[INST]") || self.token_to_id.contains_key("[INST]") {
+            let mut out = String::new();
+            let mut sys_prefix = String::new();
+            for m in messages {
+                match m.role.as_str() {
+                    "system" => {
+                        if self.token_to_id.contains_key("[SYSTEM_PROMPT]") {
+                            out.push_str("[SYSTEM_PROMPT]");
+                            out.push_str(&m.content);
+                            out.push_str("[/SYSTEM_PROMPT]");
+                        } else {
+                            sys_prefix.push_str(&m.content);
+                            sys_prefix.push_str("\n\n");
+                        }
+                    }
+                    "user" | "tool" => {
+                        out.push_str("[INST]");
+                        if !sys_prefix.is_empty() {
+                            out.push_str(&sys_prefix);
+                            sys_prefix.clear();
+                        }
+                        out.push_str(&m.content);
+                        out.push_str("[/INST]");
+                    }
+                    "assistant" => {
+                        out.push_str(&m.content);
+                        out.push_str("</s>");
+                    }
+                    _ => {}
+                }
+            }
+            return out;
+        }
         let mut out = String::new();
         for m in messages {
             out.push_str(&m.role);

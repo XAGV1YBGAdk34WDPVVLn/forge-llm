@@ -289,8 +289,10 @@ ok "ForgeLLM server is live at http://localhost:${PORT}"
 
 printf "\n"
 "$REPO_DIR/tools/forge_shell.py" diag || true
+printf "\n"
+"$REPO_DIR/tools/forge_shell.py" recommend || true
 printf "\n${BOLD}Quickstart:${RESET}\n"
 printf "  Web UI          : ${CYAN}http://localhost:%s${RESET}\n" "$PORT"
 printf "  Interactive CLI : ${GREEN}forge${RESET}\n"
-printf "  Diagnostics     : ${GREEN}forge diag${RESET}  |  Speed Test: ${GREEN}forge bench${RESET}\n"
+printf "  Diagnostics     : ${GREEN}forge diag${RESET}  |  Hardware Advisor: ${GREEN}forge recommend${RESET}  |  Bench: ${GREEN}forge bench${RESET}\n"
 printf "  OpenCode Setup  : ${GREEN}forge opencode-config${RESET}\n\n"

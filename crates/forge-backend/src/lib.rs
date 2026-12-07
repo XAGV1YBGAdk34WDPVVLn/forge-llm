@@ -31,6 +31,19 @@ impl DeviceBuf {
     pub fn offset_f32(self, float_offset: usize) -> Self {
         Self(self.0 + (float_offset * std::mem::size_of::<f32>()) as u64)
     }
+
+    #[inline]
+    pub fn offset_bytes(self, byte_offset: usize) -> Self {
+        Self(self.0 + byte_offset as u64)
+    }
+}
+
+/// Opaque page-locked (pinned) host memory handle for peak-bandwidth async PCIe DMA streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PinnedBuf(pub usize);
+
+impl PinnedBuf {
+    pub const NULL: Self = Self(0);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -55,12 +68,19 @@ pub struct GpuDeltaNetParams {
 }
 
 /// Optional GPU-resident execution extension implemented by CUDA (and future Vulkan) backends.
-/// All compute ops enqueue asynchronously on the device stream with ZERO host synchronization;
-/// the caller synchronizes only once per token via `download_f32` (for logits).
+/// Supports:
+/// - Auto VRAM budgeting (`vram_info`)
+/// - Hadamard-Rotated `Q8_0` KV Cache + Tiled FlashAttention (`gpu_attn_gqa_q8`)
+/// - Dual-stream async ping-pong layer streaming over PCIe (`copy_stream` overlapped with `compute_stream`)
 pub trait GpuBackend: Send + Sync {
+    /// Returns `(free_vram_bytes, total_vram_bytes)`.
+    fn vram_info(&self) -> Result<(usize, usize)>;
+
     fn alloc_f32(&self, len: usize) -> Result<DeviceBuf>;
+    fn alloc_bytes(&self, bytes: usize) -> Result<DeviceBuf>;
     fn free_buf(&self, buf: DeviceBuf) -> Result<()>;
     fn zero_f32(&self, buf: DeviceBuf, len: usize) -> Result<()>;
+    fn zero_bytes(&self, buf: DeviceBuf, bytes: usize) -> Result<()>;
     fn upload_f32(&self, dst: DeviceBuf, src: &[f32]) -> Result<()>;
     fn download_f32(&self, src: DeviceBuf, dst: &mut [f32]) -> Result<()>;
     fn copy_d2d_f32(
@@ -71,14 +91,53 @@ pub trait GpuBackend: Send + Sync {
         src_off: usize,
         len: usize,
     ) -> Result<()>;
+    fn copy_d2d_bytes(
+        &self,
+        dst: DeviceBuf,
+        dst_off: usize,
+        src: DeviceBuf,
+        src_off: usize,
+        bytes: usize,
+    ) -> Result<()>;
 
-    /// Ensure quantized weight tensor is resident in VRAM (cached once per pointer/len).
+    /// Allocate page-locked host RAM and copy `src` into it for max PCIe Gen 4/5 DMA bandwidth.
+    fn alloc_pinned_from(&self, src: &[u8]) -> Result<PinnedBuf>;
+    fn free_pinned(&self, buf: PinnedBuf) -> Result<()>;
+
+    /// Dual-stream ping-pong DMA helpers (`slot` in `0..2`):
+    /// - `stream_prefetch_slot`: async HtoD on `copy_stream` after waiting for `compute_done[slot]`
+    /// - `stream_wait_slot`: `compute_stream` waits on `copy_done[slot]` (pure GPU sync, zero CPU stall)
+    /// - `stream_release_slot`: `compute_stream` records `compute_done[slot]`
+    fn stream_prefetch_slot(
+        &self,
+        slot: usize,
+        dst_slot: DeviceBuf,
+        src_pinned: PinnedBuf,
+        bytes: usize,
+    ) -> Result<()>;
+    fn stream_wait_slot(&self, slot: usize) -> Result<()>;
+    fn stream_release_slot(&self, slot: usize) -> Result<()>;
+
+    /// Ensure quantized weight tensor is resident in Tier 0 VRAM (cached once per pointer/len).
     fn preupload_weight(&self, weight: &TensorView<'_>) -> Result<()>;
 
-    /// Async GPU-resident `out[batch, rows] = x[batch, cols] @ weight^T`.
+    /// Async GPU-resident `out[batch, rows] = x[batch, cols] @ weight^T` (Tier 0 cached weight).
     fn gpu_matvec(
         &self,
         weight: &TensorView<'_>,
+        x: DeviceBuf,
+        out: DeviceBuf,
+        batch: usize,
+    ) -> Result<()>;
+
+    /// Async GPU-resident matvec using an explicit VRAM weight buffer (Tier 1 ping-pong staging slot).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_matvec_raw(
+        &self,
+        d_weight: DeviceBuf,
+        dtype: forge_core::DType,
+        rows: usize,
+        cols: usize,
         x: DeviceBuf,
         out: DeviceBuf,
         batch: usize,
@@ -120,14 +179,17 @@ pub trait GpuBackend: Send + Sync {
 
     fn gpu_rope(&self, vec: DeviceBuf, batch: usize, params: RopeParams) -> Result<()>;
 
+    /// Hadamard-Rotated `Q8_0` KV Cache Append + Tiled FlashAttention (+ optional sigmoid gate).
     #[allow(clippy::too_many_arguments)]
-    fn gpu_attn_gqa_kv(
+    fn gpu_attn_gqa_q8(
         &self,
         q: DeviceBuf,
         k_in: DeviceBuf,
         v_in: DeviceBuf,
-        k_cache: DeviceBuf,
-        v_cache: DeviceBuf,
+        k_cache_q8: DeviceBuf,
+        k_scale: DeviceBuf,
+        v_cache_q8: DeviceBuf,
+        v_scale: DeviceBuf,
         q_gate: Option<DeviceBuf>,
         out: DeviceBuf,
         params: GpuAttnParams,

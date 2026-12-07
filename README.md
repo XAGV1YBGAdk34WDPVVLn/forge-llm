@@ -15,10 +15,11 @@ A **from-scratch, modular Rust local LLM inference engine, model hub, OpenAI/Oll
 - **From-Scratch Rust Engine (12 Acyclic Crates):**
   - **Zero-copy `mmap` GGUF v2/v3 parser** with strict bounds & alignment checks (`forge-gguf`).
   - **GGML quantized math** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) and 64-byte-aligned zero-allocation `ScratchArena` (`forge-core`).
-  - **100% GPU-Resident NVIDIA CUDA Backend (`forge-backend-cuda`):** Dynamically loads `libcuda.so.1` at runtime (zero link-time CUDA SDK bloat) with embedded forward-compatible PTX (`sm_80`–`sm_120+`), persistent VRAM weight cache, 4-token-per-warp batched prefill, GPU-native causal GQA Attention & coalesced Qwen3.5 DeltaNet SSM, and VRAM-to-VRAM prefix checkpoints.
-  - **Optimized CPU SIMD Backend (`forge-backend-cpu`):** Runtime-dispatched `AVX2 + FMA + F16C` (with portable scalar fallback), cache-blocked 4-wide batched GEMM prefill, and P-core-sized Rayon work-stealing (`FORGE_THREADS`).
-  - **Automatic Prefix Caching (`ModelSessionCache`):** Zero-config KV + DeltaNet SSM state reuse across multi-turn chats plus a compact system-prompt+tools checkpoint for near-instant follow-ups.
-  - **Supported Architectures (`forge-model`):** Llama 2/3, Mistral, Qwen2/2.5, Qwen3 (QK-Norm), **Qwen3.5 (`qwen35` Hybrid Gated DeltaNet SSM + Gated Attention)**, Gemma, and Phi-3.
+  - **ForgeStream GPU-Resident CUDA Backend (`forge-backend-cuda`):**
+    - Dynamically loads `libcuda.so.1` at runtime (zero link-time CUDA SDK bloat) with embedded forward-compatible PTX (`sm_80`–`sm_120+`).
+    - **Hadamard-Rotated `Q8_0` KV Cache + Tiled FlashAttention:** Orthogonal Walsh-Hadamard rotation spreads activation outliers before `int8` KV quantization (**4× smaller KV VRAM** vs F32, **2× smaller** than FP16, faster long-context reads).
+    - **Auto VRAM Budget + Dual-Stream Async Ping-Pong Layer Streaming:** Automatically queries `cuMemGetInfo_v2`, pins Tier-0 layers in VRAM, and streams any overflow layers from pinned host RAM (`cuMemAllocHost_v2`) over a non-blocking `copy_stream` into a 2-slot VRAM ping-pong ring overlapped with `compute_stream` (zero manual `-ngl` guesswork).
+  - **Supported Architectures (`forge-model`):** Llama 2/3, Mistral / **Mistral 3 (`Devstral-Small-2-24B`)**, Qwen2/2.5, Qwen3 (QK-Norm), **Qwen3.5 (`qwen35` Hybrid Gated DeltaNet SSM + Gated Attention)**, Gemma, and Phi-3.
   - **BPE & SentencePiece Tokenizer (`forge-tokenizer`):** ChatML, Llama 3, and fallback templates with preserved `<think>` and `<tool_call>` tags.
 - **Universal Model Hub (`forge-hub`):**
   - Pull models directly from **Ollama OCI Registry** (`ollama:smollm2:135m`) or **Hugging Face Hub** (`hf:org/repo[:file.gguf]`) with resumable downloads, concurrent pull jobs, live Model Explorer sync, SHA-256 content-addressed blobs, and a SQLite WAL catalog.
@@ -81,8 +82,11 @@ forge pull hf:Qwen/Qwen2.5-Coder-3B-Instruct-GGUF
 # List installed models
 forge list
 
-# Check active hardware backend, GPU readiness, and prefix cache hit stats
+# Check active hardware backend, ForgeStream VRAM tiering, and prefix cache hit stats
 forge diag
+
+# Get personalized model recommendations sized for your exact GPU VRAM & host RAM
+forge recommend
 
 # Benchmark prefill/decode tok/s and effective memory bandwidth
 forge bench
@@ -168,7 +172,8 @@ curl http://localhost:8205/api/chat \
 |---|---|---|
 | `/` | `GET` | Local zero-CDN Web UI |
 | `/api/health` | `GET` | Lightweight health & active backend check |
-| `/api/diagnostics` | `GET` | Backend info, GPU readiness, loaded model, prefix cache hits, last perf |
+| `/api/diagnostics` | `GET` | Backend info, ForgeStream Tier-0/Tier-1 VRAM stats, loaded model, prefix cache hits, last perf |
+| `/api/hardware` | `GET` | Hardware advisor: live VRAM/RAM profile & recommended coding models |
 | `/api/bench` | `POST` | Run prefill/decode speed & bandwidth benchmark |
 | `/v1/models` | `GET` | OpenAI-compatible installed model list |
 | `/v1/chat/completions` | `POST` | OpenAI chat completions (streaming SSE, `tools`/`tool_calls`, `forge_status`, `forge_perf`) |
@@ -183,6 +188,9 @@ curl http://localhost:8205/api/chat \
 | Variable | Default | Description |
 |---|---|---|
 | `FORGE_BACKEND` | `auto` | Backend selection: `auto` (CUDA → CPU), `cuda`, `vulkan`, or `cpu` |
+| `FORGE_MAX_CTX` | `16384` | Maximum context window cap (bounded by model's native context) |
+| `FORGE_GPU_LAYERS` | *(auto)* | Optional override for Tier-0 static VRAM layers (overflow layers automatically stream via Tier-1 Async Ping-Pong) |
+| `FORGE_VRAM_RESERVE_MB` | `640` | Safety VRAM headroom reserved during auto-tiering |
 | `FORGE_THREADS` | `min(cores, 8)` | CPU Rayon thread pool size (capped to avoid hybrid P/E-core tail latency) |
 | `FORGE_PORT` | `8205` | HTTP server port |
 | `FORGE_HOST` | `0.0.0.0` | HTTP bind address |

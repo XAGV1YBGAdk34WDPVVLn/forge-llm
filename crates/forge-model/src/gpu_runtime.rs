@@ -1,23 +1,42 @@
-//! GPU-resident Transformer & Hybrid DeltaNet SSM execution engine and VRAM KV/SSM prefix cache.
-//! Keeps all activations, 1D norms/biases, quantized 2D weights, KV caches, and DeltaNet states
-//! resident in GPU VRAM so an entire 32-layer forward pass executes with ZERO intermediate PCIe syncs.
+//! ForgeStream GPU-Resident & Dual-Stream Ping-Pong Execution Engine:
+//! - Hadamard-Rotated `Q8_0` KV Cache (4x smaller KV VRAM, faster long-context FlashAttention)
+//! - Automatic VRAM Budgeting (`cuMemGetInfo_v2`) — zero manual `-ngl` guesswork
+//! - Tier 0 (Static GDDR7 VRAM) + Tier 1 (Pinned Host RAM + Dual-Stream Async Ping-Pong DMA)
+//! - VRAM-to-VRAM Prefix Checkpointing (`cuMemcpyDtoDAsync_v2`)
 
 use std::sync::Arc;
 
 use forge_backend::{
-    ComputeBackend, DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams, RopeParams,
+    ComputeBackend, DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams, PinnedBuf, RopeParams,
 };
-use forge_core::{DType, ForgeError, Result};
+use forge_core::{DType, ForgeError, Result, TensorView};
 
 use crate::{LayerMixer, ModelArch, TransformerModel};
 
 pub const MAX_GPU_TILE: usize = 32;
+
+/// Live memory tiering telemetry exposed via `/api/diagnostics` and `forge diag`.
+#[derive(Debug, Clone)]
+pub struct GpuTierStats {
+    pub kv_format: &'static str,
+    pub vram_total_mb: usize,
+    pub vram_free_mb: usize,
+    pub tier0_layers: usize,
+    pub tier1_streamed_layers: usize,
+    pub kv_budget_mb: usize,
+    pub weights_vram_mb: usize,
+}
 
 fn gpu_dtype_supported(dt: DType) -> bool {
     matches!(
         dt,
         DType::F32 | DType::F16 | DType::Q8_0 | DType::Q4_0 | DType::Q4K | DType::Q6K
     )
+}
+
+#[inline]
+fn align256(n: usize) -> usize {
+    (n + 255) & !255
 }
 
 fn upload_vec(gpu: &dyn GpuBackend, v: &[f32]) -> Result<DeviceBuf> {
@@ -31,6 +50,41 @@ fn upload_opt_vec(gpu: &dyn GpuBackend, v: Option<&[f32]>) -> Result<Option<Devi
         Some(slice) => Ok(Some(upload_vec(gpu, slice)?)),
         None => Ok(None),
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TensorSlotMeta {
+    offset: usize,
+    dtype: DType,
+    rows: usize,
+    cols: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PackedMixerMeta {
+    Attention {
+        wq: TensorSlotMeta,
+        wk: TensorSlotMeta,
+        wv: TensorSlotMeta,
+        wo: TensorSlotMeta,
+    },
+    DeltaNet {
+        qkv_gate: TensorSlotMeta,
+        beta_alpha: TensorSlotMeta,
+        ssm_out: TensorSlotMeta,
+    },
+}
+
+/// A Tier-1 overflow layer packed into a single contiguous page-locked host RAM blob
+/// for peak PCIe Gen 4/5 async DMA into the 2-slot VRAM ping-pong ring.
+#[derive(Debug)]
+struct PinnedLayerBlob {
+    pinned: PinnedBuf,
+    total_bytes: usize,
+    mixer: PackedMixerMeta,
+    w_gate: TensorSlotMeta,
+    w_up: TensorSlotMeta,
+    w_down: TensorSlotMeta,
 }
 
 #[derive(Debug)]
@@ -63,19 +117,101 @@ pub(crate) struct GpuLayerWeights {
     mixer: GpuLayerMixer,
 }
 
-/// Pre-uploaded 1D norm/bias/SSM vectors in VRAM (quantized 2D weights are cached in `GpuBackend`).
+/// Pre-uploaded 1D vectors + Tier-0 static VRAM weights + optional Tier-1 pinned ping-pong ring.
 pub(crate) struct GpuModelWeights {
     backend: Arc<dyn ComputeBackend>,
     layers: Vec<GpuLayerWeights>,
     output_norm: DeviceBuf,
+    tier0_layers: usize,
+    overflow: Vec<PinnedLayerBlob>,
+    pingpong_slots: [DeviceBuf; 2],
+    pub(crate) stats: GpuTierStats,
 }
 
 impl std::fmt::Debug for GpuModelWeights {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuModelWeights")
-            .field("layers", &self.layers.len())
+            .field("tier0_layers", &self.tier0_layers)
+            .field("tier1_streamed_layers", &self.overflow.len())
             .finish()
     }
+}
+
+fn layer_weight_bytes(model: &TransformerModel, l: usize) -> usize {
+    let lw = &model.layers[l];
+    let mut tot = 0usize;
+    let mut add = |tv: TensorView<'_>| {
+        tot = align256(tot) + tv.data.len();
+    };
+    match &lw.mixer {
+        LayerMixer::Attention(att) => {
+            add(model.gguf.tensor_from_handle(&att.wq));
+            add(model.gguf.tensor_from_handle(&att.wk));
+            add(model.gguf.tensor_from_handle(&att.wv));
+            add(model.gguf.tensor_from_handle(&att.wo));
+        }
+        LayerMixer::DeltaNet(dn) => {
+            add(model.gguf.tensor_from_handle(&dn.qkv_gate));
+            add(model.gguf.tensor_from_handle(&dn.beta_alpha));
+            add(model.gguf.tensor_from_handle(&dn.ssm_out));
+        }
+    }
+    add(model.gguf.tensor_from_handle(&lw.w_gate));
+    add(model.gguf.tensor_from_handle(&lw.w_up));
+    add(model.gguf.tensor_from_handle(&lw.w_down));
+    align256(tot)
+}
+
+fn pack_overflow_layer(
+    gpu: &dyn GpuBackend,
+    model: &TransformerModel,
+    l: usize,
+) -> Result<PinnedLayerBlob> {
+    let lw = &model.layers[l];
+    let cap = layer_weight_bytes(model, l);
+    let mut staging = vec![0u8; cap];
+    let mut cursor = 0usize;
+
+    let mut append = |tv: TensorView<'_>| -> TensorSlotMeta {
+        cursor = align256(cursor);
+        let off = cursor;
+        staging[off..off + tv.data.len()].copy_from_slice(tv.data);
+        cursor = off + tv.data.len();
+        TensorSlotMeta {
+            offset: off,
+            dtype: tv.dtype,
+            rows: tv.rows(),
+            cols: tv.cols(),
+        }
+    };
+
+    let mixer = match &lw.mixer {
+        LayerMixer::Attention(att) => PackedMixerMeta::Attention {
+            wq: append(model.gguf.tensor_from_handle(&att.wq)),
+            wk: append(model.gguf.tensor_from_handle(&att.wk)),
+            wv: append(model.gguf.tensor_from_handle(&att.wv)),
+            wo: append(model.gguf.tensor_from_handle(&att.wo)),
+        },
+        LayerMixer::DeltaNet(dn) => PackedMixerMeta::DeltaNet {
+            qkv_gate: append(model.gguf.tensor_from_handle(&dn.qkv_gate)),
+            beta_alpha: append(model.gguf.tensor_from_handle(&dn.beta_alpha)),
+            ssm_out: append(model.gguf.tensor_from_handle(&dn.ssm_out)),
+        },
+    };
+    let w_gate = append(model.gguf.tensor_from_handle(&lw.w_gate));
+    let w_up = append(model.gguf.tensor_from_handle(&lw.w_up));
+    let w_down = append(model.gguf.tensor_from_handle(&lw.w_down));
+    let total_bytes = align256(cursor);
+
+    let pinned = gpu.alloc_pinned_from(&staging[..total_bytes])?;
+    Ok(PinnedLayerBlob {
+        pinned,
+        total_bytes,
+        mixer,
+        w_gate,
+        w_up,
+        w_down,
+    })
 }
 
 impl GpuModelWeights {
@@ -85,7 +221,6 @@ impl GpuModelWeights {
         if cfg.head_dim > 256 || cfg.ssm_state_size > 256 {
             return None;
         }
-        // Verify every 2D projection weight uses a GPU-supported quantization format.
         let out_tv = model.gguf.tensor_from_handle(&model.out_handle);
         if !gpu_dtype_supported(out_tv.dtype) {
             return None;
@@ -114,17 +249,81 @@ impl GpuModelWeights {
             }
         }
 
-        // Upload 1D vectors and pre-upload all 2D quantized weight matrices into GDDR7 VRAM once.
-        let mut layers = Vec::with_capacity(model.layers.len());
+        // Compute exact VRAM budget using Hadamard-Q8_0 KV sizing (4x smaller than F32!)
+        let (free_vram, total_vram) = gpu.vram_info().ok()?;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let conv_hist_len = cfg.ssm_conv_kernel.saturating_sub(1) * qkv_dim;
+        let state_len = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
+
+        let mut kv_bytes = 0usize;
         for lw in &model.layers {
+            match lw.mixer {
+                LayerMixer::Attention(_) => {
+                    // int8 K + int8 V + f32 k_scale + f32 v_scale
+                    kv_bytes += cfg.max_seq_len * kv_dim * 2 + cfg.max_seq_len * cfg.n_kv_heads * 8;
+                }
+                LayerMixer::DeltaNet(_) => {
+                    kv_bytes += (conv_hist_len + state_len) * 4;
+                }
+            }
+        }
+        // Account for activation scratch (~64 MiB), output head, and safety reserve (default 640 MiB).
+        let reserve_mb = std::env::var("FORGE_VRAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(640);
+        let scratch_and_out = 64 * 1024 * 1024 + out_tv.data.len() + reserve_mb * 1024 * 1024;
+        let per_layer_sizes: Vec<usize> = (0..model.layers.len())
+            .map(|l| layer_weight_bytes(model, l))
+            .collect();
+        let max_layer_bytes = per_layer_sizes.iter().copied().max().unwrap_or(0);
+        let total_layer_bytes: usize = per_layer_sizes.iter().sum();
+
+        // Decide how many layers stay statically pinned in Tier-0 VRAM vs Tier-1 Ping-Pong Stream.
+        let forced_gpu_layers = std::env::var("FORGE_GPU_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+
+        let avail_for_weights = free_vram.saturating_sub(kv_bytes + scratch_and_out);
+        let tier0_layers = if let Some(forced) = forced_gpu_layers {
+            forced.min(model.layers.len())
+        } else if total_layer_bytes <= avail_for_weights {
+            model.layers.len()
+        } else {
+            // Reserve 2 ping-pong staging slots so overflow layers stream at peak PCIe Gen 5 DMA!
+            let budget_with_ring = avail_for_weights.saturating_sub(max_layer_bytes * 2);
+            let mut used = 0usize;
+            let mut count = 0usize;
+            for &sz in &per_layer_sizes {
+                if used + sz <= budget_with_ring {
+                    used += sz;
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            count
+        };
+
+        // Upload 1D norms/biases for all layers (tiny, <4 MiB total) + Tier-0 static 2D weights.
+        let mut layers = Vec::with_capacity(model.layers.len());
+        let mut overflow = Vec::with_capacity(model.layers.len().saturating_sub(tier0_layers));
+        let mut weights_vram_bytes = out_tv.data.len();
+
+        for (l, lw) in model.layers.iter().enumerate() {
             let attn_norm = upload_vec(gpu, &lw.attn_norm).ok()?;
             let ffn_norm = upload_vec(gpu, &lw.ffn_norm).ok()?;
+            let is_tier0 = l < tier0_layers;
+
             let mixer = match &lw.mixer {
                 LayerMixer::Attention(att) => {
-                    gpu.preupload_weight(&model.gguf.tensor_from_handle(&att.wq)).ok()?;
-                    gpu.preupload_weight(&model.gguf.tensor_from_handle(&att.wk)).ok()?;
-                    gpu.preupload_weight(&model.gguf.tensor_from_handle(&att.wv)).ok()?;
-                    gpu.preupload_weight(&model.gguf.tensor_from_handle(&att.wo)).ok()?;
+                    if is_tier0 {
+                        gpu.preupload_weight(&model.gguf.tensor_from_handle(&att.wq)).ok()?;
+                        gpu.preupload_weight(&model.gguf.tensor_from_handle(&att.wk)).ok()?;
+                        gpu.preupload_weight(&model.gguf.tensor_from_handle(&att.wv)).ok()?;
+                        gpu.preupload_weight(&model.gguf.tensor_from_handle(&att.wo)).ok()?;
+                    }
                     GpuLayerMixer::Attention(GpuAttnNorms {
                         q_bias: upload_opt_vec(gpu, att.q_bias.as_deref()).ok()?,
                         k_bias: upload_opt_vec(gpu, att.k_bias.as_deref()).ok()?,
@@ -134,9 +333,11 @@ impl GpuModelWeights {
                     })
                 }
                 LayerMixer::DeltaNet(dn) => {
-                    gpu.preupload_weight(&model.gguf.tensor_from_handle(&dn.qkv_gate)).ok()?;
-                    gpu.preupload_weight(&model.gguf.tensor_from_handle(&dn.beta_alpha)).ok()?;
-                    gpu.preupload_weight(&model.gguf.tensor_from_handle(&dn.ssm_out)).ok()?;
+                    if is_tier0 {
+                        gpu.preupload_weight(&model.gguf.tensor_from_handle(&dn.qkv_gate)).ok()?;
+                        gpu.preupload_weight(&model.gguf.tensor_from_handle(&dn.beta_alpha)).ok()?;
+                        gpu.preupload_weight(&model.gguf.tensor_from_handle(&dn.ssm_out)).ok()?;
+                    }
                     GpuLayerMixer::DeltaNet(GpuDeltaNetNorms {
                         conv1d: upload_vec(gpu, &dn.conv1d).ok()?,
                         ssm_a: upload_vec(gpu, &dn.ssm_a).ok()?,
@@ -145,22 +346,53 @@ impl GpuModelWeights {
                     })
                 }
             };
-            gpu.preupload_weight(&model.gguf.tensor_from_handle(&lw.w_gate)).ok()?;
-            gpu.preupload_weight(&model.gguf.tensor_from_handle(&lw.w_up)).ok()?;
-            gpu.preupload_weight(&model.gguf.tensor_from_handle(&lw.w_down)).ok()?;
+
+            if is_tier0 {
+                gpu.preupload_weight(&model.gguf.tensor_from_handle(&lw.w_gate)).ok()?;
+                gpu.preupload_weight(&model.gguf.tensor_from_handle(&lw.w_up)).ok()?;
+                gpu.preupload_weight(&model.gguf.tensor_from_handle(&lw.w_down)).ok()?;
+                weights_vram_bytes += per_layer_sizes[l];
+            } else {
+                overflow.push(pack_overflow_layer(gpu, model, l).ok()?);
+            }
+
             layers.push(GpuLayerWeights {
                 attn_norm,
                 ffn_norm,
                 mixer,
             });
         }
+
+        let pingpong_slots = if !overflow.is_empty() {
+            let slot_sz = overflow.iter().map(|b| b.total_bytes).max().unwrap_or(0);
+            weights_vram_bytes += slot_sz * 2;
+            [gpu.alloc_bytes(slot_sz).ok()?, gpu.alloc_bytes(slot_sz).ok()?]
+        } else {
+            [DeviceBuf::NULL, DeviceBuf::NULL]
+        };
+
         gpu.preupload_weight(&out_tv).ok()?;
         let output_norm = upload_vec(gpu, &model.output_norm).ok()?;
+        let (free_after, _) = gpu.vram_info().unwrap_or((0, total_vram));
+
+        let stats = GpuTierStats {
+            kv_format: "Hadamard-Q8_0",
+            vram_total_mb: total_vram / (1024 * 1024),
+            vram_free_mb: free_after / (1024 * 1024),
+            tier0_layers,
+            tier1_streamed_layers: overflow.len(),
+            kv_budget_mb: kv_bytes / (1024 * 1024),
+            weights_vram_mb: weights_vram_bytes / (1024 * 1024),
+        };
 
         Some(Self {
             backend: Arc::clone(&model.backend),
             layers,
             output_norm,
+            tier0_layers,
+            overflow,
+            pingpong_slots,
+            stats,
         })
     }
 }
@@ -169,6 +401,12 @@ impl Drop for GpuModelWeights {
     fn drop(&mut self) {
         if let Some(gpu) = self.backend.as_gpu() {
             let _ = gpu.free_buf(self.output_norm);
+            for slot in self.pingpong_slots {
+                let _ = gpu.free_buf(slot);
+            }
+            for blob in &self.overflow {
+                let _ = gpu.free_pinned(blob.pinned);
+            }
             for lw in &self.layers {
                 let _ = gpu.free_buf(lw.attn_norm);
                 let _ = gpu.free_buf(lw.ffn_norm);
@@ -198,14 +436,22 @@ struct GpuDeltaNetState {
     state_len: usize,
 }
 
-/// Compact VRAM prefix snapshot for instant (`<0.1 ms`) D2D system-prompt checkpoint restoration.
+#[derive(Debug)]
+struct GpuKvQ8Layer {
+    k_q8: DeviceBuf,
+    k_scale: DeviceBuf,
+    v_q8: DeviceBuf,
+    v_scale: DeviceBuf,
+}
+
+/// Compact VRAM prefix snapshot storing Hadamard-Q8_0 KV slices + DeltaNet state.
 pub(crate) struct GpuPrefixSnapshot {
     backend: Arc<dyn ComputeBackend>,
     pub(crate) tokens: Vec<u32>,
     kv_len: usize,
     kv_dim: usize,
-    k: Vec<DeviceBuf>,
-    v: Vec<DeviceBuf>,
+    n_kv_heads: usize,
+    kv: Vec<Option<GpuKvQ8Layer>>,
     ssm: Vec<Option<GpuDeltaNetState>>,
 }
 
@@ -220,8 +466,12 @@ impl std::fmt::Debug for GpuPrefixSnapshot {
 impl Drop for GpuPrefixSnapshot {
     fn drop(&mut self) {
         if let Some(gpu) = self.backend.as_gpu() {
-            for &b in &self.k { let _ = gpu.free_buf(b); }
-            for &b in &self.v { let _ = gpu.free_buf(b); }
+            for layer in self.kv.iter().flatten() {
+                let _ = gpu.free_buf(layer.k_q8);
+                let _ = gpu.free_buf(layer.k_scale);
+                let _ = gpu.free_buf(layer.v_q8);
+                let _ = gpu.free_buf(layer.v_scale);
+            }
             for s in self.ssm.iter().flatten() {
                 let _ = gpu.free_buf(s.conv_hist);
                 let _ = gpu.free_buf(s.state);
@@ -230,15 +480,14 @@ impl Drop for GpuPrefixSnapshot {
     }
 }
 
-/// Full GPU-resident session state (VRAM KV cache, VRAM DeltaNet states, and persistent scratch buffers).
+/// Full GPU-resident session state (Hadamard-Q8_0 KV cache, VRAM DeltaNet states, and scratch buffers).
 pub(crate) struct GpuSessionState {
     backend: Arc<dyn ComputeBackend>,
     max_seq: usize,
     kv_dim: usize,
-    k: Vec<DeviceBuf>,
-    v: Vec<DeviceBuf>,
+    n_kv_heads: usize,
+    kv: Vec<Option<GpuKvQ8Layer>>,
     ssm: Vec<Option<GpuDeltaNetState>>,
-    // Reusable VRAM scratch buffers sized for up to `MAX_GPU_TILE` tokens
     d_x: DeviceBuf,
     d_xb: DeviceBuf,
     d_xb2: DeviceBuf,
@@ -280,8 +529,7 @@ impl GpuSessionState {
         let conv_hist_len = cfg.ssm_conv_kernel.saturating_sub(1) * ssm_qkv_dim;
         let state_len = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
 
-        let mut k = Vec::with_capacity(cfg.n_layers);
-        let mut v = Vec::with_capacity(cfg.n_layers);
+        let mut kv = Vec::with_capacity(cfg.n_layers);
         let mut ssm = Vec::with_capacity(cfg.n_layers);
         let mut has_attn = false;
         let mut has_gated_q = false;
@@ -294,14 +542,17 @@ impl GpuSessionState {
                     if att.gated_q {
                         has_gated_q = true;
                     }
-                    k.push(gpu.alloc_f32(cfg.max_seq_len * kv_dim).ok()?);
-                    v.push(gpu.alloc_f32(cfg.max_seq_len * kv_dim).ok()?);
+                    kv.push(Some(GpuKvQ8Layer {
+                        k_q8: gpu.alloc_bytes(cfg.max_seq_len * kv_dim).ok()?,
+                        k_scale: gpu.alloc_f32(cfg.max_seq_len * cfg.n_kv_heads).ok()?,
+                        v_q8: gpu.alloc_bytes(cfg.max_seq_len * kv_dim).ok()?,
+                        v_scale: gpu.alloc_f32(cfg.max_seq_len * cfg.n_kv_heads).ok()?,
+                    }));
                     ssm.push(None);
                 }
                 LayerMixer::DeltaNet(_) => {
                     has_ssm = true;
-                    k.push(DeviceBuf::NULL);
-                    v.push(DeviceBuf::NULL);
+                    kv.push(None);
                     ssm.push(Some(GpuDeltaNetState {
                         conv_hist: gpu.alloc_f32(conv_hist_len).ok()?,
                         conv_hist_len,
@@ -317,8 +568,8 @@ impl GpuSessionState {
             backend: Arc::clone(&model.backend),
             max_seq: cfg.max_seq_len,
             kv_dim,
-            k,
-            v,
+            n_kv_heads: cfg.n_kv_heads,
+            kv,
             ssm,
             d_x: gpu.alloc_f32(b * cfg.dim).ok()?,
             d_xb: gpu.alloc_f32(b * cfg.dim).ok()?,
@@ -345,16 +596,13 @@ impl GpuSessionState {
         let Some(gpu) = self.backend.as_gpu() else {
             return Ok(());
         };
-        let kv_floats = self.max_seq * self.kv_dim;
-        for &buf in &self.k {
-            if buf.0 != 0 {
-                gpu.zero_f32(buf, kv_floats)?;
-            }
-        }
-        for &buf in &self.v {
-            if buf.0 != 0 {
-                gpu.zero_f32(buf, kv_floats)?;
-            }
+        let kv_bytes = self.max_seq * self.kv_dim;
+        let sc_floats = self.max_seq * self.n_kv_heads;
+        for layer in self.kv.iter().flatten() {
+            gpu.zero_bytes(layer.k_q8, kv_bytes)?;
+            gpu.zero_f32(layer.k_scale, sc_floats)?;
+            gpu.zero_bytes(layer.v_q8, kv_bytes)?;
+            gpu.zero_f32(layer.v_scale, sc_floats)?;
         }
         for s in self.ssm.iter().flatten() {
             gpu.zero_f32(s.conv_hist, s.conv_hist_len)?;
@@ -368,23 +616,30 @@ impl GpuSessionState {
             return Ok(());
         };
         let len = tokens.len().min(self.max_seq);
-        let span = len * self.kv_dim;
-        let mut k_snap = Vec::with_capacity(self.k.len());
-        let mut v_snap = Vec::with_capacity(self.v.len());
+        let q8_span = len * self.kv_dim;
+        let sc_span = len * self.n_kv_heads;
+        let mut kv_snap = Vec::with_capacity(self.kv.len());
         let mut ssm_snap = Vec::with_capacity(self.ssm.len());
 
-        for l in 0..self.k.len() {
-            if self.k[l].0 != 0 {
-                let kb = gpu.alloc_f32(span)?;
-                let vb = gpu.alloc_f32(span)?;
-                gpu.copy_d2d_f32(kb, 0, self.k[l], 0, span)?;
-                gpu.copy_d2d_f32(vb, 0, self.v[l], 0, span)?;
-                k_snap.push(kb);
-                v_snap.push(vb);
+        for l in 0..self.kv.len() {
+            if let Some(layer) = &self.kv[l] {
+                let kq = gpu.alloc_bytes(q8_span)?;
+                let ks = gpu.alloc_f32(sc_span)?;
+                let vq = gpu.alloc_bytes(q8_span)?;
+                let vs = gpu.alloc_f32(sc_span)?;
+                gpu.copy_d2d_bytes(kq, 0, layer.k_q8, 0, q8_span)?;
+                gpu.copy_d2d_f32(ks, 0, layer.k_scale, 0, sc_span)?;
+                gpu.copy_d2d_bytes(vq, 0, layer.v_q8, 0, q8_span)?;
+                gpu.copy_d2d_f32(vs, 0, layer.v_scale, 0, sc_span)?;
+                kv_snap.push(Some(GpuKvQ8Layer {
+                    k_q8: kq,
+                    k_scale: ks,
+                    v_q8: vq,
+                    v_scale: vs,
+                }));
                 ssm_snap.push(None);
             } else {
-                k_snap.push(DeviceBuf::NULL);
-                v_snap.push(DeviceBuf::NULL);
+                kv_snap.push(None);
                 if let Some(s) = &self.ssm[l] {
                     let ch = gpu.alloc_f32(s.conv_hist_len)?;
                     let st = gpu.alloc_f32(s.state_len)?;
@@ -406,8 +661,8 @@ impl GpuSessionState {
             tokens: tokens[..len].to_vec(),
             kv_len: len,
             kv_dim: self.kv_dim,
-            k: k_snap,
-            v: v_snap,
+            n_kv_heads: self.n_kv_heads,
+            kv: kv_snap,
             ssm: ssm_snap,
         });
         Ok(())
@@ -420,11 +675,14 @@ impl GpuSessionState {
         let Some(snap) = &self.system_checkpoint else {
             return Ok(0);
         };
-        let span = snap.kv_len * snap.kv_dim;
-        for l in 0..self.k.len() {
-            if self.k[l].0 != 0 && snap.k[l].0 != 0 {
-                gpu.copy_d2d_f32(self.k[l], 0, snap.k[l], 0, span)?;
-                gpu.copy_d2d_f32(self.v[l], 0, snap.v[l], 0, span)?;
+        let q8_span = snap.kv_len * snap.kv_dim;
+        let sc_span = snap.kv_len * snap.n_kv_heads;
+        for l in 0..self.kv.len() {
+            if let (Some(dst), Some(src)) = (&self.kv[l], &snap.kv[l]) {
+                gpu.copy_d2d_bytes(dst.k_q8, 0, src.k_q8, 0, q8_span)?;
+                gpu.copy_d2d_f32(dst.k_scale, 0, src.k_scale, 0, sc_span)?;
+                gpu.copy_d2d_bytes(dst.v_q8, 0, src.v_q8, 0, q8_span)?;
+                gpu.copy_d2d_f32(dst.v_scale, 0, src.v_scale, 0, sc_span)?;
             }
             if let (Some(dst), Some(src)) = (&self.ssm[l], &snap.ssm[l]) {
                 gpu.copy_d2d_f32(dst.conv_hist, 0, src.conv_hist, 0, dst.conv_hist_len)?;
@@ -438,8 +696,12 @@ impl GpuSessionState {
 impl Drop for GpuSessionState {
     fn drop(&mut self) {
         if let Some(gpu) = self.backend.as_gpu() {
-            for &b in &self.k { let _ = gpu.free_buf(b); }
-            for &b in &self.v { let _ = gpu.free_buf(b); }
+            for layer in self.kv.iter().flatten() {
+                let _ = gpu.free_buf(layer.k_q8);
+                let _ = gpu.free_buf(layer.k_scale);
+                let _ = gpu.free_buf(layer.v_q8);
+                let _ = gpu.free_buf(layer.v_scale);
+            }
             for s in self.ssm.iter().flatten() {
                 let _ = gpu.free_buf(s.conv_hist);
                 let _ = gpu.free_buf(s.state);
@@ -468,9 +730,9 @@ impl Drop for GpuSessionState {
     }
 }
 
-/// Execute `tokens` (`1..=MAX_GPU_TILE`) starting at `start_pos` 100% inside GPU VRAM.
-/// Performs ONE tiny HtoD upload for embeddings, ZERO intermediate host syncs across all layers,
-/// and ONE DtoH download ONLY when `logits_out` is `Some`.
+/// Execute `tokens` (`1..=MAX_GPU_TILE`) starting at `start_pos` using ForgeStream:
+/// Tier-0 layers run from static GDDR7 VRAM; Tier-1 overflow layers stream asynchronously
+/// over PCIe via `copy_stream` into a 2-slot ping-pong ring overlapped with `compute_stream`.
 pub(crate) fn forward_gpu_batch(
     model: &TransformerModel,
     tokens: &[u32],
@@ -524,141 +786,124 @@ pub(crate) fn forward_gpu_batch(
     }
     gpu.upload_f32(st.d_x, &st.host_x[..batch * cfg.dim])?;
 
-    // 2. Enqueue all transformer / DeltaNet layers asynchronously on GPU (ZERO syncs!).
+    // If Tier-1 overflow streaming is active, kick off prefetch of overflow[0] right away
+    // so PCIe DMA overlaps with Tier-0 layers!
+    if !gw.overflow.is_empty() {
+        gpu.stream_prefetch_slot(0, gw.pingpong_slots[0], gw.overflow[0].pinned, gw.overflow[0].total_bytes)?;
+    }
+
+    // 2. Enqueue all transformer / DeltaNet layers asynchronously (ZERO CPU syncs!).
     for (l, (lw, glw)) in model.layers.iter().zip(gw.layers.iter()).enumerate() {
+        let overflow_idx = l.checked_sub(gw.tier0_layers);
+        let active_slot_buf = if let Some(oidx) = overflow_idx {
+            let slot = oidx & 1;
+            let next_slot = 1 - slot;
+            gpu.stream_wait_slot(slot)?;
+            // Overlap DMA of next overflow layer with GPU compute of current layer!
+            if oidx + 1 < gw.overflow.len() {
+                let next_blob = &gw.overflow[oidx + 1];
+                gpu.stream_prefetch_slot(
+                    next_slot,
+                    gw.pingpong_slots[next_slot],
+                    next_blob.pinned,
+                    next_blob.total_bytes,
+                )?;
+            }
+            Some((slot, gw.pingpong_slots[slot], &gw.overflow[oidx]))
+        } else {
+            None
+        };
+
         gpu.gpu_rmsnorm(st.d_x, glw.attn_norm, st.d_xb, batch, cfg.dim, cfg.rms_eps)?;
 
         match (&lw.mixer, &glw.mixer) {
             (LayerMixer::Attention(att), GpuLayerMixer::Attention(gatt)) => {
-                let wq = model.gguf.tensor_from_handle(&att.wq);
-                let wk = model.gguf.tensor_from_handle(&att.wk);
-                let wv = model.gguf.tensor_from_handle(&att.wv);
-                let wo = model.gguf.tensor_from_handle(&att.wo);
+                if let Some((_, slot_buf, blob)) = active_slot_buf {
+                    let PackedMixerMeta::Attention { wq, wk, wv, wo } = blob.mixer else {
+                        return Err(ForgeError::Backend("packed mixer mismatch".into()));
+                    };
+                    if att.gated_q {
+                        gpu.gpu_matvec_raw(slot_buf.offset_bytes(wq.offset), wq.dtype, wq.rows, wq.cols, st.d_xb, st.d_q_raw, batch)?;
+                        gpu.gpu_split_gated_q(st.d_q_raw, st.d_q, st.d_q_gate, batch, cfg.n_heads, cfg.head_dim)?;
+                    } else {
+                        gpu.gpu_matvec_raw(slot_buf.offset_bytes(wq.offset), wq.dtype, wq.rows, wq.cols, st.d_xb, st.d_q, batch)?;
+                    }
+                    gpu.gpu_matvec_raw(slot_buf.offset_bytes(wk.offset), wk.dtype, wk.rows, wk.cols, st.d_xb, st.d_k, batch)?;
+                    gpu.gpu_matvec_raw(slot_buf.offset_bytes(wv.offset), wv.dtype, wv.rows, wv.cols, st.d_xb, st.d_v, batch)?;
 
-                if att.gated_q {
-                    gpu.gpu_matvec(&wq, st.d_xb, st.d_q_raw, batch)?;
-                    gpu.gpu_split_gated_q(st.d_q_raw, st.d_q, st.d_q_gate, batch, cfg.n_heads, cfg.head_dim)?;
+                    apply_attn_core(gpu, cfg, att, gatt, st, l, start_pos, batch, q_dim, kv_dim)?;
+
+                    gpu.gpu_matvec_raw(slot_buf.offset_bytes(wo.offset), wo.dtype, wo.rows, wo.cols, st.d_attn_out, st.d_xb2, batch)?;
                 } else {
-                    gpu.gpu_matvec(&wq, st.d_xb, st.d_q, batch)?;
-                }
-                gpu.gpu_matvec(&wk, st.d_xb, st.d_k, batch)?;
-                gpu.gpu_matvec(&wv, st.d_xb, st.d_v, batch)?;
+                    let wq = model.gguf.tensor_from_handle(&att.wq);
+                    let wk = model.gguf.tensor_from_handle(&att.wk);
+                    let wv = model.gguf.tensor_from_handle(&att.wv);
+                    let wo = model.gguf.tensor_from_handle(&att.wo);
 
-                if let Some(qb) = gatt.q_bias {
-                    gpu.gpu_add_bias(st.d_q, qb, batch, q_dim)?;
-                }
-                if let Some(kb) = gatt.k_bias {
-                    gpu.gpu_add_bias(st.d_k, kb, batch, kv_dim)?;
-                }
-                if let Some(vb) = gatt.v_bias {
-                    gpu.gpu_add_bias(st.d_v, vb, batch, kv_dim)?;
-                }
-                if let Some(qn) = gatt.q_norm {
-                    gpu.gpu_qk_norm(st.d_q, qn, batch * cfg.n_heads, cfg.head_dim, cfg.rms_eps)?;
-                }
-                if let Some(kn) = gatt.k_norm {
-                    gpu.gpu_qk_norm(st.d_k, kn, batch * cfg.n_kv_heads, cfg.head_dim, cfg.rms_eps)?;
-                }
+                    if att.gated_q {
+                        gpu.gpu_matvec(&wq, st.d_xb, st.d_q_raw, batch)?;
+                        gpu.gpu_split_gated_q(st.d_q_raw, st.d_q, st.d_q_gate, batch, cfg.n_heads, cfg.head_dim)?;
+                    } else {
+                        gpu.gpu_matvec(&wq, st.d_xb, st.d_q, batch)?;
+                    }
+                    gpu.gpu_matvec(&wk, st.d_xb, st.d_k, batch)?;
+                    gpu.gpu_matvec(&wv, st.d_xb, st.d_v, batch)?;
 
-                gpu.gpu_rope(
-                    st.d_q,
-                    batch,
-                    RopeParams {
-                        n_heads: cfg.n_heads,
-                        head_dim: cfg.head_dim,
-                        rot_dim: cfg.rot_dim,
-                        pos: start_pos,
-                        freq_base: cfg.rope_freq_base,
-                        neox: cfg.neox_rope,
-                    },
-                )?;
-                gpu.gpu_rope(
-                    st.d_k,
-                    batch,
-                    RopeParams {
-                        n_heads: cfg.n_kv_heads,
-                        head_dim: cfg.head_dim,
-                        rot_dim: cfg.rot_dim,
-                        pos: start_pos,
-                        freq_base: cfg.rope_freq_base,
-                        neox: cfg.neox_rope,
-                    },
-                )?;
+                    apply_attn_core(gpu, cfg, att, gatt, st, l, start_pos, batch, q_dim, kv_dim)?;
 
-                gpu.gpu_attn_gqa_kv(
-                    st.d_q,
-                    st.d_k,
-                    st.d_v,
-                    st.k[l],
-                    st.v[l],
-                    att.gated_q.then_some(st.d_q_gate),
-                    st.d_attn_out,
-                    GpuAttnParams {
-                        n_heads: cfg.n_heads,
-                        n_kv_heads: cfg.n_kv_heads,
-                        head_dim: cfg.head_dim,
-                        start_pos,
-                        batch,
-                    },
-                )?;
-
-                gpu.gpu_matvec(&wo, st.d_attn_out, st.d_xb2, batch)?;
+                    gpu.gpu_matvec(&wo, st.d_attn_out, st.d_xb2, batch)?;
+                }
             }
             (LayerMixer::DeltaNet(dn), GpuLayerMixer::DeltaNet(gdn)) => {
-                let w_qkv_gate = model.gguf.tensor_from_handle(&dn.qkv_gate);
-                let w_ba = model.gguf.tensor_from_handle(&dn.beta_alpha);
-                let w_out = model.gguf.tensor_from_handle(&dn.ssm_out);
-
-                gpu.gpu_matvec(&w_qkv_gate, st.d_xb, st.d_ssm_qkv_gate, batch)?;
-                gpu.gpu_matvec(&w_ba, st.d_xb, st.d_ssm_ba, batch)?;
-
-                let ssm_st = st.ssm[l]
-                    .as_ref()
-                    .ok_or_else(|| ForgeError::Backend("missing GPU DeltaNet state".into()))?;
-                let params = GpuDeltaNetParams {
-                    qkv_dim: ssm_qkv_dim,
-                    qkv_gate_stride: ssm_qkv_gate_dim,
-                    conv_k: cfg.ssm_conv_kernel,
-                    n_k_heads: cfg.ssm_group_count,
-                    n_v_heads: cfg.ssm_time_step_rank,
-                    d_state: cfg.ssm_state_size,
-                    batch,
-                    eps: cfg.rms_eps,
-                };
-                gpu.gpu_deltanet_step(
-                    st.d_ssm_qkv_gate,
-                    st.d_ssm_ba,
-                    gdn.conv1d,
-                    gdn.ssm_a,
-                    gdn.ssm_dt_bias,
-                    gdn.ssm_norm,
-                    ssm_st.conv_hist,
-                    st.d_ssm_conv,
-                    ssm_st.state,
-                    st.d_ssm_out,
-                    params,
-                )?;
-
-                gpu.gpu_matvec(&w_out, st.d_ssm_out, st.d_xb2, batch)?;
+                if let Some((_, slot_buf, blob)) = active_slot_buf {
+                    let PackedMixerMeta::DeltaNet { qkv_gate, beta_alpha, ssm_out } = blob.mixer else {
+                        return Err(ForgeError::Backend("packed mixer mismatch".into()));
+                    };
+                    gpu.gpu_matvec_raw(slot_buf.offset_bytes(qkv_gate.offset), qkv_gate.dtype, qkv_gate.rows, qkv_gate.cols, st.d_xb, st.d_ssm_qkv_gate, batch)?;
+                    gpu.gpu_matvec_raw(slot_buf.offset_bytes(beta_alpha.offset), beta_alpha.dtype, beta_alpha.rows, beta_alpha.cols, st.d_xb, st.d_ssm_ba, batch)?;
+                    run_deltanet_core(gpu, cfg, gdn, st, l, batch, ssm_qkv_dim, ssm_qkv_gate_dim)?;
+                    gpu.gpu_matvec_raw(slot_buf.offset_bytes(ssm_out.offset), ssm_out.dtype, ssm_out.rows, ssm_out.cols, st.d_ssm_out, st.d_xb2, batch)?;
+                } else {
+                    let w_qkv_gate = model.gguf.tensor_from_handle(&dn.qkv_gate);
+                    let w_ba = model.gguf.tensor_from_handle(&dn.beta_alpha);
+                    let w_out = model.gguf.tensor_from_handle(&dn.ssm_out);
+                    gpu.gpu_matvec(&w_qkv_gate, st.d_xb, st.d_ssm_qkv_gate, batch)?;
+                    gpu.gpu_matvec(&w_ba, st.d_xb, st.d_ssm_ba, batch)?;
+                    run_deltanet_core(gpu, cfg, gdn, st, l, batch, ssm_qkv_dim, ssm_qkv_gate_dim)?;
+                    gpu.gpu_matvec(&w_out, st.d_ssm_out, st.d_xb2, batch)?;
+                }
             }
             _ => return Err(ForgeError::Backend("layer mixer mismatch".into())),
         }
 
         gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
 
-        // FFN block (100% GPU-resident)
+        // FFN block
         gpu.gpu_rmsnorm(st.d_x, glw.ffn_norm, st.d_xb, batch, cfg.dim, cfg.rms_eps)?;
-        let w_gate = model.gguf.tensor_from_handle(&lw.w_gate);
-        let w_up = model.gguf.tensor_from_handle(&lw.w_up);
-        let w_down = model.gguf.tensor_from_handle(&lw.w_down);
-        gpu.gpu_matvec(&w_gate, st.d_xb, st.d_ffn_gate, batch)?;
-        gpu.gpu_matvec(&w_up, st.d_xb, st.d_ffn_up, batch)?;
-        if cfg.arch == ModelArch::Gemma {
-            gpu.gpu_gelu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
+        if let Some((slot, slot_buf, blob)) = active_slot_buf {
+            let (wg, wu, wd) = (blob.w_gate, blob.w_up, blob.w_down);
+            gpu.gpu_matvec_raw(slot_buf.offset_bytes(wg.offset), wg.dtype, wg.rows, wg.cols, st.d_xb, st.d_ffn_gate, batch)?;
+            gpu.gpu_matvec_raw(slot_buf.offset_bytes(wu.offset), wu.dtype, wu.rows, wu.cols, st.d_xb, st.d_ffn_up, batch)?;
+            if cfg.arch == ModelArch::Gemma {
+                gpu.gpu_gelu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
+            } else {
+                gpu.gpu_silu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
+            }
+            gpu.gpu_matvec_raw(slot_buf.offset_bytes(wd.offset), wd.dtype, wd.rows, wd.cols, st.d_ffn_gate, st.d_xb2, batch)?;
+            gpu.stream_release_slot(slot)?;
         } else {
-            gpu.gpu_silu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
+            let w_gate = model.gguf.tensor_from_handle(&lw.w_gate);
+            let w_up = model.gguf.tensor_from_handle(&lw.w_up);
+            let w_down = model.gguf.tensor_from_handle(&lw.w_down);
+            gpu.gpu_matvec(&w_gate, st.d_xb, st.d_ffn_gate, batch)?;
+            gpu.gpu_matvec(&w_up, st.d_xb, st.d_ffn_up, batch)?;
+            if cfg.arch == ModelArch::Gemma {
+                gpu.gpu_gelu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
+            } else {
+                gpu.gpu_silu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
+            }
+            gpu.gpu_matvec(&w_down, st.d_ffn_gate, st.d_xb2, batch)?;
         }
-        gpu.gpu_matvec(&w_down, st.d_ffn_gate, st.d_xb2, batch)?;
         gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
     }
 
@@ -671,4 +916,119 @@ pub(crate) fn forward_gpu_batch(
         gpu.download_f32(st.d_logits, logits)?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_attn_core(
+    gpu: &dyn GpuBackend,
+    cfg: &crate::ModelConfig,
+    att: &crate::StandardAttnWeights,
+    gatt: &GpuAttnNorms,
+    st: &GpuSessionState,
+    l: usize,
+    start_pos: usize,
+    batch: usize,
+    q_dim: usize,
+    kv_dim: usize,
+) -> Result<()> {
+    if let Some(qb) = gatt.q_bias {
+        gpu.gpu_add_bias(st.d_q, qb, batch, q_dim)?;
+    }
+    if let Some(kb) = gatt.k_bias {
+        gpu.gpu_add_bias(st.d_k, kb, batch, kv_dim)?;
+    }
+    if let Some(vb) = gatt.v_bias {
+        gpu.gpu_add_bias(st.d_v, vb, batch, kv_dim)?;
+    }
+    if let Some(qn) = gatt.q_norm {
+        gpu.gpu_qk_norm(st.d_q, qn, batch * cfg.n_heads, cfg.head_dim, cfg.rms_eps)?;
+    }
+    if let Some(kn) = gatt.k_norm {
+        gpu.gpu_qk_norm(st.d_k, kn, batch * cfg.n_kv_heads, cfg.head_dim, cfg.rms_eps)?;
+    }
+
+    gpu.gpu_rope(
+        st.d_q,
+        batch,
+        RopeParams {
+            n_heads: cfg.n_heads,
+            head_dim: cfg.head_dim,
+            rot_dim: cfg.rot_dim,
+            pos: start_pos,
+            freq_base: cfg.rope_freq_base,
+            neox: cfg.neox_rope,
+        },
+    )?;
+    gpu.gpu_rope(
+        st.d_k,
+        batch,
+        RopeParams {
+            n_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+            rot_dim: cfg.rot_dim,
+            pos: start_pos,
+            freq_base: cfg.rope_freq_base,
+            neox: cfg.neox_rope,
+        },
+    )?;
+
+    let kv_layer = st.kv[l]
+        .as_ref()
+        .ok_or_else(|| ForgeError::Backend("missing GPU Q8_0 KV layer".into()))?;
+    gpu.gpu_attn_gqa_q8(
+        st.d_q,
+        st.d_k,
+        st.d_v,
+        kv_layer.k_q8,
+        kv_layer.k_scale,
+        kv_layer.v_q8,
+        kv_layer.v_scale,
+        att.gated_q.then_some(st.d_q_gate),
+        st.d_attn_out,
+        GpuAttnParams {
+            n_heads: cfg.n_heads,
+            n_kv_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+            start_pos,
+            batch,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_deltanet_core(
+    gpu: &dyn GpuBackend,
+    cfg: &crate::ModelConfig,
+    gdn: &GpuDeltaNetNorms,
+    st: &GpuSessionState,
+    l: usize,
+    batch: usize,
+    ssm_qkv_dim: usize,
+    ssm_qkv_gate_dim: usize,
+) -> Result<()> {
+    let ssm_st = st.ssm[l]
+        .as_ref()
+        .ok_or_else(|| ForgeError::Backend("missing GPU DeltaNet state".into()))?;
+    gpu.gpu_deltanet_step(
+        st.d_ssm_qkv_gate,
+        st.d_ssm_ba,
+        gdn.conv1d,
+        gdn.ssm_a,
+        gdn.ssm_dt_bias,
+        gdn.ssm_norm,
+        ssm_st.conv_hist,
+        st.d_ssm_conv,
+        ssm_st.state,
+        st.d_ssm_out,
+        GpuDeltaNetParams {
+            qkv_dim: ssm_qkv_dim,
+            qkv_gate_stride: ssm_qkv_gate_dim,
+            conv_k: cfg.ssm_conv_kernel,
+            n_k_heads: cfg.ssm_group_count,
+            n_v_heads: cfg.ssm_time_step_rank,
+            d_state: cfg.ssm_state_size,
+            batch,
+            eps: cfg.rms_eps,
+        },
+    )
 }

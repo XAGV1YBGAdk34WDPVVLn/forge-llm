@@ -10,6 +10,7 @@ use forge_core::quant::dequantize_row;
 use forge_core::{ForgeError, Result, ScratchArena};
 use forge_gguf::{GgufFile, MetadataValue, TensorHandle};
 pub use forge_tokenizer::{ChatTurn, Tokenizer};
+pub use gpu_runtime::GpuTierStats;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelArch {
@@ -54,7 +55,7 @@ impl ModelConfig {
             .unwrap_or("llama")
             .to_owned();
         let arch = match arch_name.as_str() {
-            "llama" | "mistral" => ModelArch::Llama,
+            "llama" | "mistral" | "mistral3" | "ministral3" => ModelArch::Llama,
             "qwen2" | "qwen2moe" => ModelArch::Qwen2,
             "qwen3" => ModelArch::Qwen3,
             "qwen35" => ModelArch::Qwen35,
@@ -709,6 +710,10 @@ impl TransformerModel {
 
     pub fn new_kv_cache(&self) -> KvCache {
         KvCache::new_for_model(self)
+    }
+
+    pub fn gpu_tier_stats(&self) -> Option<&GpuTierStats> {
+        self.gpu_weights.as_ref().map(|gw| &gw.stats)
     }
 
     pub fn new_scratch_arena(&self) -> ScratchArena {

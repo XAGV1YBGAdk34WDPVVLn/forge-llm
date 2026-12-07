@@ -341,7 +341,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResp> {
 async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let info = state.backend.info();
     let installed_count = state.hub.list().map(|v| v.len()).unwrap_or(0);
-    let (loaded_info, prefix_cache_info) = state
+    let (loaded_info, prefix_cache_info, forgestream_info) = state
         .loaded
         .lock()
         .ok()
@@ -366,12 +366,34 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                         "has_ssm": c.has_ssm()
                     })
                 });
-                (Some(li), pc)
+                let fs = m.gpu_tier_stats().map(|s| {
+                    serde_json::json!({
+                        "kv_format": s.kv_format,
+                        "vram_total_mb": s.vram_total_mb,
+                        "vram_free_mb": s.vram_free_mb,
+                        "tier0_layers": s.tier0_layers,
+                        "tier1_streamed_layers": s.tier1_streamed_layers,
+                        "kv_budget_mb": s.kv_budget_mb,
+                        "weights_vram_mb": s.weights_vram_mb
+                    })
+                });
+                (Some(li), pc, fs)
             } else {
-                (None, None)
+                (None, None, None)
             }
         })
-        .unwrap_or((None, None));
+        .unwrap_or((None, None, None));
+    let vram_live = state
+        .backend
+        .as_gpu()
+        .and_then(|g| g.vram_info().ok())
+        .map(|(free, total)| {
+            serde_json::json!({
+                "free_mb": free / (1024 * 1024),
+                "total_mb": total / (1024 * 1024)
+            })
+        });
+    let host_ram_mb = read_host_ram_mb();
     let active_jobs = state
         .jobs
         .lock()
@@ -384,7 +406,7 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let gpu_hint = if nvidia_dev || dri_render {
         "GPU device detected inside container"
     } else {
-        "CPU mode active (no GPU passed into container). For NVIDIA GPU: install nvidia-container-toolkit and run with docker-compose.gpu.yml"
+        "CPU mode active (no GPU passed into container). For NVIDIA GPU: run ./setup.sh --cuda"
     };
 
     (
@@ -397,16 +419,107 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 "simd_isa": info.simd_isa,
                 "threads": info.threads
             },
+            "hardware": {
+                "host_ram_mb": host_ram_mb,
+                "vram": vram_live
+            },
             "gpu_readiness": {
                 "nvidia_device": nvidia_dev,
                 "dri_render_device": dri_render,
                 "hint": gpu_hint
             },
+            "forgestream": forgestream_info,
             "prefix_cache": prefix_cache_info,
             "installed_models": installed_count,
             "active_jobs": active_jobs,
             "loaded_model": loaded_info,
             "last_perf": last_perf
+        })),
+    )
+}
+
+fn read_host_ram_mb() -> usize {
+    let Ok(txt) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: usize = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            return kb / 1024;
+        }
+    }
+    0
+}
+
+async fn hardware_advisor(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let info = state.backend.info();
+    let host_ram_mb = read_host_ram_mb();
+    let (vram_free_mb, vram_total_mb) = state
+        .backend
+        .as_gpu()
+        .and_then(|g| g.vram_info().ok())
+        .map(|(f, t)| (f / (1024 * 1024), t / (1024 * 1024)))
+        .unwrap_or((0, 0));
+
+    let (tier_label, recommended_ctx, picks) = if vram_total_mb >= 20_000 {
+        (
+            "High-VRAM GPU (24GB+)",
+            32_768usize,
+            vec![
+                serde_json::json!({"role": "Best Agentic Coder (24B)", "pull": "hf:unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF:Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf", "size_gb": 13.4, "tier": "Tier-0 VRAM"}),
+                serde_json::json!({"role": "Best Coding + Reasoning (14B Q8)", "pull": "ollama:qwen3:14b", "size_gb": 8.6, "tier": "Tier-0 VRAM"}),
+                serde_json::json!({"role": "Fast Daily Driver (9B Q8)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q8_0.gguf", "size_gb": 8.9, "tier": "Tier-0 VRAM"}),
+            ],
+        )
+    } else if vram_total_mb >= 14_000 {
+        (
+            "Performance GPU (16GB VRAM + ForgeStream Hadamard-Q8_0)",
+            16_384usize,
+            vec![
+                serde_json::json!({"role": "Best Agentic Coder (24B)", "pull": "hf:unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF:Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf", "size_gb": 13.4, "tier": "Tier-0 + Ping-Pong Auto"}),
+                serde_json::json!({"role": "Best 2026 All-Rounder (9B Q6_K)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q6_K.gguf", "size_gb": 7.0, "tier": "Tier-0 VRAM (100%)"}),
+                serde_json::json!({"role": "Best Pure Coder (14B)", "pull": "ollama:qwen2.5-coder:14b", "size_gb": 8.4, "tier": "Tier-0 VRAM (100%)"}),
+                serde_json::json!({"role": "Fastest Daily Driver (7B)", "pull": "ollama:qwen2.5-coder:7b", "size_gb": 4.4, "tier": "Tier-0 VRAM (100%)"}),
+            ],
+        )
+    } else if vram_total_mb >= 7_000 {
+        (
+            "Mid-Range GPU (8–12GB VRAM + ForgeStream)",
+            16_384usize,
+            vec![
+                serde_json::json!({"role": "Best 2026 All-Rounder (9B Q4)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q4_K_M.gguf", "size_gb": 5.3, "tier": "Tier-0 VRAM"}),
+                serde_json::json!({"role": "Best Pure Coder (7B)", "pull": "ollama:qwen2.5-coder:7b", "size_gb": 4.4, "tier": "Tier-0 VRAM"}),
+                serde_json::json!({"role": "Fast Compact Coder (4B)", "pull": "hf:codestrate/Qwen3.5-4B-Opus-Distill-QuickThink-GGUF", "size_gb": 2.6, "tier": "Tier-0 VRAM"}),
+            ],
+        )
+    } else {
+        (
+            "CPU SIMD (Batched GEMM + Prefix Cache)",
+            8_192usize,
+            vec![
+                serde_json::json!({"role": "Best Fast Coder (3B)", "pull": "ollama:qwen2.5-coder:3b", "size_gb": 1.9, "tier": "CPU AVX2"}),
+                serde_json::json!({"role": "Compact Reasoning (4B)", "pull": "hf:codestrate/Qwen3.5-4B-Opus-Distill-QuickThink-GGUF", "size_gb": 2.6, "tier": "CPU AVX2"}),
+                serde_json::json!({"role": "Ultra-Fast Tiny (1.5B)", "pull": "ollama:qwen2.5-coder:1.5b", "size_gb": 1.0, "tier": "CPU AVX2"}),
+            ],
+        )
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "profile": tier_label,
+            "backend": info.device,
+            "simd_isa": info.simd_isa,
+            "vram_total_mb": vram_total_mb,
+            "vram_free_mb": vram_free_mb,
+            "host_ram_mb": host_ram_mb,
+            "kv_format": if vram_total_mb > 0 { "Hadamard-Q8_0 (4x smaller)" } else { "F32" },
+            "recommended_max_ctx": recommended_ctx,
+            "recommendations": picks
         })),
     )
 }
@@ -1004,6 +1117,7 @@ pub async fn serve(
         .route("/", get(index_ui))
         .route("/api/health", get(health))
         .route("/api/diagnostics", get(diagnostics))
+        .route("/api/hardware", get(hardware_advisor))
         .route("/api/bench", post(bench_model))
         .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", post(openai_chat))

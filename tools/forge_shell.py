@@ -265,6 +265,7 @@ def print_diagnostics() -> None:
     lm = d.get("loaded_model")
     lp = d.get("last_perf")
     pc = d.get("prefix_cache")
+    fs = d.get("forgestream")
     gpu = d.get("gpu_readiness", {})
     print(f"{C_BOLD}ForgeLLM Diagnostics{C_RESET} ({SERVER_URL}, ping {ping_ms:.1f} ms)")
     print(f"  Backend  : {C_CYAN}{be.get('device')}{C_RESET} | ISA: {be.get('simd_isa')} | threads={be.get('threads')}")
@@ -272,9 +273,15 @@ def print_diagnostics() -> None:
         print(f"  GPU      : {C_DIM}{gpu.get('hint', 'unknown')}{C_RESET}")
     print(f"  Catalog  : {d.get('installed_models')} installed | {d.get('active_jobs')} active pull jobs")
     if lm:
-        print(f"  Loaded   : {C_GREEN}{lm['name']}{C_RESET} (arch={lm['arch']}, {lm['layers']}L, dim={lm['dim']}, vocab={lm['vocab']})")
+        print(f"  Loaded   : {C_GREEN}{lm['name']}{C_RESET} (arch={lm['arch']}, {lm['layers']}L, dim={lm['dim']}, ctx={lm.get('max_seq')})")
     else:
         print(f"  Loaded   : {C_DIM}(none — will load on first prompt){C_RESET}")
+    if fs:
+        print(
+            f"  Stream   : KV={fs.get('kv_format')} ({fs.get('kv_budget_mb')} MiB) | "
+            f"Tier-0 VRAM={fs.get('tier0_layers')}L | Tier-1 Ping-Pong={fs.get('tier1_streamed_layers')}L | "
+            f"VRAM free={fs.get('vram_free_mb')}/{fs.get('vram_total_mb')} MiB"
+        )
     if pc:
         print(
             f"  Cache    : {pc.get('cached_tokens', 0)} tok cached | "
@@ -287,6 +294,23 @@ def print_diagnostics() -> None:
             f"  Last Run : prompt={lp['prompt_tokens']} tok{cached_s} ({lp['prefill_tok_s']:.1f} tok/s, TTFT={lp['prefill_ms']:.0f} ms) | "
             f"gen={lp['generated_tokens']} tok ({lp['decode_tok_s']:.1f} tok/s)"
         )
+
+
+def print_hardware_recommendations() -> None:
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/hardware", timeout=5) as r:
+            hw = json.loads(r.read().decode())
+    except Exception as e:
+        print(f"{C_RED}Server unreachable at {SERVER_URL}: {e}{C_RESET}")
+        return
+    print(f"{C_BOLD}ForgeLLM Hardware Advisor{C_RESET}")
+    print(f"  Profile  : {C_CYAN}{hw.get('profile')}{C_RESET}")
+    print(f"  Backend  : {hw.get('backend')} | KV: {hw.get('kv_format')} | Recommended ctx={hw.get('recommended_max_ctx')}")
+    print(f"  Memory   : VRAM {hw.get('vram_free_mb')}/{hw.get('vram_total_mb')} MiB free | Host RAM {hw.get('host_ram_mb')} MiB")
+    print(f"\n{C_BOLD}Recommended Coding Models for Your Machine:{C_RESET}")
+    for rec in hw.get("recommendations", []):
+        print(f"  {C_GREEN}• {rec['role']}{C_RESET} ({rec['size_gb']} GiB · {rec['tier']})")
+        print(f"    {C_DIM}forge pull {rec['pull']}{C_RESET}")
 
 
 def run_benchmark(model: str, gen_tokens: int = 24) -> None:
@@ -490,6 +514,8 @@ def run_repl() -> int:
                     run_forge_docker(["info", active_model])
             elif cmd == "/diag":
                 print_diagnostics()
+            elif cmd == "/recommend":
+                print_hardware_recommendations()
             elif cmd == "/bench":
                 if active_model:
                     run_benchmark(active_model, int(arg) if arg.isdigit() else 24)
@@ -596,6 +622,10 @@ def main() -> int:
     if cmd == "diag":
         ensure_server_running()
         print_diagnostics()
+        return 0
+    if cmd == "recommend":
+        ensure_server_running()
+        print_hardware_recommendations()
         return 0
     if cmd == "bench":
         ensure_server_running()
