@@ -82,7 +82,7 @@ impl GpuModelWeights {
     pub(crate) fn try_build(model: &TransformerModel) -> Option<Self> {
         let gpu = model.backend.as_gpu()?;
         let cfg = &model.config;
-        if cfg.max_seq_len > 4096 || cfg.head_dim > 256 || cfg.ssm_state_size > 256 {
+        if cfg.head_dim > 256 || cfg.ssm_state_size > 256 {
             return None;
         }
         // Verify every 2D projection weight uses a GPU-supported quantization format.

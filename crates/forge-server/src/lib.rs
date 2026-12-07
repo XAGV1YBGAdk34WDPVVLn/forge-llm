@@ -110,7 +110,7 @@ struct OpenAiChatReq {
     tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     stream: bool,
-    #[serde(default)]
+    #[serde(default, alias = "max_completion_tokens")]
     max_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
@@ -255,6 +255,7 @@ fn build_turns(messages: &[ChatMessage], tools: Option<&[serde_json::Value]>) ->
     for m in messages {
         let mut content = m.text_content();
         if m.role == "system"
+            && !injected_tools
             && let Some(ref tb) = tools_block
         {
             content.push_str(tb);
@@ -302,8 +303,10 @@ fn extract_tool_calls(text: &str) -> (String, Vec<serde_json::Value>) {
                 .get("arguments")
                 .map(|a| if a.is_string() { a.as_str().unwrap_or("{}").to_owned() } else { a.to_string() })
                 .unwrap_or_else(|| "{}".to_owned());
+            let call_idx = idx;
             idx += 1;
             calls.push(serde_json::json!({
+                "index": call_idx,
                 "id": format!("call_forge_{idx}"),
                 "type": "function",
                 "function": {
@@ -657,6 +660,15 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
         let state_clone = Arc::clone(&state);
         tokio::task::spawn_blocking(move || {
             let load_evt = serde_json::json!({
+                "id": "chatcmpl-forge",
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": ""},
+                    "finish_reason": null
+                }],
                 "forge_status": {"phase": "loading", "model": model_name}
             });
             let _ = tx.blocking_send(Ok(Event::default().data(load_evt.to_string())));
@@ -664,7 +676,8 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             let (model, cache_arc) = match get_or_load_model(&state_clone, &model_name) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let err_json = serde_json::json!({"error": {"message": e}}).to_string();
+                    tracing::error!("openai_chat load error for {model_name}: {e}");
+                    let err_json = serde_json::json!({"error": {"message": e, "type": "server_error"}}).to_string();
                     let _ = tx.blocking_send(Ok(Event::default().data(err_json)));
                     return;
                 }
@@ -678,6 +691,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             };
             let mut full_out = String::new();
             let tx_pf = tx.clone();
+            let model_name_pf = model_name.clone();
             let gen_res = match cache_arc.lock() {
                 Ok(mut cache) => model.generate_with_cache(
                     &prompt,
@@ -687,6 +701,15 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                     &mut cache,
                     |done, total, tok_s| {
                         let pf_evt = serde_json::json!({
+                            "id": "chatcmpl-forge",
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name_pf,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": null
+                            }],
                             "forge_status": {
                                 "phase": "prefill",
                                 "done": done,
@@ -715,71 +738,101 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 Err(_) => Err(forge_core::ForgeError::Backend("session cache lock poisoned".into())),
             };
 
-            if let Ok(stats) = gen_res {
-                if let Ok(mut lp) = state_clone.last_perf.lock() {
-                    *lp = Some(LastPerf {
-                        model: model_name.clone(),
-                        prompt_tokens: stats.prompt_tokens,
-                        cached_prompt_tokens: stats.cached_prompt_tokens,
-                        generated_tokens: stats.generated_tokens,
-                        prefill_ms: stats.prefill_ms,
-                        decode_ms: stats.decode_ms,
-                        prefill_tok_s: stats.prefill_tok_s(),
-                        decode_tok_s: stats.decode_tok_s(),
-                        timestamp: unix_secs(),
-                    });
+            match gen_res {
+                Ok(stats) => {
+                    tracing::info!(
+                        "openai_chat stream model={} prompt={} cached={} gen={} prefill={:.1}tok/s decode={:.1}tok/s",
+                        model_name,
+                        stats.prompt_tokens,
+                        stats.cached_prompt_tokens,
+                        stats.generated_tokens,
+                        stats.prefill_tok_s(),
+                        stats.decode_tok_s()
+                    );
+                    if let Ok(mut lp) = state_clone.last_perf.lock() {
+                        *lp = Some(LastPerf {
+                            model: model_name.clone(),
+                            prompt_tokens: stats.prompt_tokens,
+                            cached_prompt_tokens: stats.cached_prompt_tokens,
+                            generated_tokens: stats.generated_tokens,
+                            prefill_ms: stats.prefill_ms,
+                            decode_ms: stats.decode_ms,
+                            prefill_tok_s: stats.prefill_tok_s(),
+                            decode_tok_s: stats.decode_tok_s(),
+                            timestamp: unix_secs(),
+                        });
+                    }
+                    let (_clean, tool_calls) = if has_tools {
+                        extract_tool_calls(&full_out)
+                    } else {
+                        (full_out, Vec::new())
+                    };
+                    if !tool_calls.is_empty() {
+                        let tc_chunk = serde_json::json!({
+                            "id": "chatcmpl-forge",
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"tool_calls": tool_calls},
+                                "finish_reason": null
+                            }]
+                        });
+                        let _ = tx.blocking_send(Ok(Event::default().data(tc_chunk.to_string())));
+                        let tc_done = serde_json::json!({
+                            "id": "chatcmpl-forge",
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": {
+                                "prompt_tokens": stats.prompt_tokens,
+                                "completion_tokens": stats.generated_tokens,
+                                "total_tokens": stats.prompt_tokens + stats.generated_tokens
+                            },
+                            "forge_perf": {
+                                "cached_prompt_tokens": stats.cached_prompt_tokens,
+                                "prefill_tok_s": stats.prefill_tok_s(),
+                                "decode_tok_s": stats.decode_tok_s()
+                            }
+                        });
+                        let _ = tx.blocking_send(Ok(Event::default().data(tc_done.to_string())));
+                    } else {
+                        let done_chunk = serde_json::json!({
+                            "id": "chatcmpl-forge",
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {
+                                "prompt_tokens": stats.prompt_tokens,
+                                "completion_tokens": stats.generated_tokens,
+                                "total_tokens": stats.prompt_tokens + stats.generated_tokens
+                            },
+                            "forge_perf": {
+                                "cached_prompt_tokens": stats.cached_prompt_tokens,
+                                "prefill_tok_s": stats.prefill_tok_s(),
+                                "decode_tok_s": stats.decode_tok_s()
+                            }
+                        });
+                        let _ = tx.blocking_send(Ok(Event::default().data(done_chunk.to_string())));
+                    }
                 }
-                let (_clean, tool_calls) = if has_tools {
-                    extract_tool_calls(&full_out)
-                } else {
-                    (full_out, Vec::new())
-                };
-                if !tool_calls.is_empty() {
-                    let tc_chunk = serde_json::json!({
-                        "id": "chatcmpl-forge",
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {"tool_calls": tool_calls},
-                            "finish_reason": "tool_calls"
-                        }],
-                        "usage": {
-                            "prompt_tokens": stats.prompt_tokens,
-                            "completion_tokens": stats.generated_tokens,
-                            "total_tokens": stats.prompt_tokens + stats.generated_tokens
-                        },
-                        "forge_perf": {
-                            "cached_prompt_tokens": stats.cached_prompt_tokens,
-                            "prefill_tok_s": stats.prefill_tok_s(),
-                            "decode_tok_s": stats.decode_tok_s()
-                        }
+                Err(e) => {
+                    tracing::error!("openai_chat generation error for {model_name}: {e}");
+                    let err_chunk = serde_json::json!({
+                        "error": {"message": e.to_string(), "type": "invalid_request_error"}
                     });
-                    let _ = tx.blocking_send(Ok(Event::default().data(tc_chunk.to_string())));
-                } else {
-                    let done_chunk = serde_json::json!({
-                        "id": "chatcmpl-forge",
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {
-                            "prompt_tokens": stats.prompt_tokens,
-                            "completion_tokens": stats.generated_tokens,
-                            "total_tokens": stats.prompt_tokens + stats.generated_tokens
-                        },
-                        "forge_perf": {
-                            "cached_prompt_tokens": stats.cached_prompt_tokens,
-                            "prefill_tok_s": stats.prefill_tok_s(),
-                            "decode_tok_s": stats.decode_tok_s()
-                        }
-                    });
-                    let _ = tx.blocking_send(Ok(Event::default().data(done_chunk.to_string())));
+                    let _ = tx.blocking_send(Ok(Event::default().data(err_chunk.to_string())));
                 }
             }
             let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));

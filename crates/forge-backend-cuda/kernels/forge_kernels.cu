@@ -644,8 +644,9 @@ extern "C" __global__ void kv_cache_append_f32(
     v_cache[dst] = v_in[idx];
 }
 
-// Causal GQA Attention: grid = (n_heads, batch, 1), block = (128, 1, 1) (4 warps/block)
-// Supports max_seq <= 4096 and head_dim <= 256.
+// Causal GQA Attention with Tiled Online Softmax (FlashAttention-style):
+//   grid = (n_heads, batch, 1), block = (128, 1, 1) (4 warps/block)
+//   Uses only ~2 KB shared memory and supports ARBITRARY context length (16k, 32k, 128k+)!
 extern "C" __global__ void attn_gqa_f32(
     const float* __restrict__ q,
     const float* __restrict__ k_cache,
@@ -666,8 +667,9 @@ extern "C" __global__ void attn_gqa_f32(
     int q_dim = n_heads * head_dim;
     float inv_sqrt_hd = rsqrtf(static_cast<float>(head_dim));
 
+    constexpr int TILE_K = 256;
     __shared__ float smem_q[256];
-    __shared__ float smem_scores[4096];
+    __shared__ float smem_scores[TILE_K];
     __shared__ float smem_red[4];
 
     const float* q_head = q + static_cast<size_t>(t) * q_dim + static_cast<size_t>(h) * head_dim;
@@ -679,69 +681,97 @@ extern "C" __global__ void attn_gqa_f32(
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
 
-    // 1. Compute Q.K^T / sqrt(d) — 4 warps process 4 positions in parallel
-    for (int tp = wid; tp < seq_len; tp += 4) {
-        const float* k_head = k_cache + static_cast<size_t>(tp) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
-        float dot = 0.0f;
-        for (int i = lane; i < head_dim; i += 32) {
-            dot = fmaf(smem_q[i], k_head[i], dot);
+    // Each thread holds up to 2 output dims (head_dim <= 256 with blockDim.x = 128)
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    int d0 = threadIdx.x;
+    int d1 = threadIdx.x + 128;
+
+    float m_prev = -INFINITY;
+    float l_prev = 0.0f;
+
+    for (int base = 0; base < seq_len; base += TILE_K) {
+        int tile_len = min(TILE_K, seq_len - base);
+
+        // 1. 4 warps compute Q.K^T / sqrt(d) across tile positions
+        for (int k = wid; k < tile_len; k += 4) {
+            int tp = base + k;
+            const float* k_head = k_cache + static_cast<size_t>(tp) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
+            float dot = 0.0f;
+            for (int i = lane; i < head_dim; i += 32) {
+                dot = fmaf(smem_q[i], k_head[i], dot);
+            }
+            dot = warp_reduce_sum(dot);
+            if (lane == 0) smem_scores[k] = dot * inv_sqrt_hd;
         }
-        dot = warp_reduce_sum(dot);
-        if (lane == 0) smem_scores[tp] = dot * inv_sqrt_hd;
-    }
-    __syncthreads();
+        __syncthreads();
 
-    // 2. Numerically stable Softmax over smem_scores[0..seq_len]
-    float local_max = -INFINITY;
-    for (int tp = threadIdx.x; tp < seq_len; tp += blockDim.x) {
-        local_max = fmaxf(local_max, smem_scores[tp]);
-    }
-    local_max = warp_reduce_max(local_max);
-    if (lane == 0) smem_red[wid] = local_max;
-    __syncthreads();
-    if (wid == 0) {
-        float m = (lane < 4) ? smem_red[lane] : -INFINITY;
-        m = warp_reduce_max(m);
-        if (lane == 0) smem_red[0] = m;
-    }
-    __syncthreads();
-    float max_val = smem_red[0];
+        // 2. Tile max
+        float local_max = -INFINITY;
+        for (int k = threadIdx.x; k < tile_len; k += blockDim.x) {
+            local_max = fmaxf(local_max, smem_scores[k]);
+        }
+        local_max = warp_reduce_max(local_max);
+        if (lane == 0) smem_red[wid] = local_max;
+        __syncthreads();
+        if (wid == 0) {
+            float m = (lane < 4) ? smem_red[lane] : -INFINITY;
+            m = warp_reduce_max(m);
+            if (lane == 0) smem_red[0] = m;
+        }
+        __syncthreads();
+        float tile_max = smem_red[0];
+        float m_new = fmaxf(m_prev, tile_max);
+        float rescale = (m_prev == -INFINITY) ? 0.0f : expf(m_prev - m_new);
 
-    float local_sum = 0.0f;
-    for (int tp = threadIdx.x; tp < seq_len; tp += blockDim.x) {
-        float e = expf(smem_scores[tp] - max_val);
-        smem_scores[tp] = e;
-        local_sum += e;
-    }
-    local_sum = warp_reduce_sum(local_sum);
-    if (lane == 0) smem_red[wid] = local_sum;
-    __syncthreads();
-    if (wid == 0) {
-        float s = (lane < 4) ? smem_red[lane] : 0.0f;
-        s = warp_reduce_sum(s);
-        if (lane == 0) smem_red[0] = 1.0f / s;
-    }
-    __syncthreads();
-    float inv_sum = smem_red[0];
+        // 3. Exponentiate tile scores & sum
+        float local_sum = 0.0f;
+        for (int k = threadIdx.x; k < tile_len; k += blockDim.x) {
+            float p = expf(smem_scores[k] - m_new);
+            smem_scores[k] = p;
+            local_sum += p;
+        }
+        local_sum = warp_reduce_sum(local_sum);
+        if (lane == 0) smem_red[wid] = local_sum;
+        __syncthreads();
+        if (wid == 0) {
+            float s = (lane < 4) ? smem_red[lane] : 0.0f;
+            s = warp_reduce_sum(s);
+            if (lane == 0) smem_red[0] = s;
+        }
+        __syncthreads();
+        float tile_sum = smem_red[0];
 
-    for (int tp = threadIdx.x; tp < seq_len; tp += blockDim.x) {
-        smem_scores[tp] *= inv_sum;
+        // 4. Online accumulate V
+        acc0 *= rescale;
+        acc1 *= rescale;
+        if (d0 < head_dim) {
+            for (int k = 0; k < tile_len; ++k) {
+                float p = smem_scores[k];
+                size_t v_base = static_cast<size_t>(base + k) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
+                acc0 = fmaf(p, v_cache[v_base + d0], acc0);
+                if (d1 < head_dim) {
+                    acc1 = fmaf(p, v_cache[v_base + d1], acc1);
+                }
+            }
+        }
+        m_prev = m_new;
+        l_prev = l_prev * rescale + tile_sum;
+        __syncthreads();
     }
-    __syncthreads();
 
-    // 3. Weighted V sum + optional sigmoid output gate
+    float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
     float* out_head = out + static_cast<size_t>(t) * q_dim + static_cast<size_t>(h) * head_dim;
     const float* gate_head = q_gate ? (q_gate + static_cast<size_t>(t) * q_dim + static_cast<size_t>(h) * head_dim) : nullptr;
-    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
-        float acc = 0.0f;
-        for (int tp = 0; tp < seq_len; ++tp) {
-            float v_val = v_cache[static_cast<size_t>(tp) * kv_dim + static_cast<size_t>(kv_h) * head_dim + i];
-            acc = fmaf(smem_scores[tp], v_val, acc);
-        }
-        if (gate_head != nullptr) {
-            acc *= d_sigmoid(gate_head[i]);
-        }
-        out_head[i] = acc;
+    if (d0 < head_dim) {
+        float v0 = acc0 * inv_l;
+        if (gate_head != nullptr) v0 *= d_sigmoid(gate_head[d0]);
+        out_head[d0] = v0;
+    }
+    if (d1 < head_dim) {
+        float v1 = acc1 * inv_l;
+        if (gate_head != nullptr) v1 *= d_sigmoid(gate_head[d1]);
+        out_head[d1] = v1;
     }
 }
 

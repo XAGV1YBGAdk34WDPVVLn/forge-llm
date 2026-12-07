@@ -129,6 +129,10 @@ def fetch_installed_models() -> list[dict]:
 def print_opencode_config(active_model: str | None = None) -> None:
     models = fetch_installed_models()
     model_id = active_model or (models[0]["name"] if models else "ollama:qwen2.5-coder:7b")
+    model_map = {
+        m["name"]: {"name": m["name"], "limit": {"context": 16384, "output": 2048}}
+        for m in models
+    } or {model_id: {"name": model_id, "limit": {"context": 16384, "output": 2048}}}
     cfg = {
         "$schema": "https://opencode.ai/config.json",
         "provider": {
@@ -136,7 +140,7 @@ def print_opencode_config(active_model: str | None = None) -> None:
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "ForgeLLM (Local)",
                 "options": {"baseURL": "http://localhost:8205/v1", "apiKey": "forge-local"},
-                "models": {model_id: {"name": model_id}},
+                "models": model_map,
             }
         },
         "model": f"forge/{model_id}",

@@ -94,10 +94,15 @@ impl ModelConfig {
             .get_u32(&format!("{arch_name}.rope.dimension_count"))
             .map(|v| v as usize)
             .unwrap_or(head_dim);
+        let ctx_cap = std::env::var("FORGE_MAX_CTX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 512)
+            .unwrap_or(16_384);
         let max_seq_len = gguf
             .get_u32(&format!("{arch_name}.context_length"))
-            .map(|v| (v as usize).min(4096))
-            .unwrap_or(2048);
+            .map(|v| (v as usize).min(ctx_cap))
+            .unwrap_or(4096);
         let rms_eps = gguf
             .get_f32(&format!("{arch_name}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-5);
