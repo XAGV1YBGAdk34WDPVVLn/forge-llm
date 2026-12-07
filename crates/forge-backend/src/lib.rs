@@ -118,19 +118,10 @@ pub trait GpuBackend: Send + Sync {
     fn stream_wait_slot(&self, slot: usize) -> Result<()>;
     fn stream_release_slot(&self, slot: usize) -> Result<()>;
 
-    /// Ensure quantized weight tensor is resident in Tier 0 VRAM (cached once per pointer/len).
-    fn preupload_weight(&self, weight: &TensorView<'_>) -> Result<()>;
+    /// Upload a quantized weight tensor to an owned Tier-0 VRAM buffer (caller frees via `free_buf`).
+    fn alloc_weight(&self, weight: &TensorView<'_>) -> Result<DeviceBuf>;
 
-    /// Async GPU-resident `out[batch, rows] = x[batch, cols] @ weight^T` (Tier 0 cached weight).
-    fn gpu_matvec(
-        &self,
-        weight: &TensorView<'_>,
-        x: DeviceBuf,
-        out: DeviceBuf,
-        batch: usize,
-    ) -> Result<()>;
-
-    /// Async GPU-resident matvec using an explicit VRAM weight buffer (Tier 1 ping-pong staging slot).
+    /// Async GPU-resident matvec using an explicit VRAM weight buffer (Tier-0 owned or Tier-1 ping-pong).
     #[allow(clippy::too_many_arguments)]
     fn gpu_matvec_raw(
         &self,

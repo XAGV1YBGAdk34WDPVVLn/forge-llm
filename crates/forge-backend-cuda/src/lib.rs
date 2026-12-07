@@ -824,44 +824,31 @@ impl GpuBackend for CudaBackend {
         )
     }
 
-    fn preupload_weight(&self, weight: &TensorView<'_>) -> Result<()> {
-        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+    fn alloc_weight(&self, weight: &TensorView<'_>) -> Result<DeviceBuf> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
         if st.kernel_for(weight.dtype).is_none() {
-            return Ok(());
-        }
-        st.bind_ctx()?;
-        let _ = st.get_or_upload_weight(weight.data)?;
-        Ok(())
-    }
-
-    fn gpu_matvec(
-        &self,
-        weight: &TensorView<'_>,
-        x: DeviceBuf,
-        out: DeviceBuf,
-        batch: usize,
-    ) -> Result<()> {
-        if batch == 0 {
-            return Ok(());
-        }
-        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
-        let Some(func) = st.kernel_for(weight.dtype) else {
             return Err(ForgeError::Backend(format!(
-                "unsupported GPU matvec dtype {:?}",
+                "unsupported GPU weight dtype {:?}",
                 weight.dtype
             )));
-        };
+        }
         st.bind_ctx()?;
-        let d_w = st.get_or_upload_weight(weight.data)?;
-        st.launch_matvec_inner(
-            func,
-            d_w,
-            x.0,
-            out.0,
-            weight.rows() as c_int,
-            weight.cols() as c_int,
-            batch,
-        )
+        let mut dptr = 0u64;
+        // SAFETY: Context is bound; allocates exact byte length of quantized weight tensor in VRAM.
+        CudaState::check(
+            unsafe { (st.api.cu_mem_alloc)(&mut dptr, weight.data.len()) },
+            "cuMemAlloc(owned_weight)",
+        )?;
+        // SAFETY: `dptr` has `weight.data.len()` bytes allocated; `weight.data` is valid.
+        let res = unsafe {
+            (st.api.cu_memcpy_htod)(dptr, weight.data.as_ptr() as *const c_void, weight.data.len())
+        };
+        if let Err(e) = CudaState::check(res, "cuMemcpyHtoD(owned_weight)") {
+            // SAFETY: Free partially allocated weight buffer on error.
+            let _ = unsafe { (st.api.cu_mem_free)(dptr) };
+            return Err(e);
+        }
+        Ok(DeviceBuf(dptr))
     }
 
     fn gpu_matvec_raw(

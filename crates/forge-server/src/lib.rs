@@ -190,12 +190,15 @@ fn get_or_load_model(
     model_name: &str,
 ) -> Result<(Arc<TransformerModel>, Arc<Mutex<ModelSessionCache>>), String> {
     {
-        let guard = state.loaded.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.loaded.lock().map_err(|e| e.to_string())?;
         if let Some(ref loaded) = *guard
             && loaded.name == model_name
         {
             return Ok((Arc::clone(&loaded.model), Arc::clone(&loaded.cache)));
         }
+        // Drop any previously loaded model BEFORE loading the new one so 100% of its VRAM
+        // (weights, KV cache, ping-pong slots) is freed before `cuMemGetInfo_v2` budgets the new model!
+        *guard = None;
     }
     let path = state.hub.resolve(model_name).map_err(|e| e.to_string())?;
     let model = Arc::new(

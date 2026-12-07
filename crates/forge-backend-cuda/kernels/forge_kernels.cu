@@ -83,8 +83,19 @@ extern "C" __global__ void matvec_f32(
     if (nt == 1) {
         const float* x0 = x + static_cast<size_t>(t0) * cols;
         float s0 = 0.0f;
-        for (int i = lane; i < cols; i += 32) {
-            s0 = fmaf(w_row[i], x0[i], s0);
+        if ((cols & 3) == 0) {
+            int n4 = cols >> 2;
+            const float4* w4 = reinterpret_cast<const float4*>(w_row);
+            const float4* x4 = reinterpret_cast<const float4*>(x0);
+            for (int i = lane; i < n4; i += 32) {
+                float4 wv = __ldg(w4 + i);
+                float4 xv = __ldg(x4 + i);
+                s0 = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, s0))));
+            }
+        } else {
+            for (int i = lane; i < cols; i += 32) {
+                s0 = fmaf(__ldg(w_row + i), __ldg(x0 + i), s0);
+            }
         }
         s0 = warp_reduce_sum(s0);
         if (lane == 0) out[static_cast<size_t>(t0) * rows + row] = s0;
@@ -279,6 +290,9 @@ extern "C" __global__ void matvec_q4_0(
     }
 }
 
+// Vectorized 128-byte coalesced Q4_K kernel:
+// Maps 32 warp lanes directly to the 32 uint32_t words of each 128-byte `qs` block
+// (g = lane >> 3 in 0..4, sub = lane & 7 in 0..8) with float4 (LDG.E.128) input loads!
 extern "C" __global__ void matvec_q4_k(
     const uint8_t* __restrict__ w,
     const float* __restrict__ x,
@@ -292,64 +306,104 @@ extern "C" __global__ void matvec_q4_k(
     if (row >= rows || t0 >= batch) return;
     int nt = min(4, batch - t0);
     int lane = threadIdx.x;
-    int nb = cols >> 8;
+    int g   = lane >> 3; // 0..3
+    int sub = lane & 7;  // 0..7 (4 consecutive bytes = 8 nibbles)
+    int nb  = cols >> 8;
     size_t row_bytes = static_cast<size_t>(nb) * 144;
     const uint8_t* w_row = w + static_cast<size_t>(row) * row_bytes;
+    int x_lo_off = (g * 64 + sub * 4) >> 2;
+    int x_hi_off = x_lo_off + 8;
 
     if (nt == 1) {
-        const float* x0 = x + static_cast<size_t>(t0) * cols;
+        const float4* x0_4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0) * cols);
         float s0 = 0.0f;
         for (int b = 0; b < nb; ++b) {
             const uint8_t* blk = w_row + static_cast<size_t>(b) * 144;
-            float d    = load_f16_le(blk);
-            float dmin = load_f16_le(blk + 2);
-            const uint8_t* scales = blk + 4;
-            const uint8_t* qs     = blk + 16;
-            const float*   xb0    = x0 + b * 256;
+            uint32_t d_pair = __ldg(reinterpret_cast<const uint32_t*>(blk));
+            float d    = __half2float(__ushort_as_half(static_cast<uint16_t>(d_pair & 0xFFFFu)));
+            float dmin = __half2float(__ushort_as_half(static_cast<uint16_t>(d_pair >> 16)));
 
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                uint8_t sc1, m1, sc2, m2;
-                get_scale_min_k4(g * 2,     scales, sc1, m1);
-                get_scale_min_k4(g * 2 + 1, scales, sc2, m2);
-                uint8_t qbyte = qs[g * 32 + lane];
-                float w_lo = (d * static_cast<float>(sc1)) * static_cast<float>(qbyte & 0x0F) - (dmin * static_cast<float>(m1));
-                float w_hi = (d * static_cast<float>(sc2)) * static_cast<float>(qbyte >> 4)   - (dmin * static_cast<float>(m2));
-                s0 = fmaf(w_lo, xb0[g * 64 + lane],      s0);
-                s0 = fmaf(w_hi, xb0[g * 64 + 32 + lane], s0);
-            }
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(g * 2,     blk + 4, sc1, m1);
+            get_scale_min_k4(g * 2 + 1, blk + 4, sc2, m2);
+            float d1 = d * static_cast<float>(sc1);
+            float min1 = dmin * static_cast<float>(m1);
+            float d2 = d * static_cast<float>(sc2);
+            float min2 = dmin * static_cast<float>(m2);
+
+            // Single 128-byte coalesced warp transaction across all 32 lanes!
+            uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(blk + 16) + lane);
+            float ql0 = static_cast<float>(q4 & 0x0Fu);
+            float ql1 = static_cast<float>((q4 >> 8) & 0x0Fu);
+            float ql2 = static_cast<float>((q4 >> 16) & 0x0Fu);
+            float ql3 = static_cast<float>((q4 >> 24) & 0x0Fu);
+            float qh0 = static_cast<float>((q4 >> 4) & 0x0Fu);
+            float qh1 = static_cast<float>((q4 >> 12) & 0x0Fu);
+            float qh2 = static_cast<float>((q4 >> 20) & 0x0Fu);
+            float qh3 = static_cast<float>((q4 >> 28) & 0x0Fu);
+
+            int b4 = b * 64;
+            float4 xlo = __ldg(x0_4 + b4 + x_lo_off);
+            float4 xhi = __ldg(x0_4 + b4 + x_hi_off);
+
+            float dot_lo = fmaf(ql0, xlo.x, fmaf(ql1, xlo.y, fmaf(ql2, xlo.z, ql3 * xlo.w)));
+            float sum_lo = (xlo.x + xlo.y) + (xlo.z + xlo.w);
+            float dot_hi = fmaf(qh0, xhi.x, fmaf(qh1, xhi.y, fmaf(qh2, xhi.z, qh3 * xhi.w)));
+            float sum_hi = (xhi.x + xhi.y) + (xhi.z + xhi.w);
+
+            s0 = fmaf(d1, dot_lo, fmaf(-min1, sum_lo, fmaf(d2, dot_hi, fmaf(-min2, sum_hi, s0))));
         }
         s0 = warp_reduce_sum(s0);
         if (lane == 0) out[static_cast<size_t>(t0) * rows + row] = s0;
     } else {
-        const float* x0 = x + static_cast<size_t>(t0) * cols;
-        const float* x1 = x + static_cast<size_t>(t0 + 1) * cols;
-        const float* x2 = (nt > 2) ? (x + static_cast<size_t>(t0 + 2) * cols) : x0;
-        const float* x3 = (nt > 3) ? (x + static_cast<size_t>(t0 + 3) * cols) : x0;
+        const float4* x0_4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0) * cols);
+        const float4* x1_4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + 1) * cols);
+        const float4* x2_4 = (nt > 2) ? reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + 2) * cols) : x0_4;
+        const float4* x3_4 = (nt > 3) ? reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + 3) * cols) : x0_4;
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         for (int b = 0; b < nb; ++b) {
             const uint8_t* blk = w_row + static_cast<size_t>(b) * 144;
-            float d    = load_f16_le(blk);
-            float dmin = load_f16_le(blk + 2);
-            const uint8_t* scales = blk + 4;
-            const uint8_t* qs     = blk + 16;
-            int base = b * 256;
+            uint32_t d_pair = __ldg(reinterpret_cast<const uint32_t*>(blk));
+            float d    = __half2float(__ushort_as_half(static_cast<uint16_t>(d_pair & 0xFFFFu)));
+            float dmin = __half2float(__ushort_as_half(static_cast<uint16_t>(d_pair >> 16)));
 
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                uint8_t sc1, m1, sc2, m2;
-                get_scale_min_k4(g * 2,     scales, sc1, m1);
-                get_scale_min_k4(g * 2 + 1, scales, sc2, m2);
-                uint8_t qbyte = qs[g * 32 + lane];
-                float w_lo = (d * static_cast<float>(sc1)) * static_cast<float>(qbyte & 0x0F) - (dmin * static_cast<float>(m1));
-                float w_hi = (d * static_cast<float>(sc2)) * static_cast<float>(qbyte >> 4)   - (dmin * static_cast<float>(m2));
-                int i_lo = base + g * 64 + lane;
-                int i_hi = i_lo + 32;
-                s0 = fmaf(w_lo, x0[i_lo], s0); s0 = fmaf(w_hi, x0[i_hi], s0);
-                s1 = fmaf(w_lo, x1[i_lo], s1); s1 = fmaf(w_hi, x1[i_hi], s1);
-                if (nt > 2) { s2 = fmaf(w_lo, x2[i_lo], s2); s2 = fmaf(w_hi, x2[i_hi], s2); }
-                if (nt > 3) { s3 = fmaf(w_lo, x3[i_lo], s3); s3 = fmaf(w_hi, x3[i_hi], s3); }
-            }
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(g * 2,     blk + 4, sc1, m1);
+            get_scale_min_k4(g * 2 + 1, blk + 4, sc2, m2);
+            float d1 = d * static_cast<float>(sc1);
+            float min1 = dmin * static_cast<float>(m1);
+            float d2 = d * static_cast<float>(sc2);
+            float min2 = dmin * static_cast<float>(m2);
+
+            uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(blk + 16) + lane);
+            float ql0 = static_cast<float>(q4 & 0x0Fu);
+            float ql1 = static_cast<float>((q4 >> 8) & 0x0Fu);
+            float ql2 = static_cast<float>((q4 >> 16) & 0x0Fu);
+            float ql3 = static_cast<float>((q4 >> 24) & 0x0Fu);
+            float qh0 = static_cast<float>((q4 >> 4) & 0x0Fu);
+            float qh1 = static_cast<float>((q4 >> 12) & 0x0Fu);
+            float qh2 = static_cast<float>((q4 >> 20) & 0x0Fu);
+            float qh3 = static_cast<float>((q4 >> 28) & 0x0Fu);
+
+            int b4 = b * 64;
+            int idx_lo = b4 + x_lo_off;
+            int idx_hi = b4 + x_hi_off;
+
+            #define Q4K_ACC_TOK(S, X4) do { \
+                float4 _lo = __ldg((X4) + idx_lo); \
+                float4 _hi = __ldg((X4) + idx_hi); \
+                float _dl = fmaf(ql0, _lo.x, fmaf(ql1, _lo.y, fmaf(ql2, _lo.z, ql3 * _lo.w))); \
+                float _sl = (_lo.x + _lo.y) + (_lo.z + _lo.w); \
+                float _dh = fmaf(qh0, _hi.x, fmaf(qh1, _hi.y, fmaf(qh2, _hi.z, qh3 * _hi.w))); \
+                float _sh = (_hi.x + _hi.y) + (_hi.z + _hi.w); \
+                (S) = fmaf(d1, _dl, fmaf(-min1, _sl, fmaf(d2, _dh, fmaf(-min2, _sh, (S))))); \
+            } while (0)
+
+            Q4K_ACC_TOK(s0, x0_4);
+            Q4K_ACC_TOK(s1, x1_4);
+            if (nt > 2) { Q4K_ACC_TOK(s2, x2_4); }
+            if (nt > 3) { Q4K_ACC_TOK(s3, x3_4); }
+            #undef Q4K_ACC_TOK
         }
         s0 = warp_reduce_sum(s0);
         s1 = warp_reduce_sum(s1);
