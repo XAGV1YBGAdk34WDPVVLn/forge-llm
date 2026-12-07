@@ -142,6 +142,7 @@ AGENT_TOOLS = [
                 "type": "object",
                 "properties": {
                     "turn_id": {"type": "integer", "description": "Turn ID from an elided pointer or search_history"},
+                    "offset": {"type": "integer", "description": "Optional character offset for long turns (default 0)"},
                 },
                 "required": ["turn_id"],
             },
@@ -326,9 +327,16 @@ class WorkspaceTools:
             if name == "read_turn":
                 if self.context_manager is None:
                     return "Session history store not attached."
-                turn = self.context_manager.read_turn(int(args["turn_id"]))
+                raw_tid = str(args.get("turn_id", "")).strip().lstrip("#")
+                if not raw_tid.isdigit():
+                    return f"Invalid turn_id: {args.get('turn_id')!r}"
+                turn = self.context_manager.read_turn(
+                    int(raw_tid),
+                    max_chars=int(args.get("max_chars", 3000)),
+                    offset=int(args.get("offset", 0)),
+                )
                 if not turn:
-                    return f"Turn #{args.get('turn_id')} not found in current session."
+                    return f"Turn #{raw_tid} not found in current session."
                 tag = f" ({turn['tool_name']} {turn['tool_path']})" if turn["tool_name"] else ""
                 return f"Turn #{turn['turn_id']} [{turn['role']}{tag}]:\n{turn['content']}"
 

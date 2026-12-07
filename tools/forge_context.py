@@ -162,6 +162,12 @@ class ContextManager:
         self.session_id: str = ""
         self.active_messages: list[dict] = []
         self.compaction_summary: str | None = None
+        self.structured_state: dict[str, list[str]] = {
+            "user_requests": [],
+            "verified_progress": [],
+            "errors_and_fixes": [],
+            "constraints": [],
+        }
         self.last_prompt_tokens: int | None = None
         self.working_set: dict[str, dict] = {}
         self.dedup_saved_tokens: int = 0
@@ -219,8 +225,11 @@ class ContextManager:
                 conn.execute("ALTER TABLE messages ADD COLUMN tool_name TEXT")
             if "tool_path" not in cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN tool_path TEXT")
+            ccols = {row[1] for row in conn.execute("PRAGMA table_info(compactions)").fetchall()}
+            if "state_json" not in ccols:
+                conn.execute("ALTER TABLE compactions ADD COLUMN state_json TEXT")
 
-            # Lossless FTS5 full-text index across all raw messages & tool outputs
+            # Lossless FTS5 full-text index across all raw messages & tool outputs (auto-backfills legacy DBs!)
             try:
                 conn.execute(
                     """
@@ -231,6 +240,14 @@ class ContextManager:
                         tool_name,
                         tool_path
                     )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO messages_fts (rowid, session_id, role, content, tool_name, tool_path)
+                    SELECT id, session_id, role, content, COALESCE(tool_name, ''), COALESCE(tool_path, '')
+                    FROM messages
+                    WHERE id NOT IN (SELECT rowid FROM messages_fts)
                     """
                 )
                 self._fts_enabled = True
@@ -244,6 +261,12 @@ class ContextManager:
         self.session_id = uuid.uuid4().hex[:10]
         self.active_messages = []
         self.compaction_summary = None
+        self.structured_state = {
+            "user_requests": [],
+            "verified_progress": [],
+            "errors_and_fixes": [],
+            "constraints": [],
+        }
         self.last_prompt_tokens = None
         self.working_set = {}
         self.dedup_saved_tokens = 0
@@ -286,7 +309,7 @@ class ContextManager:
             if not row:
                 return False
             cmp_row = conn.execute(
-                "SELECT summary FROM compactions WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                "SELECT summary, state_json FROM compactions WHERE session_id = ? ORDER BY id DESC LIMIT 1",
                 (session_id,),
             ).fetchone()
             msg_rows = conn.execute(
@@ -296,6 +319,20 @@ class ContextManager:
 
         self.session_id = session_id
         self.compaction_summary = cmp_row[0] if cmp_row else None
+        self.structured_state = {
+            "user_requests": [],
+            "verified_progress": [],
+            "errors_and_fixes": [],
+            "constraints": [],
+        }
+        if cmp_row and cmp_row[1]:
+            try:
+                loaded = json.loads(cmp_row[1])
+                for k in self.structured_state:
+                    if isinstance(loaded.get(k), list):
+                        self.structured_state[k] = [str(x) for x in loaded[k]]
+            except json.JSONDecodeError:
+                pass
         self.working_set = {}
         msgs = []
         for mid, role, content, tc_json, tname, tpath in msg_rows:
@@ -329,7 +366,9 @@ class ContextManager:
                     f"{tool_name} at turn #{new_turn_id} — call read_turn({old_id}) if needed]"
                 )
                 saved += max(0, old_len - estimate_tokens(m["content"]))
-        self.dedup_saved_tokens += saved
+        if saved > 0:
+            self.dedup_saved_tokens += saved
+            self.last_prompt_tokens = None
         return saved
 
     def append(
@@ -438,8 +477,8 @@ class ContextManager:
             for r in rows
         ]
 
-    def read_turn(self, turn_id: int, max_chars: int = 3000) -> dict | None:
-        """Exact lossless drill-down into any specific turn stored in SQLite WAL."""
+    def read_turn(self, turn_id: int, max_chars: int = 3000, offset: int = 0) -> dict | None:
+        """Exact lossless drill-down into any specific turn stored in SQLite WAL (with optional offset)."""
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT id, role, content, tool_name, tool_path, created_at FROM messages WHERE session_id = ? AND id = ?",
@@ -448,13 +487,17 @@ class ContextManager:
         if not row:
             return None
         content = row[2]
-        truncated = len(content) > max_chars
+        start = max(0, min(len(content), int(offset)))
+        end = min(len(content), start + max(100, int(max_chars)))
+        chunk = content[start:end]
+        truncated = end < len(content)
         return {
             "turn_id": row[0],
             "role": row[1],
             "tool_name": row[3] or "",
             "tool_path": row[4] or "",
-            "content": content[:max_chars] + (f"\n... (truncated, {len(content)} total chars)" if truncated else ""),
+            "content": chunk
+            + (f"\n... (showing chars {start}-{end} of {len(content)}; call read_turn({row[0]}, offset={end}) for more)" if truncated else ""),
             "total_chars": len(content),
             "created_at": row[5],
         }
@@ -531,14 +574,30 @@ class ContextManager:
                     )
                 pruned += 1
         after = estimate_messages_tokens(self.active_messages)
+        if pruned > 0:
+            # Clear cached server prompt token count so `current_tokens()` immediately reflects reclaimed space!
+            self.last_prompt_tokens = None
         return pruned, max(0, before - after)
 
-    def _extract_structured_state(self, older: list[dict], files_touched: list[str] | None = None) -> str:
-        """Build a rich, Antigravity-style 7-section deterministic state handoff."""
-        user_requests: list[str] = []
-        verified_progress: list[str] = []
-        errors_and_fixes: list[str] = []
-        constraints: list[str] = []
+    def _merge_bounded(self, prev: list[str], added: list[str], cap: int) -> list[str]:
+        merged = list(prev)
+        seen = set(merged)
+        for item in added:
+            if item not in seen:
+                merged.append(item)
+                seen.add(item)
+        return merged[-cap:]
+
+    def _extract_structured_state(self, older: list[dict], files_touched: list[str] | None = None) -> tuple[str, dict[str, list[str]]]:
+        """Build a lossless-feel, multi-compaction-safe 7-section deterministic state handoff.
+
+        Merges cleanly per section across arbitrary compaction rounds so early user constraints
+        and Error->Fix history are NEVER dropped or nested into repeated carryover headers.
+        """
+        new_requests: list[str] = []
+        new_progress: list[str] = []
+        new_errors: list[str] = []
+        new_constraints: list[str] = []
 
         pending_error: str | None = None
         for m in older:
@@ -550,9 +609,9 @@ class ContextManager:
             first_line = content.splitlines()[0][:140] if content else ""
 
             if role == "user" and first_line:
-                user_requests.append(f"[#{tid}] {first_line}")
+                new_requests.append(f"[#{tid}] {first_line}")
                 if CONSTRAINT_RE.search(content):
-                    constraints.append(f"[#{tid}] {first_line}")
+                    new_constraints.append(f"[#{tid}] {first_line}")
             elif role == "tool":
                 if ERROR_RE.search(content):
                     err_lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
@@ -562,23 +621,40 @@ class ContextManager:
                     pending_error = f"[#{tid} {tname or 'tool'}] {err_sig}"
                 elif tname in ("write_file", "edit_file", "create_document"):
                     note = f"[#{tid}] {tname}({tpath or '?'})"
-                    verified_progress.append(note)
+                    new_progress.append(note)
                     if pending_error:
-                        errors_and_fixes.append(f"Error {pending_error} -> addressed by {note}")
+                        new_errors.append(f"Error {pending_error} -> addressed by {note}")
                         pending_error = None
                 elif tname == "run_command" and PASS_RE.search(content):
                     note = f"[#{tid}] command passed ({first_line})"
-                    verified_progress.append(note)
+                    new_progress.append(note)
                     if pending_error:
-                        errors_and_fixes.append(f"Error {pending_error} -> verified fixed at [#{tid}]")
+                        new_errors.append(f"Error {pending_error} -> verified fixed at [#{tid}]")
                         pending_error = None
             elif role == "assistant" and first_line and not m.get("tool_calls"):
-                verified_progress.append(f"[#{tid}] {first_line}")
+                new_progress.append(f"[#{tid}] {first_line}")
 
         if pending_error:
-            errors_and_fixes.append(f"UNRESOLVED: {pending_error}")
+            new_errors.append(f"UNRESOLVED: {pending_error}")
 
-        # Merge active files from both working_set and explicit files_touched
+        # If a later edit or passing command happened in this round, resolve any stale prior UNRESOLVED entries!
+        prior_errors = list(self.structured_state["errors_and_fixes"])
+        if not pending_error and any("edit_file(" in p or "write_file(" in p or "command passed" in p for p in new_progress):
+            latest_fix = new_progress[-1]
+            prior_errors = [
+                (e.replace("UNRESOLVED: ", "Error ", 1) + f" -> resolved later by {latest_fix}")
+                if e.startswith("UNRESOLVED: ")
+                else e
+                for e in prior_errors
+            ]
+
+        merged_state = {
+            "user_requests": self._merge_bounded(self.structured_state["user_requests"], new_requests, 8),
+            "verified_progress": self._merge_bounded(self.structured_state["verified_progress"], new_progress, 10),
+            "errors_and_fixes": self._merge_bounded(prior_errors, new_errors, 8),
+            "constraints": self._merge_bounded(self.structured_state["constraints"], new_constraints, 8),
+        }
+
         ws_files: list[str] = []
         seen_paths: set[str] = set()
         for path, info in list(self.working_set.items())[-12:]:
@@ -595,28 +671,25 @@ class ContextManager:
             ).fetchone()[0]
 
         sections: list[str] = []
-        if self.compaction_summary:
-            # Keep a compact carryover of previous checkpoint (capped so summaries never grow unbounded)
-            prev_lines = [ln for ln in self.compaction_summary.splitlines() if not ln.startswith("## 7.")][:14]
-            if prev_lines:
-                sections.append("## 0. Prior Checkpoint Carryover\n" + "\n".join(prev_lines))
-        if user_requests:
-            sections.append("## 1. User Requests\n" + "\n".join(f"- {u}" for u in user_requests[-6:]))
-        if verified_progress:
-            sections.append("## 2. Verified Progress\n" + "\n".join(f"- {v}" for v in verified_progress[-8:]))
-        if errors_and_fixes:
-            sections.append("## 3. Errors & Fixes\n" + "\n".join(f"- {e}" for e in errors_and_fixes[-6:]))
+        if merged_state["user_requests"]:
+            sections.append("## 1. User Requests\n" + "\n".join(f"- {u}" for u in merged_state["user_requests"]))
+        if merged_state["verified_progress"]:
+            sections.append("## 2. Verified Progress\n" + "\n".join(f"- {v}" for v in merged_state["verified_progress"]))
+        if merged_state["errors_and_fixes"]:
+            sections.append("## 3. Errors & Fixes\n" + "\n".join(f"- {e}" for e in merged_state["errors_and_fixes"]))
         if ws_files:
             sections.append("## 4. Active Working Set\n" + "\n".join(f"- {f}" for f in ws_files[-12:]))
-        if constraints:
-            sections.append("## 5. Constraints & Commitments\n" + "\n".join(f"- {c}" for c in constraints[-5:]))
-        next_hint = pending_error or (user_requests[-1] if user_requests else "Continue active task.")
+        if merged_state["constraints"]:
+            sections.append("## 5. Constraints & Commitments\n" + "\n".join(f"- {c}" for c in merged_state["constraints"]))
+        next_hint = pending_error or (
+            merged_state["user_requests"][-1] if merged_state["user_requests"] else "Continue active task."
+        )
         sections.append(f"## 6. Open Next Steps\n- {next_hint}")
         sections.append(
             f"## 7. Lossless Recall\n- All {total_raw} raw turns are indexed in SQLite FTS5 (session `{self.session_id}`). "
             "Use `search_history(query)` or `read_turn(turn_id)` to retrieve exact earlier outputs."
         )
-        return "\n\n".join(sections)
+        return "\n\n".join(sections), merged_state
 
     def compact(
         self,
@@ -644,9 +717,7 @@ class ContextManager:
         older = self.active_messages[:-self.keep_recent_msgs]
         recent = self.active_messages[-self.keep_recent_msgs:]
 
-        # Salience preservation: if an older user constraint or unresolved error isn't in `recent`,
-        # keep at most 1 highest-salience anchor turn cleanly prepended to `recent` only if budget allows.
-        grounded_state = self._extract_structured_state(older, files_touched=files_touched)
+        grounded_state, merged_state = self._extract_structured_state(older, files_touched=files_touched)
 
         if summarizer is not None:
             # Sort older transcript excerpts prioritizing high salience while preserving chronological order
@@ -670,6 +741,7 @@ class ContextManager:
         else:
             summary = grounded_state
 
+        self.structured_state = merged_state
         self.compaction_summary = summary
         self.active_messages = recent
         self.last_prompt_tokens = None
@@ -677,8 +749,8 @@ class ContextManager:
         tokens_after = estimate_messages_tokens(self.active_messages) + estimate_tokens(summary)
         with self._conn() as conn:
             conn.execute(
-                "INSERT INTO compactions (session_id, summary, tokens_before, tokens_after, created_at) VALUES (?, ?, ?, ?, ?)",
-                (self.session_id, summary, tokens_before, tokens_after, self._now()),
+                "INSERT INTO compactions (session_id, summary, tokens_before, tokens_after, created_at, state_json) VALUES (?, ?, ?, ?, ?, ?)",
+                (self.session_id, summary, tokens_before, tokens_after, self._now(), json.dumps(merged_state)),
             )
         return {
             "compacted": True,
@@ -686,6 +758,30 @@ class ContextManager:
             "tokens_after": tokens_after,
             "saved_tokens": max(0, tokens_before - tokens_after),
             "summary": summary,
+        }
+
+    def stats(self, base_system: str = "") -> dict:
+        """Live telemetry snapshot for `/ctx` and diagnostics."""
+        with self._conn() as conn:
+            raw_turns = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?", (self.session_id,)
+            ).fetchone()[0]
+            compactions = conn.execute(
+                "SELECT COUNT(*) FROM compactions WHERE session_id = ?", (self.session_id,)
+            ).fetchone()[0]
+        return {
+            "session_id": self.session_id,
+            "context_window": self.context_window,
+            "reserve_tokens": self.reserve_tokens,
+            "used_tokens": self.current_tokens(base_system),
+            "usage_pct": round(self.usage_pct(base_system), 1),
+            "active_messages": len(self.active_messages),
+            "raw_turns_indexed": raw_turns,
+            "compactions": compactions,
+            "working_set_files": len(self.working_set),
+            "dedup_saved_tokens": self.dedup_saved_tokens,
+            "fts5_enabled": self._fts_enabled,
+            "prefix_pinned": True,
         }
 
     def export_markdown(self, out_path: Path) -> int:

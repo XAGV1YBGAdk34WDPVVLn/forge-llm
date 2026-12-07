@@ -484,13 +484,21 @@ pub(crate) fn select_kv_keep_indices(
     }
 
     if hh_budget > 0 && recent_start > sinks {
+        // SnapKV 1D local max-pooling (radius=2, kernel=5) preserves coherent multi-token
+        // identifiers, numbers, and code spans around high-attention spikes!
         let mut mid: Vec<(usize, f32)> = (sinks..recent_start)
-            .map(|idx| (idx, importance.get(idx).copied().unwrap_or(0.0)))
+            .map(|idx| {
+                let lo = idx.saturating_sub(2).max(sinks);
+                let hi = (idx + 2).min(recent_start - 1);
+                let mut pooled = 0.0f32;
+                for j in lo..=hi {
+                    pooled = pooled.max(importance.get(j).copied().unwrap_or(0.0));
+                }
+                (idx, pooled)
+            })
             .collect();
-        // Sort by importance descending, breaking ties in favor of more recent tokens
-        mid.sort_by(|a, b| {
-            b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0))
-        });
+        // Sort by pooled importance descending, breaking ties in favor of more recent tokens
+        mid.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
         for (idx, _) in mid.into_iter().take(hh_budget) {
             keep.push(idx);
         }
@@ -2129,8 +2137,12 @@ mod tests {
         assert!(keep.windows(2).all(|w| w[0] < w[1]));
         // Attention sinks 0..4 preserved
         assert_eq!(&keep[..4], &[0, 1, 2, 3]);
-        // Heavy hitters 25 and 42 preserved
+        // Heavy hitters 25 and 42 preserved — plus SnapKV 1D max-pool preserves immediate neighbors 24 & 26!
         assert!(keep.contains(&25) && keep.contains(&42), "heavy hitters missing: {keep:?}");
+        assert!(
+            keep.contains(&24) && keep.contains(&26),
+            "SnapKV neighborhood pooling should retain coherent span around spike 25: {keep:?}"
+        );
         // Recent tail preserved
         assert_eq!(*keep.last().unwrap(), 99);
 

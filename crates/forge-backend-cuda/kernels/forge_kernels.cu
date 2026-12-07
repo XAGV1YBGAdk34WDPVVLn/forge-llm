@@ -1037,28 +1037,37 @@ extern "C" __global__ void kv_score_attn_q8(
     float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
 
     // Pass 2: accumulate exact normalized softmax probabilities into `imp_out[tp]`
-    for (int base = 0; base < seq_len; base += TILE_K) {
-        int tile_len = min(TILE_K, seq_len - base);
-        for (int k = wid; k < tile_len; k += 4) {
-            int tp = base + k;
-            const int8_t* k_head = k_cache + static_cast<size_t>(tp) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
-            float dot = 0.0f;
-            for (int i = lane; i < head_dim; i += 32) {
-                dot = fmaf(smem_q[i], static_cast<float>(k_head[i]), dot);
-            }
-            dot = warp_reduce_sum(dot);
-            if (lane == 0) {
-                float ks = k_scale[static_cast<size_t>(tp) * n_kv_heads + static_cast<size_t>(kv_h)];
-                float p = expf(dot * ks * inv_sqrt_hd - m_prev) * inv_l;
-                atomicAdd(imp_out + tp, p);
-            }
+    if (seq_len <= TILE_K) {
+        // Fast-path: `smem_scores[0..seq_len]` still holds exact scores from Pass 1 (zero second KV read!)
+        for (int k = threadIdx.x; k < seq_len; k += blockDim.x) {
+            float p = expf(smem_scores[k] - m_prev) * inv_l;
+            atomicAdd(imp_out + k, p);
         }
-        __syncthreads();
+    } else {
+        for (int base = 0; base < seq_len; base += TILE_K) {
+            int tile_len = min(TILE_K, seq_len - base);
+            for (int k = wid; k < tile_len; k += 4) {
+                int tp = base + k;
+                const int8_t* k_head = k_cache + static_cast<size_t>(tp) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
+                float dot = 0.0f;
+                for (int i = lane; i < head_dim; i += 32) {
+                    dot = fmaf(smem_q[i], static_cast<float>(k_head[i]), dot);
+                }
+                dot = warp_reduce_sum(dot);
+                if (lane == 0) {
+                    float ks = k_scale[static_cast<size_t>(tp) * n_kv_heads + static_cast<size_t>(kv_h)];
+                    float p = expf(dot * ks * inv_sqrt_hd - m_prev) * inv_l;
+                    atomicAdd(imp_out + tp, p);
+                }
+            }
+            __syncthreads();
+        }
     }
 }
 
-// Race-free GPU gather compaction for Hadamard-Q8_0 KV layers:
-// Copies selected `keep_idx[dst_t]` slots from `(k_src, v_src)` into contiguous `(k_dst, v_dst)`.
+// Race-free vectorized GPU gather compaction for Hadamard-Q8_0 KV layers:
+// Copies selected `keep_idx[dst_t]` slots from `(k_src, v_src)` into contiguous `(k_dst, v_dst)`
+// using 32-bit word transactions (4x fewer memory ops when `head_dim % 4 == 0`).
 // grid = (n_kv_heads, new_len, 1), block = (128, 1, 1)
 extern "C" __global__ void kv_compact_gather_q8(
     const int8_t* __restrict__ k_src,
@@ -1080,9 +1089,21 @@ extern "C" __global__ void kv_compact_gather_q8(
 
     size_t src_off = static_cast<size_t>(src_t) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
     size_t dst_off = static_cast<size_t>(dst_t) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
-    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
-        k_dst[dst_off + i] = k_src[src_off + i];
-        v_dst[dst_off + i] = v_src[src_off + i];
+    if ((head_dim & 3) == 0) {
+        int words = head_dim >> 2;
+        const uint32_t* ks4 = reinterpret_cast<const uint32_t*>(k_src + src_off);
+        const uint32_t* vs4 = reinterpret_cast<const uint32_t*>(v_src + src_off);
+        uint32_t* kd4 = reinterpret_cast<uint32_t*>(k_dst + dst_off);
+        uint32_t* vd4 = reinterpret_cast<uint32_t*>(v_dst + dst_off);
+        for (int i = threadIdx.x; i < words; i += blockDim.x) {
+            kd4[i] = ks4[i];
+            vd4[i] = vs4[i];
+        }
+    } else {
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            k_dst[dst_off + i] = k_src[src_off + i];
+            v_dst[dst_off + i] = v_src[src_off + i];
+        }
     }
     if (threadIdx.x == 0) {
         size_t s_sc = static_cast<size_t>(src_t) * n_kv_heads + static_cast<size_t>(kv_h);

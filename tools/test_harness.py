@@ -181,8 +181,12 @@ def test_layer4_cli_and_workspace_tools() -> str:
             cm.append("assistant", f"Completed step {i}.")
 
         sys_before = cm.build_request_messages(sys_prompt)[0]["content"]
+        # Simulate high server-reported token count and verify `/shake` clears stale `last_prompt_tokens`!
+        cm.last_prompt_tokens = 590
+        assert cm.needs_auto_compact(sys_prompt)
         pruned, saved_shake = cm.shake(keep_last_n=2)
         assert pruned >= 3 and saved_shake > 100, f"Shake failed: pruned={pruned}, saved={saved_shake}"
+        assert cm.last_prompt_tokens is None, "shake() must clear stale last_prompt_tokens!"
         res = cm.compact(files_touched=wt.files_touched)
         assert res["compacted"] and res["tokens_after"] < res["tokens_before"], res
         summary = cm.compaction_summary or ""
@@ -190,22 +194,43 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert "## 3. Errors & Fixes" in summary and "AssertionError" in summary, summary
         assert "## 5. Constraints & Commitments" in summary and "Never commit" in summary, summary
 
+        # Multi-round compaction (Round 2 & 3): early constraints & errors survive with ZERO nested `## 0.` headers!
+        cm.append("tool", "Exit code: 1\nRuntimeError: transient_net_err", tool_name="run_command")
+        for j in range(3):
+            cm.append("user", f"Round 0 follow-up {j}")
+            cm.append("assistant", f"Handled round 0 step {j}.")
+        assert cm.compact(files_touched=wt.files_touched)["compacted"]
+        assert "UNRESOLVED:" in (cm.compaction_summary or "")
+        # Round 2 fixes the unresolved error and passes tests -> UNRESOLVED must auto-resolve!
+        cm.append("tool", "Exit code: 0\nPASS", tool_name="run_command")
+        for j in range(3):
+            cm.append("user", f"Round 1 follow-up {j}")
+            cm.append("assistant", f"Handled round 1 step {j}.")
+        assert cm.compact(files_touched=wt.files_touched)["compacted"]
+        s_multi = cm.compaction_summary or ""
+        assert "## 0." not in s_multi, f"Unexpected nested carryover header: {s_multi}"
+        assert "Never commit" in s_multi and "AssertionError" in s_multi, f"Multi-round lost early state: {s_multi}"
+        assert "UNRESOLVED:" not in s_multi and "resolved later" in s_multi, f"Stale UNRESOLVED not cleared: {s_multi}"
+        st_snap = cm.stats(sys_prompt)
+        assert st_snap["prefix_pinned"] and st_snap["compactions"] == 3 and st_snap["dedup_saved_tokens"] > 0
+
         # Prefix-Pinned Compaction invariant: system message[0] MUST stay byte-for-byte identical!
         req_after = cm.build_request_messages(sys_prompt)
         assert req_after[0]["role"] == "system" and req_after[0]["content"] == sys_before, "System prefix mutated!"
         assert "Prior Session Checkpoint" in req_after[1]["content"]
 
-        # Lossless FTS5 recall tools (`search_history` + `read_turn`) retrieve compacted needle verbatim!
+        # Lossless FTS5 recall tools (`search_history` + tolerant `#ID` & `offset` in `read_turn`)!
         hits = wt_ctx.execute("search_history", {"query": "UNIQUE_NEEDLE_9942"})
         assert f"turn #{t_first_read}" in hits, f"FTS5 search missed compacted turn: {hits}"
-        exact = wt_ctx.execute("read_turn", {"turn_id": t_first_read})
+        exact = wt_ctx.execute("read_turn", {"turn_id": f"#{t_first_read}", "offset": 0})
         assert "UNIQUE_NEEDLE_9942" in exact, f"read_turn missed verbatim content: {exact}"
 
-        # Non-destructive resume + export
+        # Non-destructive resume + structured state persistence + export
         cm2 = forge_context.ContextManager(ws, db_path=db_path, keep_recent_msgs=2)
         assert cm2.resume_session(sid) and cm2.compaction_summary is not None
+        assert any("Never commit" in c for c in cm2.structured_state["constraints"])
         exported = cm2.export_markdown(ws / "export.md")
-        assert exported == 17, f"Expected all 17 raw messages preserved, got {exported}"
+        assert exported == 31, f"Expected all 31 raw messages preserved, got {exported}"
 
     # CLI direct commands
     for cmd in [["forge", "status"], ["forge", "diag"], ["forge", "opencode-config"]]:

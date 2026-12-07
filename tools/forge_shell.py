@@ -380,6 +380,7 @@ def print_help() -> None:
   {C_CYAN}/mode code|ask{C_RESET}        Switch between coding/doc agent (`code`) and pure chat (`ask`)
   {C_CYAN}/shake{C_RESET}                Salience-aware observation masking (zero LLM cost, keeps turn IDs)
   {C_CYAN}/compact [--llm]{C_RESET}      Prefix-pinned 7-section handoff compaction (fast default, or --llm)
+  {C_CYAN}/ctx{C_RESET}                  Inspect live context budget, WorkingSet dedup, and FTS5 recall stats
   {C_CYAN}/history <query>{C_RESET}      Search lossless SQLite FTS5 session transcript (incl. compacted turns)
   {C_CYAN}/turn <id>{C_RESET}            Read exact verbatim text of any earlier turn by ID
   {C_CYAN}/btw <question>{C_RESET}       Ask an isolated side question without polluting session context
@@ -482,6 +483,15 @@ def run_repl() -> int:
                     f"Compaction ({'LLM' if use_llm else 'fast'}): {res['tokens_before']} → {res['tokens_after']} est tok "
                     f"(saved ~{res['saved_tokens']} tok)."
                 )
+            elif cmd == "/ctx":
+                st = ctx.stats(make_system_prompt())
+                print(
+                    f"{C_BOLD}Context & Compaction Status{C_RESET} (session {C_CYAN}{st['session_id']}{C_RESET})\n"
+                    f"  Window   : {st['used_tokens']}/{st['context_window']} tok ({st['usage_pct']}%, reserve={st['reserve_tokens']})\n"
+                    f"  Active   : {st['active_messages']} msgs | {st['compactions']} compactions | Prefix-Pinned=ON\n"
+                    f"  Memory   : {st['raw_turns_indexed']} raw turns in SQLite {'FTS5' if st['fts5_enabled'] else 'LIKE'} | "
+                    f"WorkingSet={st['working_set_files']} files (~{st['dedup_saved_tokens']} tok deduped)"
+                )
             elif cmd == "/history":
                 if not arg:
                     print("Usage: /history <query> (full-text search across raw & compacted turns)")
@@ -543,7 +553,10 @@ def run_repl() -> int:
                 chosen = resolve_model_choice(arg, models) if arg else None
                 if chosen:
                     active_model = chosen
-                    print(f"Active model -> {C_GREEN}{active_model}{C_RESET}")
+                    srv_ctx = fetch_server_context_window()
+                    if srv_ctx:
+                        ctx.sync_context_window(srv_ctx)
+                    print(f"Active model -> {C_GREEN}{active_model}{C_RESET} (ctx={ctx.context_window})")
                 else:
                     print(f"Active model: {active_model or 'none'}")
             elif cmd == "/pull":
@@ -600,17 +613,20 @@ def run_repl() -> int:
         ctx.append("user", line)
         sys_prompt = make_system_prompt()
 
-        # Auto-compaction gate (Tier 1 shake -> Tier 2 fast structured compaction if still over budget)
-        if ctx.needs_auto_compact(sys_prompt):
-            pruned, saved = ctx.shake()
-            if ctx.needs_auto_compact(sys_prompt):
-                res = ctx.compact(files_touched=tools_exec.files_touched)
-                print(f"{C_YELLOW}[auto-compact] {res['tokens_before']} → {res['tokens_after']} est tok (full history saved in SQLite){C_RESET}")
-            elif pruned > 0:
-                print(f"{C_DIM}[auto-shake] elided {pruned} stale tool outputs (~{saved} tok saved){C_RESET}")
-
         max_steps = 6 if mode == "code" else 1
         for _step in range(max_steps):
+            # Auto-compaction gate runs before EVERY step (including mid-loop after verbose tool outputs!)
+            if ctx.needs_auto_compact(sys_prompt):
+                pruned, saved = ctx.shake()
+                if ctx.needs_auto_compact(sys_prompt):
+                    res = ctx.compact(files_touched=tools_exec.files_touched)
+                    print(
+                        f"{C_YELLOW}[auto-compact] {res['tokens_before']} → {res['tokens_after']} est tok "
+                        f"(prefix-pinned; full FTS5 history in SQLite){C_RESET}"
+                    )
+                elif pruned > 0:
+                    print(f"{C_DIM}[auto-shake] elided {pruned} stale tool outputs (~{saved} tok saved){C_RESET}")
+
             req_messages = ctx.build_request_messages(sys_prompt)
             tools_param = AGENT_TOOLS if mode == "code" else None
             text, tool_calls, perf, usage = stream_chat_completion(

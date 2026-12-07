@@ -803,66 +803,92 @@ impl GpuSessionState {
         let Some(gpu) = self.backend.as_gpu() else {
             return Ok(0);
         };
-        let has_any_kv = self.kv.iter().any(Option::is_some);
-        if !has_any_kv {
+        let attn_layers: Vec<usize> = self
+            .kv
+            .iter()
+            .enumerate()
+            .filter_map(|(l, k)| (k.is_some() && self.kv_imp[l].is_some()).then_some(l))
+            .collect();
+        if attn_layers.is_empty() {
             return Ok(0);
+        }
+
+        // Phase 1: Download importance scores and build ONE batched keep-index table for all attention layers
+        // so Phase 2 uploads ONCE and runs all gather+D2D compactions back-to-back with ZERO host stalls!
+        let mut host_imp = vec![0.0f32; kv_len];
+        let mut all_keep_bytes = Vec::<u8>::with_capacity(attn_layers.len() * target_len * 4);
+        let mut layer_keep_lens = Vec::<usize>::with_capacity(attn_layers.len());
+        let mut final_new_len = target_len;
+        for &l in &attn_layers {
+            let imp_buf = self.kv_imp[l].unwrap();
+            gpu.download_f32(imp_buf, &mut host_imp)?;
+            let keep = crate::select_kv_keep_indices(&host_imp, kv_len, sink_tokens, target_len);
+            final_new_len = keep.len();
+            layer_keep_lens.push(keep.len());
+            for &idx in &keep {
+                all_keep_bytes.extend_from_slice(&(idx as i32).to_ne_bytes());
+            }
         }
 
         let q8_span = target_len * self.kv_dim;
         let sc_span = target_len * self.n_kv_heads;
-        let tmp_k = gpu.alloc_bytes(q8_span)?;
-        let tmp_ks = gpu.alloc_f32(sc_span)?;
-        let tmp_v = gpu.alloc_bytes(q8_span)?;
-        let tmp_vs = gpu.alloc_f32(sc_span)?;
-        let d_keep = gpu.alloc_bytes(target_len * std::mem::size_of::<i32>())?;
 
-        let mut host_imp = vec![0.0f32; kv_len];
-        let mut keep_bytes = Vec::<u8>::with_capacity(target_len * 4);
-
-        let res: Result<usize> = (|| {
-            for l in 0..self.kv.len() {
-                let (Some(layer), Some(imp_buf)) = (&self.kv[l], self.kv_imp[l]) else {
-                    continue;
-                };
-                gpu.download_f32(imp_buf, &mut host_imp)?;
-                let keep = crate::select_kv_keep_indices(&host_imp, kv_len, sink_tokens, target_len);
-                keep_bytes.clear();
-                for &idx in &keep {
-                    keep_bytes.extend_from_slice(&(idx as i32).to_ne_bytes());
+        // RAII guard ensures zero VRAM leaks even if an allocation fails partway through.
+        struct TempBufGuard<'a> {
+            gpu: &'a dyn GpuBackend,
+            bufs: [DeviceBuf; 5],
+        }
+        impl Drop for TempBufGuard<'_> {
+            fn drop(&mut self) {
+                for b in self.bufs {
+                    if b.0 != 0 {
+                        let _ = self.gpu.free_buf(b);
+                    }
                 }
-                gpu.upload_bytes(d_keep, &keep_bytes)?;
-                gpu.gpu_kv_compact_gather_q8(
-                    layer.k_q8,
-                    layer.k_scale,
-                    layer.v_q8,
-                    layer.v_scale,
-                    tmp_k,
-                    tmp_ks,
-                    tmp_v,
-                    tmp_vs,
-                    d_keep,
-                    keep.len(),
-                    self.n_kv_heads,
-                    head_dim,
-                )?;
-                let cp_q8 = keep.len() * self.kv_dim;
-                let cp_sc = keep.len() * self.n_kv_heads;
-                gpu.copy_d2d_bytes(layer.k_q8, 0, tmp_k, 0, cp_q8)?;
-                gpu.copy_d2d_f32(layer.k_scale, 0, tmp_ks, 0, cp_sc)?;
-                gpu.copy_d2d_bytes(layer.v_q8, 0, tmp_v, 0, cp_q8)?;
-                gpu.copy_d2d_f32(layer.v_scale, 0, tmp_vs, 0, cp_sc)?;
-                gpu.zero_f32(imp_buf, self.max_seq)?;
             }
-            Ok(kv_len - target_len)
-        })();
+        }
+        let mut guard = TempBufGuard {
+            gpu,
+            bufs: [DeviceBuf::NULL; 5],
+        };
+        guard.bufs[0] = gpu.alloc_bytes(q8_span)?;
+        guard.bufs[1] = gpu.alloc_f32(sc_span)?;
+        guard.bufs[2] = gpu.alloc_bytes(q8_span)?;
+        guard.bufs[3] = gpu.alloc_f32(sc_span)?;
+        guard.bufs[4] = gpu.alloc_bytes(all_keep_bytes.len())?;
+        let [tmp_k, tmp_ks, tmp_v, tmp_vs, d_keep_all] = guard.bufs;
 
-        // Always free lazy scratch buffers (zero persistent VRAM cost!)
-        let _ = gpu.free_buf(tmp_k);
-        let _ = gpu.free_buf(tmp_ks);
-        let _ = gpu.free_buf(tmp_v);
-        let _ = gpu.free_buf(tmp_vs);
-        let _ = gpu.free_buf(d_keep);
-        res
+        // Phase 2: Single HtoD upload + fully pipelined GPU gather & D2D copy across all attention layers!
+        gpu.upload_bytes(d_keep_all, &all_keep_bytes)?;
+        let mut keep_byte_off = 0usize;
+        for (&l, &klen) in attn_layers.iter().zip(layer_keep_lens.iter()) {
+            let layer = self.kv[l].as_ref().unwrap();
+            let imp_buf = self.kv_imp[l].unwrap();
+            let d_keep_l = d_keep_all.offset_bytes(keep_byte_off);
+            keep_byte_off += klen * std::mem::size_of::<i32>();
+            gpu.gpu_kv_compact_gather_q8(
+                layer.k_q8,
+                layer.k_scale,
+                layer.v_q8,
+                layer.v_scale,
+                tmp_k,
+                tmp_ks,
+                tmp_v,
+                tmp_vs,
+                d_keep_l,
+                klen,
+                self.n_kv_heads,
+                head_dim,
+            )?;
+            let cp_q8 = klen * self.kv_dim;
+            let cp_sc = klen * self.n_kv_heads;
+            gpu.copy_d2d_bytes(layer.k_q8, 0, tmp_k, 0, cp_q8)?;
+            gpu.copy_d2d_f32(layer.k_scale, 0, tmp_ks, 0, cp_sc)?;
+            gpu.copy_d2d_bytes(layer.v_q8, 0, tmp_v, 0, cp_q8)?;
+            gpu.copy_d2d_f32(layer.v_scale, 0, tmp_vs, 0, cp_sc)?;
+            gpu.zero_f32(imp_buf, self.max_seq)?;
+        }
+        Ok(kv_len.saturating_sub(final_new_len))
     }
 }
 
