@@ -80,8 +80,9 @@ forge pull ollama:smollm2:135m
 # Or pull a GGUF model from Hugging Face (auto-selects Q4_K_M if no filename specified)
 forge pull hf:Qwen/Qwen2.5-Coder-3B-Instruct-GGUF
 
-# List installed models
+# List installed models or remove a model (unloads VRAM & frees disk immediately)
 forge list
+forge rm <#|model_name>
 
 # Check active hardware backend, ForgeStream VRAM tiering, and prefix cache hit stats
 forge diag
@@ -106,10 +107,11 @@ Run `forge` in any project directory to start an interactive coding/chat session
 |---|---|
 | `/mode code \| ask` | Switch between tool-using coding agent (`code`) and pure chat (`ask`) |
 | `/model <name \| #>` | Switch active model |
-| `/list`, `/pull <name>` | List installed models or pull a new model |
+| `/list`, `/pull <name>`, `/rm <#|name>` | List, pull, or delete installed models (immediately unloads VRAM) |
 | `/map [depth]` | Generate and inject an Aider-style repository symbol map |
 | `/shake` | Tier 1 salience-aware observation masking (zero LLM cost, leaves `turn_id` pointers) |
 | `/compact [--llm]` | Tier 2 prefix-pinned 7-section handoff compaction (preserves full FTS5 history in SQLite) |
+| `/ctx` | Show live context budget, WorkingSet dedup savings, and SQLite FTS5 index stats |
 | `/history <query>`, `/turn <id>` | Search or read exact verbatim turns from lossless SQLite FTS5 session history |
 | `/btw <question>` | Isolated side-question without polluting main conversation history |
 | `/undo` | Revert the most recent file edit made by the agent |
@@ -191,6 +193,8 @@ curl http://localhost:8205/api/chat \
 |---|---|---|
 | `FORGE_BACKEND` | `auto` | Backend selection: `auto` (CUDA → CPU), `cuda`, `vulkan`, or `cpu` |
 | `FORGE_MAX_CTX` | `16384` | Maximum context window cap (bounded by model's native context) |
+| `FORGE_KV_COMPACT_KEEP_PCT` | `75` | Target KV slots retained (%) during engine-level SnapKV/Attention-Sink compaction (`50`–`90`) |
+| `FORGE_KV_SINKS` | `16` | Number of initial attention-sink tokens always preserved during KV compaction |
 | `FORGE_GPU_LAYERS` | *(auto)* | Optional override for Tier-0 static VRAM layers (overflow layers automatically stream via Tier-1 Async Ping-Pong) |
 | `FORGE_VRAM_RESERVE_MB` | `640` | Safety VRAM headroom reserved during auto-tiering |
 | `FORGE_THREADS` | `min(cores, 8)` | CPU Rayon thread pool size (capped to avoid hybrid P/E-core tail latency) |

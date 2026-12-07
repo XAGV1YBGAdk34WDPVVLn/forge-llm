@@ -402,6 +402,20 @@
               badge.className = 'tag installed';
               badge.textContent = 'Installed ✓';
               slot.appendChild(badge);
+              const rm = document.createElement('button');
+              rm.className = 'danger';
+              rm.textContent = 'Remove';
+              rm.style.padding = '3px 8px';
+              rm.style.fontSize = '11px';
+              rm.style.marginLeft = '6px';
+              rm.onclick = async () => {
+                if (!confirm(`Delete ${m.id} from disk and unload VRAM?`)) return;
+                await fetch('/api/delete', {
+                  method: 'DELETE', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: m.id})
+                });
+                await Promise.all([refreshInstalled(), loadDiscover()]);
+              };
+              slot.appendChild(rm);
             } else {
               const btn = document.createElement('button');
               btn.textContent = 'Pull';
@@ -459,6 +473,7 @@
         del.textContent = 'Delete';
         del.style.padding = '4px 10px';
         del.onclick = async () => {
+          if (!confirm(`Delete ${m.name} from disk and unload VRAM?`)) return;
           await fetch('/api/delete', {
             method: 'DELETE', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: m.name})
           });

@@ -638,8 +638,25 @@ async fn ollama_pull(State(state): State<Arc<AppState>>, Json(req): Json<PullReq
 }
 
 async fn ollama_delete(State(state): State<Arc<AppState>>, Json(req): Json<PullReq>) -> impl IntoResponse {
+    // Unload from VRAM / mmap BEFORE deleting the blob on disk so GPU memory is freed immediately!
+    let mut unloaded = false;
+    if let Ok(mut guard) = state.loaded.lock()
+        && guard.as_ref().is_some_and(|l| l.name == req.name)
+    {
+        *guard = None;
+        unloaded = true;
+    }
     match state.hub.remove(&req.name) {
-        Ok(freed) => (StatusCode::OK, Json(serde_json::json!({"status": "deleted", "freed_bytes": freed}))).into_response(),
+        Ok(freed) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "deleted",
+                "model": req.name,
+                "freed_bytes": freed,
+                "unloaded_vram": unloaded
+            })),
+        )
+            .into_response(),
         Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     }
 }

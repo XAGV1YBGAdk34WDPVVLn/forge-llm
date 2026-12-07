@@ -16,6 +16,7 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -116,6 +117,31 @@ def ensure_server_running() -> bool:
         except Exception:
             time.sleep(0.25)
     return False
+
+
+def delete_model(target: str) -> tuple[bool, str]:
+    """Delete an installed model (via live server API to also free VRAM immediately, else Docker CLI)."""
+    try:
+        req = urllib.request.Request(
+            f"{SERVER_URL}/api/delete",
+            data=json.dumps({"name": target}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="DELETE",
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            res = json.loads(r.read().decode())
+        freed_mb = res.get("freed_bytes", 0) / (1024 * 1024)
+        vram_note = " (VRAM unloaded)" if res.get("unloaded_vram") else ""
+        return True, f"Removed {target} — freed {freed_mb:.1f} MiB{vram_note}"
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read().decode()).get("error", str(e))
+        except Exception:
+            err = str(e)
+        return False, f"Failed to remove '{target}': {err}"
+    except Exception:
+        rc = run_forge_docker(["rm", target], interactive=False)
+        return (rc == 0, f"Removed {target}" if rc == 0 else f"Failed to remove '{target}'")
 
 
 def fetch_installed_models() -> list[dict]:
@@ -566,10 +592,13 @@ def run_repl() -> int:
                 models = fetch_installed_models()
                 target = resolve_model_choice(arg, models) if arg else None
                 if target:
-                    run_forge_docker(["rm", target])
+                    ok, msg = delete_model(target)
+                    print(f"{C_GREEN if ok else C_RED}{msg}{C_RESET}")
                     models = fetch_installed_models()
                     if active_model == target:
                         active_model = models[0]["name"] if models else None
+                else:
+                    print("Usage: /rm <#|model_name> (see /list)")
             elif cmd == "/info":
                 if active_model:
                     run_forge_docker(["info", active_model])
@@ -692,6 +721,15 @@ def main() -> int:
         ensure_server_running()
         print_hardware_recommendations()
         return 0
+    if cmd in ("rm", "delete"):
+        if len(sys.argv) < 3:
+            print("Usage: forge rm <#|model_name>")
+            return 1
+        models = fetch_installed_models()
+        target = resolve_model_choice(sys.argv[2], models) or sys.argv[2]
+        ok, msg = delete_model(target)
+        print(f"{C_GREEN if ok else C_RED}{msg}{C_RESET}")
+        return 0 if ok else 1
     if cmd == "bench":
         ensure_server_running()
         models = fetch_installed_models()

@@ -65,21 +65,23 @@ flowchart TD
 | `forge-tokenizer` | Fast BPE (Tiktoken/GPT-2/Llama3/Qwen2) & Unigram/SentencePiece tokenizer + chat templates | `Tokenizer`, `ChatTemplate`, `SpecialTokens` |
 | `forge-backend` | Hardware abstraction layer: `ComputeBackend` trait + optional `GpuBackend` GPU-resident extension trait | `ComputeBackend`, `GpuBackend`, `DeviceBuf`, `RopeParams` |
 | `forge-backend-cpu` | Runtime-dispatched SIMD kernels (`AVX2+FMA+F16C`, scalar fallback) + 4-wide batched GEMM prefill + Rayon work-stealing | `CpuBackend` |
-| `forge-backend-cuda` | Zero-bloat `libcuda.so.1` driver loader + embedded PTX (`sm_80`–`sm_120+`) + GDDR7 VRAM weight cache + full GPU-resident Attention & DeltaNet SSM kernels | `CudaBackend`, `CudaProbe` |
-| `forge-backend-vulkan` | Cross-vendor Vulkan `/dev/dri` hardware probe & SPIR-V backend crate | `VulkanProbe` |
-| `forge-model` | Modular Transformer & Hybrid SSM runtime (Llama 2/3, Qwen2/2.5, Qwen3, Qwen3.5 Gated DeltaNet, Mistral, Gemma, Phi-3), GPU-resident runtime (`gpu_runtime.rs`), automatic KV+SSM prefix caching, O(N) Top-K/Top-P Sampler | `ModelConfig`, `TransformerModel`, `ModelSessionCache`, `Sampler` |
-| `forge-hub` | Async resumable model puller: Ollama OCI Registry (`registry.ollama.ai`) + Hugging Face Hub API + SQLite WAL catalog + SHA256 content-addressed blob store | `ModelHub`, `OllamaRegistryClient`, `HfHubClient` |
-| `forge-server` | Axum HTTP/SSE/WS server on `:8205`: OpenAI `/v1/*`, Ollama `/api/*`, telemetry `/api/telemetry`, embedded zero-CDN Web UI | `ServerConfig`, `AppState` |
-| `forge-cli` | Unified `forge` CLI binary: `pull`, `run`, `serve`, `list`, `rm`, `info`, `convert`, `quantize`, `bench` | `Cli`, subcommands |
+| `forge-backend-cuda` | Zero-bloat `libcuda.so.1` driver loader + embedded PTX (`sm_80`–`sm_120+`), 128B-coalesced `Q4_K`, Hadamard-`Q8_0` KV + Tiled FlashAttention, SnapKV KV scoring/gather compaction, dual-stream Ping-Pong DMA, and coalesced DeltaNet SSM kernels | `CudaBackend`, `CudaProbe` |
+| `forge-backend-vulkan` | Cross-vendor Vulkan `/dev/dri` hardware probe & SPIR-V backend scaffold | `VulkanProbe` |
+| `forge-model` | Modular Transformer & Hybrid SSM runtime (Llama 2/3, Mistral 3 / Devstral, Qwen2/2.5, Qwen3, Qwen3.5 Gated DeltaNet, Gemma, Phi-3), ForgeStream GPU runtime (`gpu_runtime.rs`), owned VRAM weights, prefix checkpointing, Attention-Sink + SnapKV KV compaction, O(N) Top-K/Top-P Sampler | `ModelConfig`, `TransformerModel`, `ModelSessionCache`, `Sampler` |
+| `forge-hub` | Async resumable model puller: Ollama OCI Registry (`registry.ollama.ai`) + Hugging Face Hub API + SQLite WAL catalog + SHA256 content-addressed blob store + model deletion | `ModelHub`, `PullProgress`, `ModelRecord` |
+| `forge-server` | Axum HTTP/SSE server on `:8205`: OpenAI `/v1/*`, Ollama `/api/*`, `/api/diagnostics`, `/api/hardware`, `/api/bench`, `/api/discover`, `/api/jobs`, `/api/delete` (with instant VRAM unload), zero-CDN Web UI | `ServerConfig`, `AppState` |
+| `forge-cli` | Unified `forge` CLI binary: `pull`, `run`, `serve`, `list`, `rm`, `info`, `bench` | `Cli`, subcommands |
 
 ---
 
-## 4. Performance & Memory Architecture
-1. **Zero-Copy Weights**: GGUF tensor data sections are 32-byte aligned (or custom `general.alignment`) and mapped directly via `mmap` with `MADV_SEQUENTIAL` during load / `MADV_WILLNEED` for active layers.
-2. **Zero-Allocation Decode Loop**: `ScratchArena` pre-allocates a single 64-byte-aligned slab for `q`, `k`, `v`, `attn_out`, `ffn_gate`, `ffn_up`, `ffn_down`, and `logits`. Every token step resets the arena pointer in `O(1)`.
-3. **Quantized Compute Fusion**: Never dequantize an entire weight matrix to `F32` in RAM/VRAM. Dequantize on-the-fly in registers (SIMD registers on CPU, warp registers on CUDA/Vulkan) inside the dot-product inner loop (`vec_dot_q4_k_q8_k`, `vec_dot_q4_0_q8_0`).
-4. **Paged KV Cache**: Block-based KV cache (`page_size = 16` tokens) supporting `F16` and `Q8_0` quantized KV cache to double context length on 16GB VRAM.
-5. **Hybrid Layer Offloading**: Clean split between GPU layers (`n_gpu_layers`) and CPU layers via `DeviceBuffer` staging with pinned host memory (`cuMemHostAlloc`) for zero-stall transfers.
+## 4. Performance, Memory & Compaction Architecture
+1. **Zero-Copy Weights**: GGUF tensor data sections are 32-byte aligned (or custom `general.alignment`) and mapped directly via `mmap`.
+2. **Zero-Allocation CPU Decode Loop**: `ScratchArena` pre-allocates a single 64-byte-aligned slab for `q`, `k`, `v`, `attn_out`, `ffn_gate`, `ffn_up`, `ffn_down`, and `logits`, resetting in `O(1)` per token.
+3. **Quantized Compute Fusion**: Weights stay quantized in VRAM/RAM and dequantize on-the-fly in SIMD/warp registers inside the dot-product inner loop (including 128-byte coalesced `Q4_K` with `float4` loads and 4-token-per-warp batched prefill GEMM).
+4. **ForgeStream Hadamard-Rotated `Q8_0` KV Cache + Tiled FlashAttention**: Orthogonal Walsh-Hadamard butterfly (`hadamard_shared`) spreads outlier channels before `int8` KV quantization (**4× smaller KV VRAM** than F32, zero per-token inverse transform inside the attention tile loop).
+5. **Auto VRAM Budgeting + Dual-Stream Async Ping-Pong Streaming**: Automatically queries `cuMemGetInfo_v2`, pins Tier-0 layers as owned `DeviceBuf` handles on `GpuModelWeights` (deterministic `Drop`, zero leaks on model switch or `DELETE /api/delete`), and packs overflow Tier-1 layers into page-locked host RAM (`cuMemAllocHost_v2`) streamed asynchronously over a non-blocking `copy_stream` into a 2-slot VRAM staging ring overlapped with `compute_stream`.
+6. **Engine-Level Streaming KV Compaction (Attention-Sink + SnapKV Heavy-Hitter)**: When prompts or long decodes exceed physical `max_seq`, `kv_score_attn_q8` scores the final 32-token observation window (0% overhead during normal decode), applies SnapKV 1D neighborhood max-pooling (`radius=2`), and compacts attention layers via vectorized `kv_compact_gather_q8` in VRAM — keeping attention sinks (`FORGE_KV_SINKS`), top-K heavy hitters, and the recent sliding window while leaving Qwen3.5’s O(1) DeltaNet SSM layers untouched.
+7. **Agent-Layer Two-Tier Lossless-Feel Compaction (`tools/forge_context.py`)**: Dynamic server `max_seq` sync, **Prefix-Pinned** prompt assembly (`messages[0]` stays immutable so VRAM system+tools checkpoints hit 100% after `/compact`), live `WorkingSet` file-read deduplication, salience-aware `/shake`, multi-round structured 7-section `/compact` (persisted JSON state + automatic Error→Fix & Constraint capture), and lossless **SQLite WAL + FTS5** drill-down (`search_history`, `read_turn`, `/history`, `/turn`, `/ctx`).
 
 ---
 
