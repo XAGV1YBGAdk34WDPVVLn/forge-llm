@@ -4,7 +4,17 @@
 //! - Tier 0 (Static GDDR7 VRAM) + Tier 1 (Pinned Host RAM + Dual-Stream Async Ping-Pong DMA)
 //! - VRAM-to-VRAM Prefix Checkpointing (`cuMemcpyDtoDAsync_v2`)
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+fn gpu_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("FORGE_PROFILE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
 
 use forge_backend::{
     ComputeBackend, DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams, GpuGraph, PinnedBuf,
@@ -1046,6 +1056,7 @@ pub(crate) fn forward_gpu_batch(
     record_importance: bool,
     st: &mut GpuSessionState,
     logits_out: Option<&mut [f32]>,
+    greedy_token_out: Option<&mut u32>,
 ) -> Result<()> {
     let batch = tokens.len();
     if batch == 0 {
@@ -1079,26 +1090,86 @@ pub(crate) fn forward_gpu_batch(
     let ssm_qkv_dim = cfg.ssm_qkv_dim();
     let ssm_qkv_gate_dim = ssm_qkv_dim + cfg.ssm_inner_size;
 
+    let prof = gpu_profile_enabled() && batch >= 16;
+    let mut t_emb = 0.0f64;
+    let mut t_norm = 0.0f64;
+    let mut t_attn_proj = 0.0f64;
+    let mut t_attn_core = 0.0f64;
+    let mut t_dn_proj = 0.0f64;
+    let mut t_dn_core = 0.0f64;
+    let mut t_ffn_gu = 0.0f64;
+    let mut t_ffn_act = 0.0f64;
+    let mut t_ffn_down = 0.0f64;
+    let mut t_lm = 0.0f64;
+    let t_step = Instant::now();
+
     // 1. Embed `tokens` into small staging buffer and upload ONCE to `d_x`.
     let embd = model.gguf.tensor_from_handle(&model.embd_handle);
     let gemma_scale = (cfg.dim as f32).sqrt();
-    for (t, &tok) in tokens.iter().enumerate() {
-        let dst = &mut st.host_x[t * cfg.dim..(t + 1) * cfg.dim];
-        model.backend.embed_lookup(&embd, tok as usize, dst)?;
-        if cfg.arch == ModelArch::Gemma {
-            for v in dst.iter_mut() {
-                *v *= gemma_scale;
+    if batch >= 32 {
+        let dim = cfg.dim;
+        let n_threads = 4usize.min(batch / 16);
+        let chunk_toks = batch.div_ceil(n_threads);
+        let backend = model.backend.as_ref();
+        let is_gemma = cfg.arch == ModelArch::Gemma;
+        let mut err: Option<ForgeError> = None;
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            let mut tok_off = 0usize;
+            for dst_chunk in st.host_x[..batch * dim].chunks_mut(chunk_toks * dim) {
+                let count = dst_chunk.len() / dim;
+                let tok_slice = &tokens[tok_off..tok_off + count];
+                tok_off += count;
+                handles.push(s.spawn(move || -> Result<()> {
+                    for (i, &tok) in tok_slice.iter().enumerate() {
+                        let dst = &mut dst_chunk[i * dim..(i + 1) * dim];
+                        backend.embed_lookup(&embd, tok as usize, dst)?;
+                        if is_gemma {
+                            for v in dst.iter_mut() {
+                                *v *= gemma_scale;
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                if let Ok(Err(e)) = h.join() && err.is_none() {
+                    err = Some(e);
+                }
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+    } else {
+        for (t, &tok) in tokens.iter().enumerate() {
+            let dst = &mut st.host_x[t * cfg.dim..(t + 1) * cfg.dim];
+            model.backend.embed_lookup(&embd, tok as usize, dst)?;
+            if cfg.arch == ModelArch::Gemma {
+                for v in dst.iter_mut() {
+                    *v *= gemma_scale;
+                }
             }
         }
     }
-    gpu.upload_f32(st.d_x, &st.host_x[..batch * cfg.dim])?;
+    let want_output = logits_out.is_some() || greedy_token_out.is_some();
+    if batch == 1 && want_output {
+        gpu.upload_decode_x_async(st.d_x, &st.host_x[..cfg.dim])?;
+    } else {
+        gpu.upload_f32(st.d_x, &st.host_x[..batch * cfg.dim])?;
+    }
+    if prof {
+        gpu.sync_compute()?;
+        t_emb = t_step.elapsed().as_secs_f64() * 1000.0;
+    }
 
     // Fast path: 1-call CUDA Graph replay for single-token Tier-0 VRAM decode!
     // Eliminates ~600-900 per-token WSL2 `/dev/dxg` `cuLaunchKernel` round-trips.
     let can_use_graph = batch == 1
         && !record_importance
         && gw.overflow.is_empty()
-        && logits_out.is_some()
+        && want_output
         && gpu.supports_cuda_graphs();
     let use_splitk_graph = kv_start_pos + 1 >= 512;
     let mut capturing_graph = false;
@@ -1112,7 +1183,9 @@ pub(crate) fn forward_gpu_batch(
         };
         if let Some(graph) = cached_graph {
             gpu.graph_launch(graph)?;
-            if let Some(logits) = logits_out {
+            if let Some(gtok) = greedy_token_out {
+                *gtok = gpu.gpu_argmax_read()?;
+            } else if let Some(logits) = logits_out {
                 gpu.download_f32(st.d_logits, logits)?;
             }
             return Ok(());
@@ -1132,6 +1205,16 @@ pub(crate) fn forward_gpu_batch(
 
     // 2. Enqueue all transformer / DeltaNet layers asynchronously (ZERO CPU syncs, ZERO HashMap lookups!).
     let tier0_count = gw.tier0.len();
+    let use_fused_decode = batch == 1 && cfg.dim.is_multiple_of(32);
+    let use_fused_prefill = batch >= 4 && cfg.dim.is_multiple_of(256);
+    let is_dp4a = |dt: DType, cols: usize| -> bool {
+        (dt == DType::Q8_0 && cols.is_multiple_of(32))
+            || (matches!(dt, DType::Q3K | DType::Q4K | DType::Q6K) && cols.is_multiple_of(256))
+    };
+    let is_mmq = |dt: DType, cols: usize| -> bool {
+        matches!(dt, DType::Q3K | DType::Q4K | DType::Q6K | DType::Q8_0) && cols.is_multiple_of(256)
+    };
+    let mut pending_resid = false;
     for (l, (lw, glw)) in model.layers.iter().zip(gw.layers.iter()).enumerate() {
         let overflow_idx = l.checked_sub(tier0_count);
         let active_slot = if let Some(oidx) = overflow_idx {
@@ -1160,7 +1243,89 @@ pub(crate) fn forward_gpu_batch(
             cols: m.cols,
         };
 
-        gpu.gpu_rmsnorm(st.d_x, glw.attn_norm, st.d_xb, batch, cfg.dim, cfg.rms_eps)?;
+        let (attn_all_dp4a, attn_all_mmq) = if let Some((_, _, blob)) = active_slot {
+            match blob.mixer {
+                PackedMixerMeta::Attention { wq, wk, wv, .. } => (
+                    is_dp4a(wq.dtype, wq.cols) && is_dp4a(wk.dtype, wk.cols) && is_dp4a(wv.dtype, wv.cols),
+                    is_mmq(wq.dtype, wq.cols) && is_mmq(wk.dtype, wk.cols) && is_mmq(wv.dtype, wv.cols),
+                ),
+                PackedMixerMeta::DeltaNet { projs, .. } => match projs {
+                    PackedDeltaNetProjs::Fused { qkv_gate, beta_alpha } => (
+                        is_dp4a(qkv_gate.dtype, qkv_gate.cols) && is_dp4a(beta_alpha.dtype, beta_alpha.cols),
+                        is_mmq(qkv_gate.dtype, qkv_gate.cols) && is_mmq(beta_alpha.dtype, beta_alpha.cols),
+                    ),
+                    PackedDeltaNetProjs::Split { qkv, gate, beta, alpha } => (
+                        is_dp4a(qkv.dtype, qkv.cols)
+                            && is_dp4a(gate.dtype, gate.cols)
+                            && is_dp4a(beta.dtype, beta.cols)
+                            && is_dp4a(alpha.dtype, alpha.cols),
+                        is_mmq(qkv.dtype, qkv.cols)
+                            && is_mmq(gate.dtype, gate.cols)
+                            && is_mmq(beta.dtype, beta.cols)
+                            && is_mmq(alpha.dtype, alpha.cols),
+                    ),
+                },
+            }
+        } else {
+            match gw.tier0[l].mixer {
+                Tier0MixerWeights::Attention { wq, wk, wv, .. } => (
+                    is_dp4a(wq.dtype, wq.cols) && is_dp4a(wk.dtype, wk.cols) && is_dp4a(wv.dtype, wv.cols),
+                    is_mmq(wq.dtype, wq.cols) && is_mmq(wk.dtype, wk.cols) && is_mmq(wv.dtype, wv.cols),
+                ),
+                Tier0MixerWeights::DeltaNet { projs, .. } => match projs {
+                    Tier0DeltaNetProjs::Fused { qkv_gate, beta_alpha } => (
+                        is_dp4a(qkv_gate.dtype, qkv_gate.cols) && is_dp4a(beta_alpha.dtype, beta_alpha.cols),
+                        is_mmq(qkv_gate.dtype, qkv_gate.cols) && is_mmq(beta_alpha.dtype, beta_alpha.cols),
+                    ),
+                    Tier0DeltaNetProjs::Split { qkv, gate, beta, alpha } => (
+                        is_dp4a(qkv.dtype, qkv.cols)
+                            && is_dp4a(gate.dtype, gate.cols)
+                            && is_dp4a(beta.dtype, beta.cols)
+                            && is_dp4a(alpha.dtype, alpha.cols),
+                        is_mmq(qkv.dtype, qkv.cols)
+                            && is_mmq(gate.dtype, gate.cols)
+                            && is_mmq(beta.dtype, beta.cols)
+                            && is_mmq(alpha.dtype, alpha.cols),
+                    ),
+                },
+            }
+        };
+
+        let ts0 = if prof { Some(Instant::now()) } else { None };
+        if (use_fused_decode
+            && gpu.gpu_add_rmsnorm_q8_1(
+                st.d_x,
+                pending_resid.then_some(st.d_xb2),
+                glw.attn_norm,
+                st.d_xb,
+                cfg.dim,
+                cfg.rms_eps,
+                !attn_all_dp4a,
+            )?)
+            || (use_fused_prefill
+                && gpu.gpu_add_rmsnorm_q8_k(
+                    st.d_x,
+                    pending_resid.then_some(st.d_xb2),
+                    glw.attn_norm,
+                    st.d_xb,
+                    batch,
+                    cfg.dim,
+                    cfg.rms_eps,
+                    !attn_all_mmq,
+                )?)
+        {
+            pending_resid = false;
+        } else {
+            if pending_resid {
+                gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
+                pending_resid = false;
+            }
+            gpu.gpu_rmsnorm(st.d_x, glw.attn_norm, st.d_xb, batch, cfg.dim, cfg.rms_eps)?;
+        }
+        if let Some(t0) = ts0 {
+            gpu.sync_compute()?;
+            t_norm += t0.elapsed().as_secs_f64() * 1000.0;
+        }
 
         match (&lw.mixer, &glw.mixer) {
             (LayerMixer::Attention(att), GpuLayerMixer::Attention(gatt)) => {
@@ -1181,15 +1346,28 @@ pub(crate) fn forward_gpu_batch(
                     (wq, wk, wv, wo)
                 };
 
+                let tp0 = if prof { Some(Instant::now()) } else { None };
                 if att.gated_q {
                     gpu.gpu_matvec_raw(wq.buf, wq.dtype, wq.rows, wq.cols, st.d_xb, st.d_q_raw, batch)?;
                     gpu.gpu_split_gated_q(st.d_q_raw, st.d_q, st.d_q_gate, batch, cfg.n_heads, cfg.head_dim)?;
                 } else {
                     gpu.gpu_matvec_raw(wq.buf, wq.dtype, wq.rows, wq.cols, st.d_xb, st.d_q, batch)?;
                 }
-                gpu.gpu_matvec_raw(wk.buf, wk.dtype, wk.rows, wk.cols, st.d_xb, st.d_k, batch)?;
-                gpu.gpu_matvec_raw(wv.buf, wv.dtype, wv.rows, wv.cols, st.d_xb, st.d_v, batch)?;
+                if batch == 1 && wk.dtype == wv.dtype && wk.cols == wv.cols {
+                    gpu.gpu_matvec_dual_raw(
+                        wk.buf, wv.buf, wk.dtype, wk.rows, wv.rows, wk.cols,
+                        st.d_xb, st.d_k, st.d_v, 1,
+                    )?;
+                } else {
+                    gpu.gpu_matvec_raw(wk.buf, wk.dtype, wk.rows, wk.cols, st.d_xb, st.d_k, batch)?;
+                    gpu.gpu_matvec_raw(wv.buf, wv.dtype, wv.rows, wv.cols, st.d_xb, st.d_v, batch)?;
+                }
+                if let Some(t0) = tp0 {
+                    gpu.sync_compute()?;
+                    t_attn_proj += t0.elapsed().as_secs_f64() * 1000.0;
+                }
 
+                let tc0 = if prof { Some(Instant::now()) } else { None };
                 apply_attn_core(
                     gpu,
                     cfg,
@@ -1204,8 +1382,17 @@ pub(crate) fn forward_gpu_batch(
                     q_dim,
                     kv_dim,
                 )?;
+                if let Some(t0) = tc0 {
+                    gpu.sync_compute()?;
+                    t_attn_core += t0.elapsed().as_secs_f64() * 1000.0;
+                }
 
+                let tp1 = if prof { Some(Instant::now()) } else { None };
                 gpu.gpu_matvec_raw(wo.buf, wo.dtype, wo.rows, wo.cols, st.d_attn_out, st.d_xb2, batch)?;
+                if let Some(t0) = tp1 {
+                    gpu.sync_compute()?;
+                    t_attn_proj += t0.elapsed().as_secs_f64() * 1000.0;
+                }
             }
             (LayerMixer::DeltaNet(_), GpuLayerMixer::DeltaNet(gdn)) => {
                 let (projs, w_out) = if let Some((_, slot_buf, blob)) = active_slot {
@@ -1251,6 +1438,7 @@ pub(crate) fn forward_gpu_batch(
                             ssm_qkv_gate_dim,
                             ssm_qkv_gate_dim,
                             cfg.ssm_time_step_rank * 2,
+                            is_mmq(w_out.dtype, w_out.cols),
                         )?;
                     }
                     Tier0DeltaNetProjs::Split { qkv, gate, beta, alpha } => {
@@ -1258,10 +1446,30 @@ pub(crate) fn forward_gpu_batch(
                         let d_z = st.d_ssm_qkv_gate.offset_f32(batch * ssm_qkv_dim);
                         let d_beta = st.d_ssm_ba;
                         let d_alpha = st.d_ssm_ba.offset_f32(batch * cfg.ssm_time_step_rank);
-                        gpu.gpu_matvec_raw(qkv.buf, qkv.dtype, qkv.rows, qkv.cols, st.d_xb, d_qkv, batch)?;
-                        gpu.gpu_matvec_raw(gate.buf, gate.dtype, gate.rows, gate.cols, st.d_xb, d_z, batch)?;
-                        gpu.gpu_matvec_raw(beta.buf, beta.dtype, beta.rows, beta.cols, st.d_xb, d_beta, batch)?;
-                        gpu.gpu_matvec_raw(alpha.buf, alpha.dtype, alpha.rows, alpha.cols, st.d_xb, d_alpha, batch)?;
+                        let td0 = if prof { Some(Instant::now()) } else { None };
+                        if batch == 1 && qkv.dtype == gate.dtype && qkv.cols == gate.cols {
+                            gpu.gpu_matvec_dual_raw(
+                                qkv.buf, gate.buf, qkv.dtype, qkv.rows, gate.rows, qkv.cols,
+                                st.d_xb, d_qkv, d_z, 1,
+                            )?;
+                        } else {
+                            gpu.gpu_matvec_raw(qkv.buf, qkv.dtype, qkv.rows, qkv.cols, st.d_xb, d_qkv, batch)?;
+                            gpu.gpu_matvec_raw(gate.buf, gate.dtype, gate.rows, gate.cols, st.d_xb, d_z, batch)?;
+                        }
+                        if batch == 1 && beta.dtype == alpha.dtype && beta.rows == alpha.rows && beta.cols == alpha.cols {
+                            gpu.gpu_matvec_dual_raw(
+                                beta.buf, alpha.buf, beta.dtype, beta.rows, alpha.rows, beta.cols,
+                                st.d_xb, d_beta, d_alpha, 1,
+                            )?;
+                        } else {
+                            gpu.gpu_matvec_raw(beta.buf, beta.dtype, beta.rows, beta.cols, st.d_xb, d_beta, batch)?;
+                            gpu.gpu_matvec_raw(alpha.buf, alpha.dtype, alpha.rows, alpha.cols, st.d_xb, d_alpha, batch)?;
+                        }
+                        if let Some(t0) = td0 {
+                            gpu.sync_compute()?;
+                            t_dn_proj += t0.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        let tdc0 = if prof { Some(Instant::now()) } else { None };
                         run_deltanet_core(
                             gpu,
                             cfg,
@@ -1277,18 +1485,24 @@ pub(crate) fn forward_gpu_batch(
                             ssm_qkv_dim,
                             cfg.ssm_inner_size,
                             cfg.ssm_time_step_rank,
+                            is_mmq(w_out.dtype, w_out.cols),
                         )?;
+                        if let Some(t0) = tdc0 {
+                            gpu.sync_compute()?;
+                            t_dn_core += t0.elapsed().as_secs_f64() * 1000.0;
+                        }
                     }
                 }
+                let td1 = if prof { Some(Instant::now()) } else { None };
                 gpu.gpu_matvec_raw(w_out.buf, w_out.dtype, w_out.rows, w_out.cols, st.d_ssm_out, st.d_xb2, batch)?;
+                if let Some(t0) = td1 {
+                    gpu.sync_compute()?;
+                    t_dn_proj += t0.elapsed().as_secs_f64() * 1000.0;
+                }
             }
             _ => return Err(ForgeError::Backend("layer mixer mismatch".into())),
         }
 
-        gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
-
-        // FFN block (unified Tier-0 / Tier-1 dispatch)
-        gpu.gpu_rmsnorm(st.d_x, glw.ffn_norm, st.d_xb, batch, cfg.dim, cfg.rms_eps)?;
         let (wg, wu, wd) = if let Some((_, slot_buf, blob)) = active_slot {
             (
                 from_meta(slot_buf, blob.w_gate),
@@ -1299,26 +1513,116 @@ pub(crate) fn forward_gpu_batch(
             let t0 = &gw.tier0[l];
             (t0.w_gate, t0.w_up, t0.w_down)
         };
-        gpu.gpu_matvec_raw(wg.buf, wg.dtype, wg.rows, wg.cols, st.d_xb, st.d_ffn_gate, batch)?;
-        gpu.gpu_matvec_raw(wu.buf, wu.dtype, wu.rows, wu.cols, st.d_xb, st.d_ffn_up, batch)?;
-        if cfg.arch == ModelArch::Gemma {
-            gpu.gpu_gelu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
-        } else {
-            gpu.gpu_silu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
+        let ffn_all_dp4a = is_dp4a(wg.dtype, wg.cols) && is_dp4a(wu.dtype, wu.cols);
+        let ffn_all_mmq = is_mmq(wg.dtype, wg.cols) && is_mmq(wu.dtype, wu.cols);
+        let tn1 = if prof { Some(Instant::now()) } else { None };
+        // Fused Residual-Add + FFN RMSNorm + BlockQ8_1 (decode) or BlockQ8_K (prefill) Quantization (3 kernels -> 1!)
+        if !(use_fused_decode
+            && gpu.gpu_add_rmsnorm_q8_1(
+                st.d_x,
+                Some(st.d_xb2),
+                glw.ffn_norm,
+                st.d_xb,
+                cfg.dim,
+                cfg.rms_eps,
+                !ffn_all_dp4a,
+            )?)
+            && !(use_fused_prefill
+                && gpu.gpu_add_rmsnorm_q8_k(
+                    st.d_x,
+                    Some(st.d_xb2),
+                    glw.ffn_norm,
+                    st.d_xb,
+                    batch,
+                    cfg.dim,
+                    cfg.rms_eps,
+                    !ffn_all_mmq,
+                )?)
+        {
+            gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
+            gpu.gpu_rmsnorm(st.d_x, glw.ffn_norm, st.d_xb, batch, cfg.dim, cfg.rms_eps)?;
         }
+        if let Some(t0) = tn1 {
+            gpu.sync_compute()?;
+            t_norm += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let tf0 = if prof { Some(Instant::now()) } else { None };
+        if batch == 1 && wg.dtype == wu.dtype && wg.cols == wu.cols {
+            gpu.gpu_matvec_dual_raw(
+                wg.buf, wu.buf, wg.dtype, wg.rows, wu.rows, wg.cols,
+                st.d_xb, st.d_ffn_gate, st.d_ffn_up, 1,
+            )?;
+        } else {
+            gpu.gpu_matvec_raw(wg.buf, wg.dtype, wg.rows, wg.cols, st.d_xb, st.d_ffn_gate, batch)?;
+            gpu.gpu_matvec_raw(wu.buf, wu.dtype, wu.rows, wu.cols, st.d_xb, st.d_ffn_up, batch)?;
+        }
+        if let Some(t0) = tf0 {
+            gpu.sync_compute()?;
+            t_ffn_gu += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let tf1 = if prof { Some(Instant::now()) } else { None };
+        let can_fuse_silu_q8 = use_fused_decode
+            && cfg.arch != ModelArch::Gemma
+            && cfg.hidden_dim.is_multiple_of(256)
+            && matches!(wd.dtype, DType::Q3K | DType::Q4K | DType::Q6K | DType::Q8_0);
+        let can_fuse_silu_q8k = batch >= 4
+            && cfg.arch != ModelArch::Gemma
+            && cfg.hidden_dim.is_multiple_of(256)
+            && matches!(wd.dtype, DType::Q3K | DType::Q4K | DType::Q6K | DType::Q8_0);
+        if !(can_fuse_silu_q8 && gpu.gpu_silu_mul_q8_1(st.d_ffn_gate, st.d_ffn_up, cfg.hidden_dim)?)
+            && !(can_fuse_silu_q8k
+                && gpu.gpu_silu_mul_q8_k(st.d_ffn_gate, st.d_ffn_up, batch, cfg.hidden_dim)?)
+        {
+            if cfg.arch == ModelArch::Gemma {
+                gpu.gpu_gelu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
+            } else {
+                gpu.gpu_silu_mul(st.d_ffn_gate, st.d_ffn_up, batch * cfg.hidden_dim)?;
+            }
+        }
+        if let Some(t0) = tf1 {
+            gpu.sync_compute()?;
+            t_ffn_act += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let tf2 = if prof { Some(Instant::now()) } else { None };
         gpu.gpu_matvec_raw(wd.buf, wd.dtype, wd.rows, wd.cols, st.d_ffn_gate, st.d_xb2, batch)?;
+        if let Some(t0) = tf2 {
+            gpu.sync_compute()?;
+            t_ffn_down += t0.elapsed().as_secs_f64() * 1000.0;
+        }
         if let Some((slot, _, _)) = active_slot {
             gpu.stream_release_slot(slot)?;
         }
-        gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
+        if use_fused_decode || use_fused_prefill {
+            pending_resid = true;
+        } else {
+            gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
+        }
     }
 
-    // 3. Final RMSNorm + output logits projection + SINGLE DtoH sync (only if logits requested).
-    if let Some(logits) = logits_out {
+    // 3. Final RMSNorm + output logits projection + GPU argmax / SINGLE DtoH sync.
+    if want_output {
+        let tlm0 = if prof { Some(Instant::now()) } else { None };
         let last_x = st.d_x.offset_f32((batch - 1) * cfg.dim);
-        gpu.gpu_rmsnorm(last_x, gw.output_norm, st.d_xb, 1, cfg.dim, cfg.rms_eps)?;
+        let last_resid = st.d_xb2.offset_f32((batch - 1) * cfg.dim);
         let ow = gw.out_weight;
+        if !(cfg.dim.is_multiple_of(32)
+            && gpu.gpu_add_rmsnorm_q8_1(
+                last_x,
+                pending_resid.then_some(last_resid),
+                gw.output_norm,
+                st.d_xb,
+                cfg.dim,
+                cfg.rms_eps,
+                !is_dp4a(ow.dtype, ow.cols),
+            )?)
+        {
+            if pending_resid {
+                gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
+            }
+            gpu.gpu_rmsnorm(last_x, gw.output_norm, st.d_xb, 1, cfg.dim, cfg.rms_eps)?;
+        }
         gpu.gpu_matvec_raw(ow.buf, ow.dtype, ow.rows, ow.cols, st.d_xb, st.d_logits, 1)?;
+        let has_gpu_argmax = gpu.gpu_argmax_record(st.d_logits, cfg.vocab_size)?;
         if capturing_graph {
             let graph = gpu.graph_end_capture()?;
             if use_splitk_graph {
@@ -1328,7 +1632,34 @@ pub(crate) fn forward_gpu_batch(
             }
             gpu.graph_launch(graph)?;
         }
-        gpu.download_f32(st.d_logits, logits)?;
+        if let Some(gtok) = greedy_token_out {
+            if has_gpu_argmax {
+                *gtok = gpu.gpu_argmax_read()?;
+            } else {
+                let mut tmp = vec![0.0f32; cfg.vocab_size];
+                gpu.download_f32(st.d_logits, &mut tmp)?;
+                *gtok = tmp
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(0);
+            }
+        } else if let Some(logits) = logits_out {
+            gpu.download_f32(st.d_logits, logits)?;
+        }
+        if let Some(t0) = tlm0 {
+            t_lm = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+    } else if pending_resid {
+        gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
+    }
+    if prof {
+        gpu.sync_compute()?;
+        let tot = t_step.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[FORGE_PROFILE batch={batch} pos={kv_start_pos}] total={tot:.1}ms | emb={t_emb:.1} norm={t_norm:.1} attn_p={t_attn_proj:.1} attn_c={t_attn_core:.1} dn_p={t_dn_proj:.1} dn_c={t_dn_core:.1} ffn_gu={t_ffn_gu:.1} ffn_act={t_ffn_act:.1} ffn_dn={t_ffn_down:.1} lm={t_lm:.1}"
+        );
     }
     Ok(())
 }
@@ -1364,8 +1695,17 @@ fn apply_attn_core(
         gpu.gpu_qk_norm(st.d_k, kn, batch * cfg.n_kv_heads, cfg.head_dim, cfg.rms_eps)?;
     }
 
-    gpu.gpu_rope(st.d_q, batch, cfg.rope_params(cfg.n_heads, rope_start_pos, true))?;
-    gpu.gpu_rope(st.d_k, batch, cfg.rope_params(cfg.n_kv_heads, rope_start_pos, false))?;
+    if !gpu.gpu_rope_qk(
+        st.d_q,
+        st.d_k,
+        batch,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.rope_params(cfg.n_heads, rope_start_pos, true),
+    )? {
+        gpu.gpu_rope(st.d_q, batch, cfg.rope_params(cfg.n_heads, rope_start_pos, true))?;
+        gpu.gpu_rope(st.d_k, batch, cfg.rope_params(cfg.n_kv_heads, rope_start_pos, false))?;
+    }
 
     let kv_layer = st.kv[l]
         .as_ref()
@@ -1413,6 +1753,7 @@ fn run_deltanet_core(
     qkv_stride: usize,
     z_stride: usize,
     ba_stride: usize,
+    skip_out_f32: bool,
 ) -> Result<()> {
     let ssm_st = st.ssm[l]
         .as_ref()
@@ -1441,6 +1782,7 @@ fn run_deltanet_core(
             d_state: cfg.ssm_state_size,
             batch,
             eps: cfg.rms_eps,
+            skip_out_f32,
         },
     )
 }

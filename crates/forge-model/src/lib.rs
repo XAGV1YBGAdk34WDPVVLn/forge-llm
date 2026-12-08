@@ -2020,6 +2020,9 @@ impl TransformerModel {
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Relaxed))
         };
+        let use_gpu_greedy =
+            sampler_cfg.temperature <= 1e-5 && (sampler_cfg.repeat_penalty - 1.0).abs() <= 1e-4;
+        let mut greedy_next_id = 0u32;
         let mut sampler = Sampler::new(sampler_cfg);
         let mut history = prompt_tokens.to_vec();
 
@@ -2069,7 +2072,8 @@ impl TransformerModel {
                 rope_cursor,
                 record_imp,
                 gpu_st,
-                if is_last { Some(&mut logits) } else { None },
+                if is_last && !use_gpu_greedy { Some(&mut logits) } else { None },
+                if is_last && use_gpu_greedy { Some(&mut greedy_next_id) } else { None },
             )?;
             kv_cursor += slice_len;
             rope_cursor = tile_end;
@@ -2093,7 +2097,11 @@ impl TransformerModel {
                     cancelled = true;
                     break;
                 }
-                let next_id = sampler.sample(&mut logits, &history);
+                let next_id = if use_gpu_greedy {
+                    greedy_next_id
+                } else {
+                    sampler.sample(&mut logits, &history)
+                };
                 if self.tokenizer.is_stop_token(next_id) {
                     break;
                 }
@@ -2128,7 +2136,8 @@ impl TransformerModel {
                     rope_cursor,
                     record_imp,
                     gpu_st,
-                    Some(&mut logits),
+                    if use_gpu_greedy { None } else { Some(&mut logits) },
+                    if use_gpu_greedy { Some(&mut greedy_next_id) } else { None },
                 )?;
                 kv_cursor += 1;
                 rope_cursor += 1;

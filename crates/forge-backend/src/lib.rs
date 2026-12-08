@@ -81,6 +81,7 @@ pub struct GpuDeltaNetParams {
     pub d_state: usize,
     pub batch: usize,
     pub eps: f32,
+    pub skip_out_f32: bool,
 }
 
 /// Optional GPU-resident execution extension implemented by CUDA (and future Vulkan) backends.
@@ -98,6 +99,11 @@ pub trait GpuBackend: Send + Sync {
     fn zero_f32(&self, buf: DeviceBuf, len: usize) -> Result<()>;
     fn zero_bytes(&self, buf: DeviceBuf, bytes: usize) -> Result<()>;
     fn upload_f32(&self, dst: DeviceBuf, src: &[f32]) -> Result<()>;
+    /// Async-upload single-token decode activation (`batch == 1`) via a dedicated pinned staging buffer.
+    /// Safe ONLY when the stream synchronizes before the next decode token (e.g. `gpu_argmax_read` / `download_f32`).
+    fn upload_decode_x_async(&self, dst: DeviceBuf, src: &[f32]) -> Result<()> {
+        self.upload_f32(dst, src)
+    }
     fn upload_bytes(&self, dst: DeviceBuf, src: &[u8]) -> Result<()>;
     fn download_f32(&self, src: DeviceBuf, dst: &mut [f32]) -> Result<()>;
     fn copy_d2d_f32(
@@ -278,6 +284,107 @@ pub trait GpuBackend: Send + Sync {
     /// Destroy a captured `GpuGraph`.
     fn graph_destroy(&self, _graph: GpuGraph) -> Result<()> {
         Ok(())
+    }
+
+    /// Fused `x += resid` (if Some) + `RMSNorm(x, weight)` + `BlockQ8_1` quantize for `batch == 1`.
+    /// When `write_f32` is `false`, skips writing `out_f32` to VRAM while still caching `BlockQ8_1` under `out_f32`!
+    /// Returns `Ok(true)` if executed (populating backend's Q8_1 cache for `out_f32`).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_add_rmsnorm_q8_1(
+        &self,
+        _x: DeviceBuf,
+        _resid: Option<DeviceBuf>,
+        _weight: DeviceBuf,
+        _out_f32: DeviceBuf,
+        _dim: usize,
+        _eps: f32,
+        _write_f32: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Fused `x += resid` (if Some) + `RMSNorm(x, weight)` + `BlockQ8_K` quantize for MMQ prefill (`batch >= 4`).
+    /// When `write_f32` is `false`, skips writing `out_f32` to VRAM while still caching `BlockQ8_K` under `(out_f32, batch, dim)`!
+    /// Returns `Ok(true)` if executed.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_add_rmsnorm_q8_k(
+        &self,
+        _x: DeviceBuf,
+        _resid: Option<DeviceBuf>,
+        _weight: DeviceBuf,
+        _out_f32: DeviceBuf,
+        _batch: usize,
+        _dim: usize,
+        _eps: f32,
+        _write_f32: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Fused `SiLU(gate) * up -> BlockQ8_1` quantize for `batch == 1` (skips writing `gate` to VRAM!).
+    /// Returns `Ok(true)` if executed (populating backend's Q8_1 cache keyed to `gate`).
+    fn gpu_silu_mul_q8_1(&self, _gate: DeviceBuf, _up: DeviceBuf, _len: usize) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Fused `SiLU(gate) * up -> BlockQ8_K` quantize for MMQ prefill (`batch >= 4`, skips writing/reading `gate`!).
+    /// Returns `Ok(true)` if executed (populating backend's Q8_K cache keyed to `(gate, batch, hidden_dim)`).
+    fn gpu_silu_mul_q8_k(
+        &self,
+        _gate: DeviceBuf,
+        _up: DeviceBuf,
+        _batch: usize,
+        _hidden_dim: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Fused Q + K RoPE in a single kernel launch. Returns `Ok(true)` if executed.
+    fn gpu_rope_qk(
+        &self,
+        _q: DeviceBuf,
+        _k: DeviceBuf,
+        _batch: usize,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _q_params: RopeParams,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Record 2-stage deterministic GPU argmax over `logits[0..len]` on `compute_stream` (graph-safe).
+    fn gpu_argmax_record(&self, _logits: DeviceBuf, _len: usize) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Fused dual matrix-vector multiply sharing `x` for paired projections
+    /// (`w_gate+w_up`, `attn_qkv+attn_gate`, `wk+wv`, `ssm_beta+ssm_alpha`).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_matvec_dual_raw(
+        &self,
+        d_w1: DeviceBuf,
+        d_w2: DeviceBuf,
+        dtype: forge_core::DType,
+        rows1: usize,
+        rows2: usize,
+        cols: usize,
+        x: DeviceBuf,
+        out1: DeviceBuf,
+        out2: DeviceBuf,
+        batch: usize,
+    ) -> Result<()> {
+        self.gpu_matvec_raw(d_w1, dtype, rows1, cols, x, out1, batch)?;
+        self.gpu_matvec_raw(d_w2, dtype, rows2, cols, x, out2, batch)
+    }
+
+    /// Synchronize compute stream (used only when diagnostic stage profiling is enabled).
+    fn sync_compute(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Read the single `u32` token ID written by `gpu_argmax_record` (4-byte DtoH + sync).
+    fn gpu_argmax_read(&self) -> Result<u32> {
+        Err(forge_core::ForgeError::Backend("GPU argmax not supported".into()))
     }
 }
 
