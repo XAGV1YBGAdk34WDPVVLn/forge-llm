@@ -62,7 +62,7 @@ flowchart TD
 | `forge-core` | Fundamental tensor metadata, GGML quantized block layouts (`Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`, `F16`, `BF16`, `F32`), aligned `ScratchArena`, error types | `DType`, `Shape`, `TensorView`, `BlockQ4_0`, `BlockQ4K`, `ScratchArena` |
 | `forge-gguf` | Zero-copy `mmap` GGUF v2/v3 parser, writer, metadata schema extractor, strict bounds/alignment validator | `GgufFile`, `GgufHeader`, `TensorInfo`, `GgufWriter` |
 | `forge-safetensors` | Zero-copy Safetensors parser + HF `config.json`/`tokenizer.json` to GGUF converter & block quantizer | `SafetensorsFile`, `ConvertConfig`, `Quantizer` |
-| `forge-tokenizer` | Fast BPE (Tiktoken/GPT-2/Llama3/Qwen2) & Unigram/SentencePiece tokenizer + chat templates | `Tokenizer`, `ChatTemplate`, `SpecialTokens` |
+| `forge-tokenizer` | Fast BPE (Tiktoken/GPT-2/Llama3/Qwen2) & Unigram/SentencePiece tokenizer + universal `ChatDialect` & multi-dialect tool-calling (`MistralTekkenV7`, `MistralV3`, `ChatMlXmlTools`, `ChatMlJsonTools`, `Llama3`, `DeepSeek`, `Gemma`, `Phi3`) | `Tokenizer`, `ChatDialect`, `ChatTurn`, `ToolCall`, `extract_tool_calls` |
 | `forge-backend` | Hardware abstraction layer: `ComputeBackend` trait + optional `GpuBackend` GPU-resident extension trait | `ComputeBackend`, `GpuBackend`, `DeviceBuf`, `RopeParams` |
 | `forge-backend-cpu` | Runtime-dispatched SIMD kernels (`AVX2+FMA+F16C`, scalar fallback) + 4-wide batched GEMM prefill + Rayon work-stealing | `CpuBackend` |
 | `forge-backend-cuda` | Zero-bloat `libcuda.so.1` driver loader + embedded PTX (`sm_80`–`sm_120+`), 128B-coalesced `Q4_K`, Hadamard-`Q8_0` KV + Tiled FlashAttention, SnapKV KV scoring/gather compaction, dual-stream Ping-Pong DMA, and coalesced DeltaNet SSM kernels | `CudaBackend`, `CudaProbe` |

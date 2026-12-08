@@ -9,7 +9,7 @@ use forge_backend::{ComputeBackend, RopeParams};
 use forge_core::quant::dequantize_row;
 use forge_core::{ForgeError, Result, ScratchArena};
 use forge_gguf::{GgufFile, MetadataValue, TensorHandle};
-pub use forge_tokenizer::{ChatTurn, Tokenizer};
+pub use forge_tokenizer::{ChatDialect, ChatTurn, Tokenizer, ToolCall, extract_tool_calls};
 pub use gpu_runtime::GpuTierStats;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -18,7 +18,7 @@ use axum::routing::{delete, get, post};
 use axum::Router;
 use forge_backend::ComputeBackend;
 use forge_hub::ModelHub;
-use forge_model::{ChatTurn, ModelSessionCache, SamplerConfig, TransformerModel};
+use forge_model::{ChatTurn, ModelSessionCache, SamplerConfig, ToolCall, TransformerModel};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -87,18 +87,38 @@ impl ChatMessage {
                 .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            serde_json::Value::Null => {
-                if let Some(tcs) = &self.tool_calls {
-                    tcs.iter()
-                        .map(|tc| format!("<tool_call>\n{}\n</tool_call>", tc))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    String::new()
-                }
-            }
+            serde_json::Value::Null => String::new(),
             other => other.to_string(),
         }
+    }
+
+    fn parsed_tool_calls(&self) -> Vec<ToolCall> {
+        let Some(tcs) = &self.tool_calls else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(tcs.len());
+        for tc in tcs {
+            let f = tc.get("function").unwrap_or(tc);
+            let Some(name) = f.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let arguments = match f.get("arguments").or_else(|| f.get("parameters")) {
+                Some(serde_json::Value::String(s)) => {
+                    if s.trim().is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        s.clone()
+                    }
+                }
+                Some(other) => other.to_string(),
+                None => "{}".to_owned(),
+            };
+            out.push(ToolCall {
+                name: name.to_owned(),
+                arguments,
+            });
+        }
+        out
     }
 }
 
@@ -214,114 +234,72 @@ fn get_or_load_model(
     Ok((model, cache))
 }
 
-fn system_checkpoint_prefix(
-    tokenizer: &forge_model::Tokenizer,
-    turns: &[ChatTurn],
-) -> Option<String> {
-    let first = turns.first()?;
-    if first.role != "system" || first.content.is_empty() {
-        return None;
-    }
-    let full = tokenizer.format_messages(&turns[..1]);
-    let trimmed = full
-        .strip_suffix("<|im_start|>assistant\n")
-        .or_else(|| full.strip_suffix("<|start_header_id|>assistant<|end_header_id|>\n\n"))
-        .or_else(|| full.strip_suffix("assistant:"))
-        .unwrap_or(&full);
-    Some(trimmed.to_owned())
-}
-
-fn build_turns(messages: &[ChatMessage], tools: Option<&[serde_json::Value]>) -> Vec<ChatTurn> {
-    let mut turns: Vec<ChatTurn> = Vec::with_capacity(messages.len() + 1);
-    let tools_block = tools.filter(|t| !t.is_empty()).map(|t_list| {
-        // Compact single-line tool signatures (~4x fewer prompt tokens than pretty-printed JSON!)
-        let mut lines = Vec::with_capacity(t_list.len());
-        for t in t_list {
-            let f = t.get("function").unwrap_or(t);
-            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
-            let desc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
-            let props = f
-                .get("parameters")
-                .and_then(|p| p.get("properties"))
-                .and_then(|p| p.as_object())
-                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
-                .unwrap_or_default();
-            lines.push(format!("- {name}({props}): {desc}"));
-        }
-        format!(
-            "\n\nTools:\n{}\nCall tools with: <tool_call>{{\"name\":\"...\",\"arguments\":{{...}}}}</tool_call>",
-            lines.join("\n")
-        )
-    });
-
-    let mut injected_tools = false;
+fn build_turns(messages: &[ChatMessage]) -> Vec<ChatTurn> {
+    let mut turns: Vec<ChatTurn> = Vec::with_capacity(messages.len());
     for m in messages {
-        let mut content = m.text_content();
-        if m.role == "system"
-            && !injected_tools
-            && let Some(ref tb) = tools_block
-        {
-            content.push_str(tb);
-            injected_tools = true;
-        }
+        let raw_content = m.text_content();
+        let tool_calls = m.parsed_tool_calls();
+        // If structured `tool_calls` are present on an assistant turn, strip any raw tool markup
+        // echoed inside `content` so turns never duplicate tool calls and translate cleanly across models.
+        let content = if !tool_calls.is_empty() {
+            forge_model::extract_tool_calls(&raw_content, None).0
+        } else {
+            raw_content
+        };
         turns.push(ChatTurn {
             role: m.role.clone(),
             content,
+            tool_calls,
         });
-    }
-    if let Some(tb) = tools_block
-        && !injected_tools
-    {
-        turns.insert(
-            0,
-            ChatTurn {
-                role: "system".into(),
-                content: format!("You are a helpful AI assistant.{tb}"),
-            },
-        );
     }
     turns
 }
 
-/// Extract `<tool_call>{...}</tool_call>` blocks into OpenAI-compatible `tool_calls` JSON array.
-fn extract_tool_calls(text: &str) -> (String, Vec<serde_json::Value>) {
-    let mut calls = Vec::new();
-    let mut remaining = text;
-    let mut cleaned = String::new();
-    let mut idx = 0usize;
+fn tool_names_from_defs(tools: Option<&[serde_json::Value]>) -> Vec<String> {
+    let Some(t_list) = tools else {
+        return Vec::new();
+    };
+    t_list
+        .iter()
+        .filter_map(|t| {
+            t.get("function")
+                .unwrap_or(t)
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .collect()
+}
 
-    while let Some(start) = remaining.find("<tool_call>") {
-        cleaned.push_str(&remaining[..start]);
-        let after = &remaining[start + "<tool_call>".len()..];
-        let Some(end) = after.find("</tool_call>") else {
-            cleaned.push_str(&remaining[start..]);
-            remaining = "";
-            break;
-        };
-        let raw_json = after[..end].trim();
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json)
-            && let Some(name) = val.get("name").and_then(|v| v.as_str())
-        {
-            let args = val
-                .get("arguments")
-                .map(|a| if a.is_string() { a.as_str().unwrap_or("{}").to_owned() } else { a.to_string() })
-                .unwrap_or_else(|| "{}".to_owned());
-            let call_idx = idx;
-            idx += 1;
-            calls.push(serde_json::json!({
-                "index": call_idx,
-                "id": format!("call_forge_{idx}"),
+/// Extract tool calls from model output across all supported LLM dialects (Mistral Tekken V7,
+/// Mistral V3, Qwen3.5 XML, Qwen2.5/ChatML JSON, Llama 3, DeepSeek, and fenced JSON fallback)
+/// into an OpenAI-compatible `tool_calls` JSON array.
+fn extract_openai_tool_calls(
+    text: &str,
+    allowed_tools: &[String],
+) -> (String, Vec<serde_json::Value>) {
+    let allowed = if allowed_tools.is_empty() {
+        None
+    } else {
+        Some(allowed_tools)
+    };
+    let (cleaned, parsed) = forge_model::extract_tool_calls(text, allowed);
+    let calls = parsed
+        .into_iter()
+        .enumerate()
+        .map(|(idx, tc)| {
+            serde_json::json!({
+                "index": idx,
+                "id": format!("call_forge_{}", idx + 1),
                 "type": "function",
                 "function": {
-                    "name": name,
-                    "arguments": args
+                    "name": tc.name,
+                    "arguments": tc.arguments
                 }
-            }));
-        }
-        remaining = &after[end + "</tool_call>".len()..];
-    }
-    cleaned.push_str(remaining);
-    (cleaned.trim().to_owned(), calls)
+            })
+        })
+        .collect();
+    (cleaned, calls)
 }
 
 async fn index_ui(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -354,6 +332,7 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 let li = serde_json::json!({
                     "name": loaded.name,
                     "arch": m.config.arch_name,
+                    "chat_dialect": m.tokenizer.detect_chat_dialect().as_str(),
                     "layers": m.config.n_layers,
                     "dim": m.config.dim,
                     "heads": m.config.n_heads,
@@ -787,7 +766,9 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     let temp = req.temperature.unwrap_or(0.7);
     let top_p = req.top_p.unwrap_or(0.9);
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
-    let turns = build_turns(&req.messages, req.tools.as_deref());
+    let tools_owned = req.tools.clone();
+    let allowed_tools = tool_names_from_defs(req.tools.as_deref());
+    let turns = build_turns(&req.messages);
     let created = unix_secs();
 
     if req.stream {
@@ -817,8 +798,12 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                     return;
                 }
             };
-            let prompt = model.tokenizer.format_messages(&turns);
-            let checkpoint = system_checkpoint_prefix(&model.tokenizer, &turns);
+            let prompt = model
+                .tokenizer
+                .format_messages_with_tools(&turns, tools_owned.as_deref());
+            let checkpoint = model
+                .tokenizer
+                .system_checkpoint_prefix(&turns, tools_owned.as_deref());
             let cfg = SamplerConfig {
                 temperature: temp,
                 top_p,
@@ -898,7 +883,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                         });
                     }
                     let (_clean, tool_calls) = if has_tools {
-                        extract_tool_calls(&full_out)
+                        extract_openai_tool_calls(&full_out, &allowed_tools)
                     } else {
                         (full_out, Vec::new())
                     };
@@ -985,8 +970,12 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     let state_clone = Arc::clone(&state);
     let res = tokio::task::spawn_blocking(move || {
         let (model, cache_arc) = get_or_load_model(&state_clone, &model_name)?;
-        let prompt = model.tokenizer.format_messages(&turns);
-        let checkpoint = system_checkpoint_prefix(&model.tokenizer, &turns);
+        let prompt = model
+            .tokenizer
+            .format_messages_with_tools(&turns, tools_owned.as_deref());
+        let checkpoint = model
+            .tokenizer
+            .system_checkpoint_prefix(&turns, tools_owned.as_deref());
         let cfg = SamplerConfig {
             temperature: temp,
             top_p,
@@ -1002,7 +991,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     match res {
         Ok(Ok(stats)) => {
             let (content, tool_calls) = if has_tools {
-                extract_tool_calls(&stats.text)
+                extract_openai_tool_calls(&stats.text, &allowed_tools)
             } else {
                 (stats.text.clone(), Vec::new())
             };
@@ -1051,13 +1040,13 @@ async fn ollama_chat(State(state): State<Arc<AppState>>, Json(req): Json<OllamaC
     let model_name = req.model.clone();
     let max_tokens = req.options.as_ref().and_then(|o| o.num_predict).unwrap_or(512);
     let temp = req.options.as_ref().and_then(|o| o.temperature).unwrap_or(0.7);
-    let turns = build_turns(&req.messages, None);
+    let turns = build_turns(&req.messages);
 
     let state_clone = Arc::clone(&state);
     let res = tokio::task::spawn_blocking(move || {
         let (model, cache_arc) = get_or_load_model(&state_clone, &model_name)?;
         let prompt = model.tokenizer.format_messages(&turns);
-        let checkpoint = system_checkpoint_prefix(&model.tokenizer, &turns);
+        let checkpoint = model.tokenizer.system_checkpoint_prefix(&turns, None);
         let cfg = SamplerConfig {
             temperature: temp,
             ..Default::default()

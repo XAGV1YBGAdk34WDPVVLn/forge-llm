@@ -78,16 +78,33 @@ def start_web_server(quiet: bool = False) -> None:
             print(f"{C_GREEN}ForgeLLM server already running at http://localhost:8205{C_RESET}")
         return
     subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
-    res = subprocess.run(
-        [
+    has_nvidia = subprocess.run(["nvidia-smi"], capture_output=True).returncode == 0
+    if has_nvidia:
+        proj = PROJECT_DIR.name.lower()
+        cmd = [
+            "docker", "run", "-d",
+            "--name", CONTAINER_NAME,
+            "--restart", "unless-stopped",
+            "-p", "8205:8205",
+            "-v", f"{PROJECT_DIR}:/workspace",
+            "-v", f"{proj}_forge-cargo-target:/workspace/target",
+            "-v", f"{proj}_forge-models:/data/models",
+            "-e", "FORGE_HOST=0.0.0.0",
+            "-e", "FORGE_PORT=8205",
+            "-e", "FORGE_DATA_DIR=/data/models",
+            "-e", "FORGE_WEB_DIR=/workspace/web",
+            "-e", "FORGE_BACKEND=auto",
+            "--gpus", "all",
+            "forge-llm-dev:cpu",
+            "/workspace/target/release/forge", "serve",
+        ]
+    else:
+        cmd = [
             "docker", "compose", "-f", str(PROJECT_DIR / "docker-compose.yml"),
             "run", "-d", "--name", CONTAINER_NAME, "-p", "8205:8205",
             "forge-dev", BIN_PATH, "serve", "--host", "0.0.0.0", "--port", "8205", "--web-dir", "web",
-        ],
-        cwd=PROJECT_DIR,
-        capture_output=True,
-        text=True,
-    )
+        ]
+    res = subprocess.run(cmd, cwd=PROJECT_DIR, capture_output=True, text=True)
     if not quiet:
         if res.returncode == 0:
             print(f"{C_GREEN}Started ForgeLLM server at http://localhost:8205{C_RESET}")
@@ -261,11 +278,11 @@ def stream_chat_completion(
                     sys.stdout.write("\r" + " " * 72 + "\r")
                     status_shown = False
                 full_text += piece
-                if "<think>" in piece:
+                if "<think>" in piece or "[THINK]" in piece:
                     in_think = True
                     sys.stdout.write(f"{C_DIM}")
                 sys.stdout.write(piece)
-                if "</think>" in piece:
+                if "</think>" in piece or "[/THINK]" in piece:
                     in_think = False
                     sys.stdout.write(f"{C_RESET}\n")
                 sys.stdout.flush()
@@ -319,7 +336,9 @@ def print_diagnostics() -> None:
         print(f"  GPU      : {C_DIM}{gpu.get('hint', 'unknown')}{C_RESET}")
     print(f"  Catalog  : {d.get('installed_models')} installed | {d.get('active_jobs')} active pull jobs")
     if lm:
-        print(f"  Loaded   : {C_GREEN}{lm['name']}{C_RESET} (arch={lm['arch']}, {lm['layers']}L, dim={lm['dim']}, ctx={lm.get('max_seq')})")
+        dialect = lm.get("chat_dialect")
+        dialect_s = f", dialect={dialect}" if dialect else ""
+        print(f"  Loaded   : {C_GREEN}{lm['name']}{C_RESET} (arch={lm['arch']}{dialect_s}, {lm['layers']}L, dim={lm['dim']}, ctx={lm.get('max_seq')})")
     else:
         print(f"  Loaded   : {C_DIM}(none — will load on first prompt){C_RESET}")
     if fs:
@@ -452,8 +471,10 @@ def run_repl() -> int:
 
     def make_system_prompt() -> str:
         base = custom_system or (
-            f"You are Forge, a concise local coding and document agent in `{workspace}`. "
-            "Use tools to read/edit/create files, make documents, and verify changes."
+            f"You are Forge, a concise local coding and document agent working directly in `{workspace}`. "
+            "When asked to inspect, audit, explain, edit, or create code/files in this workspace, "
+            "immediately use your tools (list_dir, read_file, grep_search, write_file, edit_file, run_command) "
+            "instead of asking the user to paste files."
             if mode == "code"
             else "You are Forge, a helpful, concise local AI assistant."
         )

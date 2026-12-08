@@ -1,19 +1,17 @@
 //! Fast BPE (GPT-2/Llama3/Qwen2/SmolLM2 byte-level) and SentencePiece tokenizer + chat templates.
 
+pub mod chat;
+
 use std::collections::HashMap;
 
 use forge_core::{ForgeError, Result};
+
+pub use chat::{ChatDialect, ChatTurn, ToolCall, extract_tool_calls};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenizerKind {
     ByteLevelBpe,
     SentencePiece,
-}
-
-#[derive(Debug, Clone)]
-pub struct ChatTurn {
-    pub role: String,
-    pub content: String,
 }
 
 #[derive(Debug, Clone)]
@@ -65,8 +63,30 @@ impl Tokenizer {
                 .map(|&t| t == 3 || t == 4)
                 .unwrap_or(false)
                 || (tok.starts_with("<|") && tok.ends_with("|>"))
-                || tok == "<s>"
-                || tok == "</s>";
+                || (tok.starts_with("<｜") && tok.ends_with("｜>"))
+                || matches!(
+                    tok.as_str(),
+                    "<s>"
+                        | "</s>"
+                        | "[INST]"
+                        | "[/INST]"
+                        | "[SYSTEM_PROMPT]"
+                        | "[/SYSTEM_PROMPT]"
+                        | "[AVAILABLE_TOOLS]"
+                        | "[/AVAILABLE_TOOLS]"
+                        | "[TOOL_CALLS]"
+                        | "[ARGS]"
+                        | "[TOOL_RESULTS]"
+                        | "[/TOOL_RESULTS]"
+                        | "[THINK]"
+                        | "[/THINK]"
+                        | "<start_of_turn>"
+                        | "<end_of_turn>"
+                        | "<think>"
+                        | "</think>"
+                        | "<tool_call>"
+                        | "</tool_call>"
+                );
             if is_special && tok.len() >= 3 {
                 special_tokens.push((tok.clone(), id));
             }
@@ -90,7 +110,16 @@ impl Tokenizer {
             .unwrap_or(2);
 
         let mut eot_ids = vec![eos];
-        for cand in ["<|im_end|>", "<|eot_id|>", "<|endoftext|>", "<end_of_turn>", "</s>"] {
+        for cand in [
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|eom_id|>",
+            "<|endoftext|>",
+            "<end_of_turn>",
+            "<|end|>",
+            "<｜end▁of▁sentence｜>",
+            "</s>",
+        ] {
             if let Some(&id) = token_to_id.get(cand)
                 && !eot_ids.contains(&id)
             {
@@ -117,6 +146,10 @@ impl Tokenizer {
         })
     }
 
+    pub fn has_token(&self, tok: &str) -> bool {
+        self.token_to_id.contains_key(tok)
+    }
+
     pub fn is_stop_token(&self, id: u32) -> bool {
         self.eot_ids.contains(&id)
     }
@@ -125,94 +158,15 @@ impl Tokenizer {
     pub fn format_chat(&self, system: Option<&str>, user: &str) -> String {
         let mut turns = Vec::new();
         if let Some(s) = system {
-            turns.push(ChatTurn {
-                role: "system".into(),
-                content: s.to_owned(),
-            });
+            turns.push(ChatTurn::new("system", s));
         }
-        turns.push(ChatTurn {
-            role: "user".into(),
-            content: user.to_owned(),
-        });
+        turns.push(ChatTurn::new("user", user));
         self.format_messages(&turns)
     }
 
-    /// Format a full multi-turn conversation (system, user, assistant, tool) for ChatML / Llama3 / fallback.
+    /// Format a full multi-turn conversation (system, user, assistant, tool) using the detected dialect.
     pub fn format_messages(&self, messages: &[ChatTurn]) -> String {
-        let tmpl = self.chat_template.as_deref().unwrap_or("");
-        if tmpl.contains("<|im_start|>") || self.token_to_id.contains_key("<|im_start|>") {
-            let mut out = String::new();
-            for m in messages {
-                let role = if m.role == "tool" { "user" } else { m.role.as_str() };
-                out.push_str("<|im_start|>");
-                out.push_str(role);
-                out.push('\n');
-                if m.role == "tool" {
-                    out.push_str("<tool_response>\n");
-                    out.push_str(&m.content);
-                    out.push_str("\n</tool_response>");
-                } else {
-                    out.push_str(&m.content);
-                }
-                out.push_str("<|im_end|>\n");
-            }
-            out.push_str("<|im_start|>assistant\n");
-            return out;
-        }
-        if tmpl.contains("<|start_header_id|>") || self.token_to_id.contains_key("<|start_header_id|>") {
-            let mut out = String::new();
-            for m in messages {
-                out.push_str("<|start_header_id|>");
-                out.push_str(&m.role);
-                out.push_str("<|end_header_id|>\n\n");
-                out.push_str(&m.content);
-                out.push_str("<|eot_id|>");
-            }
-            out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-            return out;
-        }
-        if tmpl.contains("[INST]") || self.token_to_id.contains_key("[INST]") {
-            let mut out = String::new();
-            let mut sys_prefix = String::new();
-            for m in messages {
-                match m.role.as_str() {
-                    "system" => {
-                        if self.token_to_id.contains_key("[SYSTEM_PROMPT]") {
-                            out.push_str("[SYSTEM_PROMPT]");
-                            out.push_str(&m.content);
-                            out.push_str("[/SYSTEM_PROMPT]");
-                        } else {
-                            sys_prefix.push_str(&m.content);
-                            sys_prefix.push_str("\n\n");
-                        }
-                    }
-                    "user" | "tool" => {
-                        out.push_str("[INST]");
-                        if !sys_prefix.is_empty() {
-                            out.push_str(&sys_prefix);
-                            sys_prefix.clear();
-                        }
-                        out.push_str(&m.content);
-                        out.push_str("[/INST]");
-                    }
-                    "assistant" => {
-                        out.push_str(&m.content);
-                        out.push_str("</s>");
-                    }
-                    _ => {}
-                }
-            }
-            return out;
-        }
-        let mut out = String::new();
-        for m in messages {
-            out.push_str(&m.role);
-            out.push_str(": ");
-            out.push_str(&m.content);
-            out.push('\n');
-        }
-        out.push_str("assistant:");
-        out
+        self.format_messages_with_tools(messages, None)
     }
 
     /// Encode text into token IDs (handling special tokens atomically).
@@ -332,12 +286,30 @@ impl Tokenizer {
     }
 
     /// Decode a single token ID into UTF-8 text (lossy-safe for streaming).
-    /// Preserves `<think>` / `</think>` / `<tool_call>` / `</tool_call>` tags so UIs and agents can parse them.
+    /// Preserves reasoning and tool-calling delimiter special tokens across all model dialects
+    /// (Qwen `<think>`/`<tool_call>`, Mistral `[TOOL_CALLS]`/`[ARGS]`/`[THINK]`, Llama `<|python_tag|>`,
+    /// DeepSeek `<｜tool▁*｜>`) while stripping chat-frame stop/control tokens (`</s>`, `<|im_end|>`, etc.).
     pub fn decode_token(&self, id: u32) -> String {
         let Some(tok) = self.vocab.get(id as usize) else {
             return String::new();
         };
-        let keep_tag = matches!(tok.as_str(), "<think>" | "</think>" | "<tool_call>" | "</tool_call>");
+        let keep_tag = matches!(
+            tok.as_str(),
+            "<think>"
+                | "</think>"
+                | "<tool_call>"
+                | "</tool_call>"
+                | "[TOOL_CALLS]"
+                | "[ARGS]"
+                | "[THINK]"
+                | "[/THINK]"
+                | "<|python_tag|>"
+                | "<｜tool▁calls▁begin｜>"
+                | "<｜tool▁call▁begin｜>"
+                | "<｜tool▁sep｜>"
+                | "<｜tool▁call▁end｜>"
+                | "<｜tool▁calls▁end｜>"
+        );
         if !keep_tag && self.special_tokens.iter().any(|(_, sid)| *sid == id) {
             return String::new();
         }
