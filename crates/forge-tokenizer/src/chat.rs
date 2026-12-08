@@ -114,9 +114,41 @@ impl Tokenizer {
         ChatDialect::Generic
     }
 
-    /// Format a full multi-turn conversation (with optional OpenAI tool definitions) in the
-    /// model's native chat + tool-calling dialect.
+    /// Format a full multi-turn conversation (with optional OpenAI tool definitions).
+    ///
+    /// Executes the GGUF's embedded Jinja2 `tokenizer.chat_template` first (matching `llama.cpp --jinja`),
+    /// and transparently falls back to ForgeLLM's native `ChatDialect` formatter if the GGUF lacks a
+    /// Jinja template or if rendering fails.
     pub fn format_messages_with_tools(
+        &self,
+        messages: &[ChatTurn],
+        tools: Option<&[Value]>,
+    ) -> String {
+        self.format_messages_with_engine(messages, tools).0
+    }
+
+    /// Same as [`Self::format_messages_with_tools`], also returning the engine used (`"jinja"` or
+    /// `"dialect-fallback"`) and optional fallback reason for diagnostics/logging.
+    pub fn format_messages_with_engine(
+        &self,
+        messages: &[ChatTurn],
+        tools: Option<&[Value]>,
+    ) -> (String, &'static str, Option<String>) {
+        let tools = tools.filter(|t| !t.is_empty());
+        match self.try_render_jinja(messages, tools) {
+            Ok(rendered) if !rendered.is_empty() => return (rendered, "jinja", None),
+            Ok(_) => {}
+            Err(err) => {
+                let prompt = self.format_messages_dialect(messages, tools);
+                return (prompt, "dialect-fallback", Some(err));
+            }
+        }
+        let prompt = self.format_messages_dialect(messages, tools);
+        (prompt, "dialect-fallback", Some("empty jinja output".into()))
+    }
+
+    /// Deterministic native `ChatDialect` formatter (fallback when no Jinja template or on error).
+    pub fn format_messages_dialect(
         &self,
         messages: &[ChatTurn],
         tools: Option<&[Value]>,
@@ -143,6 +175,9 @@ impl Tokenizer {
         tools: Option<&[Value]>,
     ) -> Option<String> {
         let tools = tools.filter(|t| !t.is_empty());
+        if let Some(jinja_ckpt) = self.try_jinja_checkpoint_prefix(messages, tools) {
+            return Some(jinja_ckpt);
+        }
         let first_sys = messages.first().filter(|m| m.role == "system");
         if first_sys.is_none() && tools.is_none() {
             return None;
@@ -188,30 +223,30 @@ impl Tokenizer {
                 if out.is_empty() { None } else { Some(out) }
             }
             ChatDialect::ChatMlXmlTools | ChatDialect::ChatMlJsonTools => {
-                let full = self.format_messages_with_tools(sys_slice, tools);
+                let full = self.format_messages_dialect(sys_slice, tools);
                 let trimmed = full.strip_suffix("<|im_start|>assistant\n").unwrap_or(&full);
                 if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
             }
             ChatDialect::Llama3 => {
-                let full = self.format_messages_with_tools(sys_slice, tools);
+                let full = self.format_messages_dialect(sys_slice, tools);
                 let trimmed = full
                     .strip_suffix("<|start_header_id|>assistant<|end_header_id|>\n\n")
                     .unwrap_or(&full);
                 if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
             }
             ChatDialect::Phi3 => {
-                let full = self.format_messages_with_tools(sys_slice, tools);
+                let full = self.format_messages_dialect(sys_slice, tools);
                 let trimmed = full.strip_suffix("<|assistant|>\n").unwrap_or(&full);
                 if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
             }
             ChatDialect::DeepSeek => {
-                let full = self.format_messages_with_tools(sys_slice, tools);
+                let full = self.format_messages_dialect(sys_slice, tools);
                 let trimmed = full.strip_suffix("<｜Assistant｜>").unwrap_or(&full);
                 if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
             }
             ChatDialect::Gemma => None, // Gemma merges system into first user turn
             ChatDialect::Generic => {
-                let full = self.format_messages_with_tools(sys_slice, tools);
+                let full = self.format_messages_dialect(sys_slice, tools);
                 let trimmed = full.strip_suffix("assistant:").unwrap_or(&full);
                 if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
             }

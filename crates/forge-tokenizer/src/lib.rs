@@ -1,6 +1,7 @@
 //! Fast BPE (GPT-2/Llama3/Qwen2/SmolLM2 byte-level) and SentencePiece tokenizer + chat templates.
 
 pub mod chat;
+pub mod jinja;
 
 use std::collections::HashMap;
 

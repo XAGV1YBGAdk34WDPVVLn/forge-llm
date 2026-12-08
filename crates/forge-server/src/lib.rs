@@ -333,6 +333,7 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     "name": loaded.name,
                     "arch": m.config.arch_name,
                     "chat_dialect": m.tokenizer.detect_chat_dialect().as_str(),
+                    "template_engine": if m.tokenizer.has_valid_jinja_template() { "jinja" } else { "dialect-fallback" },
                     "layers": m.config.n_layers,
                     "dim": m.config.dim,
                     "heads": m.config.n_heads,
@@ -798,12 +799,16 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                     return;
                 }
             };
-            let prompt = model
+            let (prompt, tpl_engine, tpl_err) = model
                 .tokenizer
-                .format_messages_with_tools(&turns, tools_owned.as_deref());
+                .format_messages_with_engine(&turns, tools_owned.as_deref());
+            if let Some(ref e) = tpl_err {
+                tracing::debug!("chat template fallback ({tpl_engine}) for {model_name}: {e}");
+            }
             let checkpoint = model
                 .tokenizer
-                .system_checkpoint_prefix(&turns, tools_owned.as_deref());
+                .system_checkpoint_prefix(&turns, tools_owned.as_deref())
+                .filter(|ckpt| prompt.starts_with(ckpt));
             let cfg = SamplerConfig {
                 temperature: temp,
                 top_p,
@@ -970,12 +975,16 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     let state_clone = Arc::clone(&state);
     let res = tokio::task::spawn_blocking(move || {
         let (model, cache_arc) = get_or_load_model(&state_clone, &model_name)?;
-        let prompt = model
+        let (prompt, tpl_engine, tpl_err) = model
             .tokenizer
-            .format_messages_with_tools(&turns, tools_owned.as_deref());
+            .format_messages_with_engine(&turns, tools_owned.as_deref());
+        if let Some(ref e) = tpl_err {
+            tracing::debug!("chat template fallback ({tpl_engine}) for {model_name}: {e}");
+        }
         let checkpoint = model
             .tokenizer
-            .system_checkpoint_prefix(&turns, tools_owned.as_deref());
+            .system_checkpoint_prefix(&turns, tools_owned.as_deref())
+            .filter(|ckpt| prompt.starts_with(ckpt));
         let cfg = SamplerConfig {
             temperature: temp,
             top_p,

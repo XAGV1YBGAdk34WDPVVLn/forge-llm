@@ -337,7 +337,8 @@ def print_diagnostics() -> None:
     print(f"  Catalog  : {d.get('installed_models')} installed | {d.get('active_jobs')} active pull jobs")
     if lm:
         dialect = lm.get("chat_dialect")
-        dialect_s = f", dialect={dialect}" if dialect else ""
+        tpl_eng = lm.get("template_engine")
+        dialect_s = f", dialect={dialect}" + (f"/{tpl_eng}" if tpl_eng else "") if dialect else ""
         print(f"  Loaded   : {C_GREEN}{lm['name']}{C_RESET} (arch={lm['arch']}{dialect_s}, {lm['layers']}L, dim={lm['dim']}, ctx={lm.get('max_seq')})")
     else:
         print(f"  Loaded   : {C_DIM}(none — will load on first prompt){C_RESET}")
