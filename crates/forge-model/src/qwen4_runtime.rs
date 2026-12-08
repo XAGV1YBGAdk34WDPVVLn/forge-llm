@@ -134,13 +134,14 @@ impl CpuMoePool {
                             spins += 1;
                         } else {
                             let guard = s.sleep_mtx.lock().expect("moe spin sleep lock");
-                            if s.generation.load(Ordering::Acquire) == seen_gen
-                                && !s.shutdown.load(Ordering::Relaxed)
+                            // Dekker SeqCst protocol: publish sleeping intent BEFORE re-checking `generation`!
+                            s.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+                            if s.generation.load(Ordering::SeqCst) == seen_gen
+                                && !s.shutdown.load(Ordering::SeqCst)
                             {
-                                s.sleeping_workers.fetch_add(1, Ordering::AcqRel);
                                 drop(s.sleep_cv.wait(guard).expect("moe spin sleep wait"));
-                                s.sleeping_workers.fetch_sub(1, Ordering::AcqRel);
                             }
+                            s.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                             spins = 0;
                         }
                         cur_gen = s.generation.load(Ordering::Acquire);
@@ -274,9 +275,10 @@ impl CpuMoePool {
         self.shared.phase1_done.store(0, Ordering::Relaxed);
         self.shared.done_count.store(0, Ordering::Relaxed);
         self.shared.job_ptr.store(&mut job as *mut MoeCpuJob, Ordering::Release);
-        self.shared.generation.fetch_add(1, Ordering::Release);
+        // Dekker SeqCst protocol: publish `generation` BEFORE checking `sleeping_workers`!
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
         // Zero-mutex fast path when workers are already spinning during active decode!
-        if self.shared.sleeping_workers.load(Ordering::Acquire) > 0 {
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
             let _g = self.shared.sleep_mtx.lock().expect("moe wake lock");
             self.shared.sleep_cv.notify_all();
         }
@@ -289,9 +291,9 @@ impl CpuMoePool {
 
 impl Drop for CpuMoePool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
         {
             let _g = self.shared.sleep_mtx.lock().expect("moe shutdown lock");
+            self.shared.shutdown.store(true, Ordering::SeqCst);
             self.shared.sleep_cv.notify_all();
         }
         for h in self.handles.drain(..) {
@@ -399,13 +401,14 @@ impl CpuPrefillPool {
                             spins += 1;
                         } else {
                             let guard = s.sleep_mtx.lock().expect("prefill spin sleep lock");
-                            if s.generation.load(Ordering::Acquire) == seen_gen
-                                && !s.shutdown.load(Ordering::Relaxed)
+                            // Dekker SeqCst protocol: publish sleeping intent BEFORE re-checking `generation`!
+                            s.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+                            if s.generation.load(Ordering::SeqCst) == seen_gen
+                                && !s.shutdown.load(Ordering::SeqCst)
                             {
-                                s.sleeping_workers.fetch_add(1, Ordering::AcqRel);
                                 drop(s.sleep_cv.wait(guard).expect("prefill spin sleep wait"));
-                                s.sleeping_workers.fetch_sub(1, Ordering::AcqRel);
                             }
+                            s.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                             spins = 0;
                         }
                         cur_gen = s.generation.load(Ordering::Acquire);
@@ -565,8 +568,9 @@ impl CpuPrefillPool {
         self.shared.phase1_done.store(0, Ordering::Relaxed);
         self.shared.done_count.store(0, Ordering::Relaxed);
         self.shared.job_ptr.store(&mut job as *mut MoePrefillJob, Ordering::Release);
-        self.shared.generation.fetch_add(1, Ordering::Release);
-        if self.shared.sleeping_workers.load(Ordering::Acquire) > 0 {
+        // Dekker SeqCst protocol: publish `generation` BEFORE checking `sleeping_workers`!
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
             let _g = self.shared.sleep_mtx.lock().expect("prefill wake lock");
             self.shared.sleep_cv.notify_all();
         }
@@ -579,9 +583,9 @@ impl CpuPrefillPool {
 
 impl Drop for CpuPrefillPool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
         {
             let _g = self.shared.sleep_mtx.lock().expect("prefill shutdown lock");
+            self.shared.shutdown.store(true, Ordering::SeqCst);
             self.shared.sleep_cv.notify_all();
         }
         for h in self.handles.drain(..) {
@@ -3472,4 +3476,73 @@ where
         decode_ms,
         text: full_text,
     })
+}
+
+#[cfg(test)]
+mod spin_pool_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_moe_and_prefill_pools_have_no_lost_wakeup() {
+        let dec_pool = CpuMoePool::new();
+        let pre_pool = CpuPrefillPool::new();
+
+        let dim = 256usize;
+        let exp_ff = 256usize;
+        let w_gate = vec![0u8; 2 * exp_ff * 144];
+        let w_up = vec![0u8; 2 * exp_ff * 144];
+        let w_down = vec![0u8; 2 * dim * 144];
+        let x_q8k = vec![BlockQ8K::default(); 1];
+        let mut act_q8k = vec![BlockQ8K::default(); 2];
+        let mut out = vec![0.0f32; dim];
+
+        // Hammer spin-to-sleep transition boundary across varied inter-arrival gaps!
+        for iter in 0..400usize {
+            if iter % 13 == 0 {
+                std::thread::sleep(std::time::Duration::from_micros((iter % 17) as u64 * 120));
+            }
+            dec_pool.run_moe_q4_k_decode(
+                &w_gate,
+                &w_up,
+                &w_down,
+                &x_q8k,
+                &[0, 1],
+                &[0.5, 0.5],
+                exp_ff,
+                dim,
+                &mut act_q8k,
+                &mut out,
+            );
+        }
+
+        let h_x = vec![0.0f32; 4 * dim];
+        let mut xq_pre = vec![BlockQ8K::default(); 4];
+        let mut h_out = vec![0.0f32; 4 * dim];
+        let locks: Vec<TokLock> = (0..4).map(|_| TokLock(AtomicBool::new(false))).collect();
+        let active = [0usize, 1usize];
+        let exp_off = [0usize, 2, 4];
+        let flat_toks = [0u32, 1, 2, 3];
+        let flat_ws = [0.5f32; 4];
+        for iter in 0..200usize {
+            if iter % 11 == 0 {
+                std::thread::sleep(std::time::Duration::from_micros((iter % 13) as u64 * 100));
+            }
+            pre_pool.run_moe_q4_k_prefill(
+                &w_gate,
+                &w_up,
+                &w_down,
+                &h_x,
+                &mut xq_pre,
+                &mut h_out,
+                &active,
+                &exp_off,
+                &flat_toks,
+                &flat_ws,
+                &locks,
+                4,
+                dim,
+                exp_ff,
+            );
+        }
+    }
 }
