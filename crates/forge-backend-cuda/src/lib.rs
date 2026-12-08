@@ -1234,8 +1234,10 @@ impl GpuBackend for CudaBackend {
 
     fn gpu_deltanet_step(
         &self,
-        qkv_gate: DeviceBuf,
-        ba: DeviceBuf,
+        qkv: DeviceBuf,
+        z_gate: DeviceBuf,
+        beta: DeviceBuf,
+        alpha: DeviceBuf,
         conv1d_w: DeviceBuf,
         ssm_a: DeviceBuf,
         dt_bias: DeviceBuf,
@@ -1250,10 +1252,10 @@ impl GpuBackend for CudaBackend {
         st.bind_ctx()?;
 
         let (mut dqkv, mut dconvw, mut dhist, mut dcout) =
-            (qkv_gate.0, conv1d_w.0, conv_hist.0, conv_scratch.0);
+            (qkv.0, conv1d_w.0, conv_hist.0, conv_scratch.0);
         let (mut qkvd, mut stride, mut ck, mut batch_i) = (
             p.qkv_dim as c_int,
-            p.qkv_gate_stride as c_int,
+            p.qkv_stride as c_int,
             p.conv_k as c_int,
             p.batch as c_int,
         );
@@ -1294,36 +1296,40 @@ impl GpuBackend for CudaBackend {
             "deltanet_l2norm_qk",
         )?;
 
-        let (mut dco3, mut dqkv3, mut dba, mut da, mut ddt, mut dsn, mut dst, mut dout) = (
+        let (mut dco3, mut dz3, mut dbeta3, mut dalpha3, mut da, mut ddt, mut dsn, mut dst, mut dout) = (
             conv_scratch.0,
-            qkv_gate.0,
-            ba.0,
+            z_gate.0,
+            beta.0,
+            alpha.0,
             ssm_a.0,
             dt_bias.0,
             ssm_norm.0,
             state.0,
             out.0,
         );
-        let (mut qkvd3, mut stride3, mut nkh2, mut nvh, mut ds2, mut batch3) = (
+        let (mut qkvd3, mut zstr3, mut bastr3, mut nkh2, mut nvh, mut ds2, mut batch3) = (
             p.qkv_dim as c_int,
-            p.qkv_gate_stride as c_int,
+            p.z_stride as c_int,
+            p.ba_stride as c_int,
             p.n_k_heads as c_int,
             p.n_v_heads as c_int,
             p.d_state as c_int,
             p.batch as c_int,
         );
         let mut eps2 = p.eps;
-        let mut p3: [*mut c_void; 15] = [
+        let mut p3: [*mut c_void; 17] = [
             (&mut dco3 as *mut u64).cast(),
-            (&mut dqkv3 as *mut u64).cast(),
-            (&mut dba as *mut u64).cast(),
+            (&mut dz3 as *mut u64).cast(),
+            (&mut dbeta3 as *mut u64).cast(),
+            (&mut dalpha3 as *mut u64).cast(),
             (&mut da as *mut u64).cast(),
             (&mut ddt as *mut u64).cast(),
             (&mut dsn as *mut u64).cast(),
             (&mut dst as *mut u64).cast(),
             (&mut dout as *mut u64).cast(),
             (&mut qkvd3 as *mut c_int).cast(),
-            (&mut stride3 as *mut c_int).cast(),
+            (&mut zstr3 as *mut c_int).cast(),
+            (&mut bastr3 as *mut c_int).cast(),
             (&mut nkh2 as *mut c_int).cast(),
             (&mut nvh as *mut c_int).cast(),
             (&mut ds2 as *mut c_int).cast(),

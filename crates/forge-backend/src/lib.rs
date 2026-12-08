@@ -58,7 +58,9 @@ pub struct GpuAttnParams {
 #[derive(Debug, Clone, Copy)]
 pub struct GpuDeltaNetParams {
     pub qkv_dim: usize,
-    pub qkv_gate_stride: usize,
+    pub qkv_stride: usize,
+    pub z_stride: usize,
+    pub ba_stride: usize,
     pub conv_k: usize,
     pub n_k_heads: usize,
     pub n_v_heads: usize,
@@ -220,8 +222,10 @@ pub trait GpuBackend: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn gpu_deltanet_step(
         &self,
-        qkv_gate: DeviceBuf,
-        ba: DeviceBuf,
+        qkv: DeviceBuf,
+        z_gate: DeviceBuf,
+        beta: DeviceBuf,
+        alpha: DeviceBuf,
         conv1d_w: DeviceBuf,
         ssm_a: DeviceBuf,
         dt_bias: DeviceBuf,

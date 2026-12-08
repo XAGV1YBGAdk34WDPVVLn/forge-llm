@@ -1221,18 +1221,21 @@ extern "C" __global__ void deltanet_l2norm_qk(
 }
 
 // Step 4c: Coalesced Gated Delta Rule + Gated RMSNorm over `batch` tokens in ONE GPU launch!
+// Supports BOTH fused (`qkv_gate`/`ssm_ba`) and split (`attn_qkv`+`attn_gate`, `ssm_beta`+`ssm_alpha`) Qwen3.5 GGUFs!
 // grid = (n_v_heads, 1, 1), block = (d_state, 1, 1)
 extern "C" __global__ void deltanet_recurrence(
     const float* __restrict__ conv_out,   // [batch, qkv_dim]
-    const float* __restrict__ qkv_gate,   // [batch, qkv_gate_stride] (z_gate at +qkv_dim)
-    const float* __restrict__ ba,         // [batch, 2 * n_v_heads]
+    const float* __restrict__ z_gate,     // [batch, z_stride] (first inner_size floats per token)
+    const float* __restrict__ beta_buf,   // [batch, ba_stride]
+    const float* __restrict__ alpha_buf,  // [batch, ba_stride]
     const float* __restrict__ ssm_a,      // [n_v_heads]
     const float* __restrict__ dt_bias,    // [n_v_heads]
     const float* __restrict__ ssm_norm,   // [d_state]
     float* __restrict__ state_colmajor,   // [n_v_heads][d_state col][d_state row]
     float* __restrict__ out,              // [batch, n_v_heads * d_state]
     int qkv_dim,
-    int qkv_gate_stride,
+    int z_stride,
+    int ba_stride,
     int n_k_heads,
     int n_v_heads,
     int d_state,
@@ -1243,6 +1246,7 @@ extern "C" __global__ void deltanet_recurrence(
     int row = threadIdx.x;
     if (row >= d_state) return;
 
+    // llama.cpp GGUF tiles K/Q across V-heads via `ggml_repeat` (vh % n_k_heads)
     int kh = vh % n_k_heads;
     int qk_dim = n_k_heads * d_state;
     int inner_size = n_v_heads * d_state;
@@ -1260,17 +1264,18 @@ extern "C" __global__ void deltanet_recurrence(
     int lane = row & 31;
 
     for (int t = 0; t < batch; ++t) {
-        const float* co_t = conv_out + static_cast<size_t>(t) * qkv_dim;
-        const float* ba_t = ba + static_cast<size_t>(t) * (2 * n_v_heads);
-        const float* z_t  = qkv_gate + static_cast<size_t>(t) * qkv_gate_stride + qkv_dim;
-        float* out_t      = out + static_cast<size_t>(t) * inner_size;
+        const float* co_t    = conv_out  + static_cast<size_t>(t) * qkv_dim;
+        const float* beta_t  = beta_buf  + static_cast<size_t>(t) * ba_stride;
+        const float* alpha_t = alpha_buf + static_cast<size_t>(t) * ba_stride;
+        const float* z_t     = z_gate    + static_cast<size_t>(t) * z_stride;
+        float* out_t         = out       + static_cast<size_t>(t) * inner_size;
 
         smem_q[row] = co_t[static_cast<size_t>(kh) * d_state + row];
         smem_k[row] = co_t[static_cast<size_t>(qk_dim + kh * d_state) + row];
         __syncthreads();
 
-        float beta  = d_sigmoid(ba_t[vh]);
-        float alpha = ba_t[n_v_heads + vh];
+        float beta  = d_sigmoid(beta_t[vh]);
+        float alpha = alpha_t[vh];
         float decay = expf(a_val * d_softplus(alpha + dt_b));
         float v_val = co_t[static_cast<size_t>(2 * qk_dim + vh * d_state) + row];
 

@@ -11,7 +11,7 @@ use forge_backend::{
 };
 use forge_core::{DType, ForgeError, Result, TensorView};
 
-use crate::{LayerMixer, ModelArch, TransformerModel};
+use crate::{DeltaNetProjs, LayerMixer, ModelArch, TransformerModel};
 
 pub const MAX_GPU_TILE: usize = 32;
 
@@ -61,6 +61,20 @@ struct TensorSlotMeta {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum PackedDeltaNetProjs {
+    Fused {
+        qkv_gate: TensorSlotMeta,
+        beta_alpha: TensorSlotMeta,
+    },
+    Split {
+        qkv: TensorSlotMeta,
+        gate: TensorSlotMeta,
+        beta: TensorSlotMeta,
+        alpha: TensorSlotMeta,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
 enum PackedMixerMeta {
     Attention {
         wq: TensorSlotMeta,
@@ -69,8 +83,7 @@ enum PackedMixerMeta {
         wo: TensorSlotMeta,
     },
     DeltaNet {
-        qkv_gate: TensorSlotMeta,
-        beta_alpha: TensorSlotMeta,
+        projs: PackedDeltaNetProjs,
         ssm_out: TensorSlotMeta,
     },
 }
@@ -135,6 +148,20 @@ fn upload_weight_owned(gpu: &dyn GpuBackend, tv: &TensorView<'_>) -> Result<Owne
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Tier0DeltaNetProjs {
+    Fused {
+        qkv_gate: OwnedTensor,
+        beta_alpha: OwnedTensor,
+    },
+    Split {
+        qkv: OwnedTensor,
+        gate: OwnedTensor,
+        beta: OwnedTensor,
+        alpha: OwnedTensor,
+    },
+}
+
 #[derive(Debug)]
 enum Tier0MixerWeights {
     Attention {
@@ -144,8 +171,7 @@ enum Tier0MixerWeights {
         wo: OwnedTensor,
     },
     DeltaNet {
-        qkv_gate: OwnedTensor,
-        beta_alpha: OwnedTensor,
+        projs: Tier0DeltaNetProjs,
         ssm_out: OwnedTensor,
     },
 }
@@ -194,8 +220,18 @@ fn layer_weight_bytes(model: &TransformerModel, l: usize) -> usize {
             add(model.gguf.tensor_from_handle(&att.wo));
         }
         LayerMixer::DeltaNet(dn) => {
-            add(model.gguf.tensor_from_handle(&dn.qkv_gate));
-            add(model.gguf.tensor_from_handle(&dn.beta_alpha));
+            match &dn.projs {
+                DeltaNetProjs::Fused { qkv_gate, beta_alpha } => {
+                    add(model.gguf.tensor_from_handle(qkv_gate));
+                    add(model.gguf.tensor_from_handle(beta_alpha));
+                }
+                DeltaNetProjs::Split { qkv, gate, beta, alpha } => {
+                    add(model.gguf.tensor_from_handle(qkv));
+                    add(model.gguf.tensor_from_handle(gate));
+                    add(model.gguf.tensor_from_handle(beta));
+                    add(model.gguf.tensor_from_handle(alpha));
+                }
+            }
             add(model.gguf.tensor_from_handle(&dn.ssm_out));
         }
     }
@@ -235,11 +271,24 @@ fn pack_overflow_layer(
             wv: append(model.gguf.tensor_from_handle(&att.wv)),
             wo: append(model.gguf.tensor_from_handle(&att.wo)),
         },
-        LayerMixer::DeltaNet(dn) => PackedMixerMeta::DeltaNet {
-            qkv_gate: append(model.gguf.tensor_from_handle(&dn.qkv_gate)),
-            beta_alpha: append(model.gguf.tensor_from_handle(&dn.beta_alpha)),
-            ssm_out: append(model.gguf.tensor_from_handle(&dn.ssm_out)),
-        },
+        LayerMixer::DeltaNet(dn) => {
+            let projs = match &dn.projs {
+                DeltaNetProjs::Fused { qkv_gate, beta_alpha } => PackedDeltaNetProjs::Fused {
+                    qkv_gate: append(model.gguf.tensor_from_handle(qkv_gate)),
+                    beta_alpha: append(model.gguf.tensor_from_handle(beta_alpha)),
+                },
+                DeltaNetProjs::Split { qkv, gate, beta, alpha } => PackedDeltaNetProjs::Split {
+                    qkv: append(model.gguf.tensor_from_handle(qkv)),
+                    gate: append(model.gguf.tensor_from_handle(gate)),
+                    beta: append(model.gguf.tensor_from_handle(beta)),
+                    alpha: append(model.gguf.tensor_from_handle(alpha)),
+                },
+            };
+            PackedMixerMeta::DeltaNet {
+                projs,
+                ssm_out: append(model.gguf.tensor_from_handle(&dn.ssm_out)),
+            }
+        }
     };
     let w_gate = append(model.gguf.tensor_from_handle(&lw.w_gate));
     let w_up = append(model.gguf.tensor_from_handle(&lw.w_up));
@@ -283,9 +332,20 @@ impl GpuModelWeights {
                     }
                 }
                 LayerMixer::DeltaNet(dn) => {
-                    for h in [&dn.qkv_gate, &dn.beta_alpha, &dn.ssm_out] {
-                        if !gpu_dtype_supported(model.gguf.tensor_from_handle(h).dtype) {
-                            return None;
+                    match &dn.projs {
+                        DeltaNetProjs::Fused { qkv_gate, beta_alpha } => {
+                            for h in [qkv_gate, beta_alpha, &dn.ssm_out] {
+                                if !gpu_dtype_supported(model.gguf.tensor_from_handle(h).dtype) {
+                                    return None;
+                                }
+                            }
+                        }
+                        DeltaNetProjs::Split { qkv, gate, beta, alpha } => {
+                            for h in [qkv, gate, beta, alpha, &dn.ssm_out] {
+                                if !gpu_dtype_supported(model.gguf.tensor_from_handle(h).dtype) {
+                                    return None;
+                                }
+                            }
                         }
                     }
                 }
@@ -311,11 +371,18 @@ impl GpuModelWeights {
                 }
             }
         }
-        // Account for activation scratch (~64 MiB), output head, and safety reserve (default 640 MiB).
+        // Account for activation scratch (~64 MiB), output head, and safety reserve.
+        // On WSL2 (`/dev/dxg`), Windows WDDM silently spills CUDA allocations into Shared System RAM
+        // (collapsing bandwidth 10x+) if VRAM nears capacity, so reserve 2048 MiB automatically!
+        let default_reserve_mb = if std::path::Path::new("/dev/dxg").exists() {
+            2048
+        } else {
+            640
+        };
         let reserve_mb = std::env::var("FORGE_VRAM_RESERVE_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(640);
+            .unwrap_or(default_reserve_mb);
         let scratch_and_out = 64 * 1024 * 1024 + out_tv.data.len() + reserve_mb * 1024 * 1024;
         let per_layer_sizes: Vec<usize> = (0..model.layers.len())
             .map(|l| layer_weight_bytes(model, l))
@@ -385,9 +452,20 @@ impl GpuModelWeights {
                 }
                 LayerMixer::DeltaNet(dn) => {
                     let t0m = if is_tier0 {
+                        let projs = match &dn.projs {
+                            DeltaNetProjs::Fused { qkv_gate, beta_alpha } => Tier0DeltaNetProjs::Fused {
+                                qkv_gate: upload_weight_owned(gpu, &model.gguf.tensor_from_handle(qkv_gate)).ok()?,
+                                beta_alpha: upload_weight_owned(gpu, &model.gguf.tensor_from_handle(beta_alpha)).ok()?,
+                            },
+                            DeltaNetProjs::Split { qkv, gate, beta, alpha } => Tier0DeltaNetProjs::Split {
+                                qkv: upload_weight_owned(gpu, &model.gguf.tensor_from_handle(qkv)).ok()?,
+                                gate: upload_weight_owned(gpu, &model.gguf.tensor_from_handle(gate)).ok()?,
+                                beta: upload_weight_owned(gpu, &model.gguf.tensor_from_handle(beta)).ok()?,
+                                alpha: upload_weight_owned(gpu, &model.gguf.tensor_from_handle(alpha)).ok()?,
+                            },
+                        };
                         Some(Tier0MixerWeights::DeltaNet {
-                            qkv_gate: upload_weight_owned(gpu, &model.gguf.tensor_from_handle(&dn.qkv_gate)).ok()?,
-                            beta_alpha: upload_weight_owned(gpu, &model.gguf.tensor_from_handle(&dn.beta_alpha)).ok()?,
+                            projs,
                             ssm_out: upload_weight_owned(gpu, &model.gguf.tensor_from_handle(&dn.ssm_out)).ok()?,
                         })
                     } else {
@@ -471,9 +549,18 @@ impl Drop for GpuModelWeights {
                             let _ = gpu.free_buf(b);
                         }
                     }
-                    Tier0MixerWeights::DeltaNet { qkv_gate, beta_alpha, ssm_out } => {
-                        for b in [qkv_gate.buf, beta_alpha.buf, ssm_out.buf] {
-                            let _ = gpu.free_buf(b);
+                    Tier0MixerWeights::DeltaNet { projs, ssm_out } => {
+                        match projs {
+                            Tier0DeltaNetProjs::Fused { qkv_gate, beta_alpha } => {
+                                for b in [qkv_gate.buf, beta_alpha.buf, ssm_out.buf] {
+                                    let _ = gpu.free_buf(b);
+                                }
+                            }
+                            Tier0DeltaNetProjs::Split { qkv, gate, beta, alpha } => {
+                                for b in [qkv.buf, gate.buf, beta.buf, alpha.buf, ssm_out.buf] {
+                                    let _ = gpu.free_buf(b);
+                                }
+                            }
                         }
                     }
                 }
@@ -1075,25 +1162,78 @@ pub(crate) fn forward_gpu_batch(
                 gpu.gpu_matvec_raw(wo.buf, wo.dtype, wo.rows, wo.cols, st.d_attn_out, st.d_xb2, batch)?;
             }
             (LayerMixer::DeltaNet(_), GpuLayerMixer::DeltaNet(gdn)) => {
-                let (w_qkv, w_ba, w_out) = if let Some((_, slot_buf, blob)) = active_slot {
-                    let PackedMixerMeta::DeltaNet { qkv_gate, beta_alpha, ssm_out } = blob.mixer else {
+                let (projs, w_out) = if let Some((_, slot_buf, blob)) = active_slot {
+                    let PackedMixerMeta::DeltaNet { projs, ssm_out } = blob.mixer else {
                         return Err(ForgeError::Backend("packed mixer mismatch".into()));
                     };
-                    (
-                        from_meta(slot_buf, qkv_gate),
-                        from_meta(slot_buf, beta_alpha),
-                        from_meta(slot_buf, ssm_out),
-                    )
+                    let tp = match projs {
+                        PackedDeltaNetProjs::Fused { qkv_gate, beta_alpha } => Tier0DeltaNetProjs::Fused {
+                            qkv_gate: from_meta(slot_buf, qkv_gate),
+                            beta_alpha: from_meta(slot_buf, beta_alpha),
+                        },
+                        PackedDeltaNetProjs::Split { qkv, gate, beta, alpha } => Tier0DeltaNetProjs::Split {
+                            qkv: from_meta(slot_buf, qkv),
+                            gate: from_meta(slot_buf, gate),
+                            beta: from_meta(slot_buf, beta),
+                            alpha: from_meta(slot_buf, alpha),
+                        },
+                    };
+                    (tp, from_meta(slot_buf, ssm_out))
                 } else {
-                    let Tier0MixerWeights::DeltaNet { qkv_gate, beta_alpha, ssm_out } = gw.tier0[l].mixer else {
+                    let Tier0MixerWeights::DeltaNet { projs, ssm_out } = gw.tier0[l].mixer else {
                         return Err(ForgeError::Backend("tier0 mixer mismatch".into()));
                     };
-                    (qkv_gate, beta_alpha, ssm_out)
+                    (projs, ssm_out)
                 };
 
-                gpu.gpu_matvec_raw(w_qkv.buf, w_qkv.dtype, w_qkv.rows, w_qkv.cols, st.d_xb, st.d_ssm_qkv_gate, batch)?;
-                gpu.gpu_matvec_raw(w_ba.buf, w_ba.dtype, w_ba.rows, w_ba.cols, st.d_xb, st.d_ssm_ba, batch)?;
-                run_deltanet_core(gpu, cfg, gdn, st, l, batch, ssm_qkv_dim, ssm_qkv_gate_dim)?;
+                match projs {
+                    Tier0DeltaNetProjs::Fused { qkv_gate, beta_alpha } => {
+                        gpu.gpu_matvec_raw(qkv_gate.buf, qkv_gate.dtype, qkv_gate.rows, qkv_gate.cols, st.d_xb, st.d_ssm_qkv_gate, batch)?;
+                        gpu.gpu_matvec_raw(beta_alpha.buf, beta_alpha.dtype, beta_alpha.rows, beta_alpha.cols, st.d_xb, st.d_ssm_ba, batch)?;
+                        run_deltanet_core(
+                            gpu,
+                            cfg,
+                            gdn,
+                            st,
+                            l,
+                            batch,
+                            st.d_ssm_qkv_gate,
+                            st.d_ssm_qkv_gate.offset_f32(ssm_qkv_dim),
+                            st.d_ssm_ba,
+                            st.d_ssm_ba.offset_f32(cfg.ssm_time_step_rank),
+                            ssm_qkv_dim,
+                            ssm_qkv_gate_dim,
+                            ssm_qkv_gate_dim,
+                            cfg.ssm_time_step_rank * 2,
+                        )?;
+                    }
+                    Tier0DeltaNetProjs::Split { qkv, gate, beta, alpha } => {
+                        let d_qkv = st.d_ssm_qkv_gate;
+                        let d_z = st.d_ssm_qkv_gate.offset_f32(batch * ssm_qkv_dim);
+                        let d_beta = st.d_ssm_ba;
+                        let d_alpha = st.d_ssm_ba.offset_f32(batch * cfg.ssm_time_step_rank);
+                        gpu.gpu_matvec_raw(qkv.buf, qkv.dtype, qkv.rows, qkv.cols, st.d_xb, d_qkv, batch)?;
+                        gpu.gpu_matvec_raw(gate.buf, gate.dtype, gate.rows, gate.cols, st.d_xb, d_z, batch)?;
+                        gpu.gpu_matvec_raw(beta.buf, beta.dtype, beta.rows, beta.cols, st.d_xb, d_beta, batch)?;
+                        gpu.gpu_matvec_raw(alpha.buf, alpha.dtype, alpha.rows, alpha.cols, st.d_xb, d_alpha, batch)?;
+                        run_deltanet_core(
+                            gpu,
+                            cfg,
+                            gdn,
+                            st,
+                            l,
+                            batch,
+                            d_qkv,
+                            d_z,
+                            d_beta,
+                            d_alpha,
+                            ssm_qkv_dim,
+                            ssm_qkv_dim,
+                            cfg.ssm_inner_size,
+                            cfg.ssm_time_step_rank,
+                        )?;
+                    }
+                }
                 gpu.gpu_matvec_raw(w_out.buf, w_out.dtype, w_out.rows, w_out.cols, st.d_ssm_out, st.d_xb2, batch)?;
             }
             _ => return Err(ForgeError::Backend("layer mixer mismatch".into())),
@@ -1232,15 +1372,23 @@ fn run_deltanet_core(
     st: &GpuSessionState,
     l: usize,
     batch: usize,
+    d_qkv: DeviceBuf,
+    d_z: DeviceBuf,
+    d_beta: DeviceBuf,
+    d_alpha: DeviceBuf,
     ssm_qkv_dim: usize,
-    ssm_qkv_gate_dim: usize,
+    qkv_stride: usize,
+    z_stride: usize,
+    ba_stride: usize,
 ) -> Result<()> {
     let ssm_st = st.ssm[l]
         .as_ref()
         .ok_or_else(|| ForgeError::Backend("missing GPU DeltaNet state".into()))?;
     gpu.gpu_deltanet_step(
-        st.d_ssm_qkv_gate,
-        st.d_ssm_ba,
+        d_qkv,
+        d_z,
+        d_beta,
+        d_alpha,
         gdn.conv1d,
         gdn.ssm_a,
         gdn.ssm_dt_bias,
@@ -1251,7 +1399,9 @@ fn run_deltanet_core(
         st.d_ssm_out,
         GpuDeltaNetParams {
             qkv_dim: ssm_qkv_dim,
-            qkv_gate_stride: ssm_qkv_gate_dim,
+            qkv_stride,
+            z_stride,
+            ba_stride,
             conv_k: cfg.ssm_conv_kernel,
             n_k_heads: cfg.ssm_group_count,
             n_v_heads: cfg.ssm_time_step_rank,

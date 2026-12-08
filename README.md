@@ -196,7 +196,7 @@ curl http://localhost:8205/api/chat \
 | `FORGE_KV_COMPACT_KEEP_PCT` | `75` | Target KV slots retained (%) during engine-level SnapKV/Attention-Sink compaction (`50`–`90`) |
 | `FORGE_KV_SINKS` | `16` | Number of initial attention-sink tokens always preserved during KV compaction |
 | `FORGE_GPU_LAYERS` | *(auto)* | Optional override for Tier-0 static VRAM layers (overflow layers automatically stream via Tier-1 Async Ping-Pong) |
-| `FORGE_VRAM_RESERVE_MB` | `640` | Safety VRAM headroom reserved during auto-tiering |
+| `FORGE_VRAM_RESERVE_MB` | `640` (Linux) / `2048` (WSL2) | Safety VRAM headroom reserved during auto-tiering (auto-protects WSL2 against WDDM shared-RAM paging) |
 | `FORGE_THREADS` | `min(cores, 8)` | CPU Rayon thread pool size (capped to avoid hybrid P/E-core tail latency) |
 | `FORGE_PORT` | `8205` | HTTP server port |
 | `FORGE_HOST` | `0.0.0.0` | HTTP bind address |

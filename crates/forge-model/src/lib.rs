@@ -188,9 +188,24 @@ pub(crate) struct StandardAttnWeights {
 }
 
 #[derive(Debug)]
+pub(crate) enum DeltaNetProjs {
+    /// Legacy fused GGUF layout (`attn_qkv_gate.weight` + `ssm_beta_alpha.weight`).
+    Fused {
+        qkv_gate: TensorHandle,   // [dim, qkv_dim + inner_size]
+        beta_alpha: TensorHandle, // [dim, 2 * n_v_heads]
+    },
+    /// Upstream llama.cpp / Unsloth Qwen3.5 split layout (`attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`).
+    Split {
+        qkv: TensorHandle,   // [dim, qkv_dim]
+        gate: TensorHandle,  // [dim, inner_size]
+        beta: TensorHandle,  // [dim, n_v_heads]
+        alpha: TensorHandle, // [dim, n_v_heads]
+    },
+}
+
+#[derive(Debug)]
 pub(crate) struct DeltaNetWeights {
-    pub(crate) qkv_gate: TensorHandle,   // [dim, qkv_dim + inner_size]
-    pub(crate) beta_alpha: TensorHandle, // [dim, 2 * n_v_heads]
+    pub(crate) projs: DeltaNetProjs,
     pub(crate) conv1d: Vec<f32>,         // [qkv_dim * conv_kernel]
     pub(crate) ssm_a: Vec<f32>,          // [n_v_heads] (already negative -exp(A_log))
     pub(crate) ssm_dt_bias: Vec<f32>,    // [n_v_heads]
@@ -548,7 +563,7 @@ impl Default for SamplerConfig {
             temperature: 0.7,
             top_k: 40,
             top_p: 0.9,
-            repeat_penalty: 1.1,
+            repeat_penalty: 1.0,
             seed: 42,
         }
     }
@@ -577,7 +592,16 @@ impl Sampler {
 
     pub fn sample(&mut self, logits: &mut [f32], recent_tokens: &[u32]) -> u32 {
         if (self.cfg.repeat_penalty - 1.0).abs() > 1e-4 {
+            // Apply repeat_penalty at most ONCE per unique token in the last 64 tokens
+            // (matches llama.cpp; prevents exponential crushing of spaces/braces/identifiers in code!).
+            let mut seen = [u32::MAX; 64];
+            let mut seen_len = 0usize;
             for &tok in recent_tokens.iter().rev().take(64) {
+                if seen[..seen_len].contains(&tok) {
+                    continue;
+                }
+                seen[seen_len] = tok;
+                seen_len += 1;
                 if let Some(l) = logits.get_mut(tok as usize) {
                     if *l > 0.0 {
                         *l /= self.cfg.repeat_penalty;
@@ -743,9 +767,21 @@ impl TransformerModel {
             }
 
             let mixer = if gguf.has_tensor(&format!("blk.{l}.ssm_out.weight")) {
+                let projs = if gguf.has_tensor(&format!("blk.{l}.attn_qkv_gate.weight")) {
+                    DeltaNetProjs::Fused {
+                        qkv_gate: gguf.tensor_handle(&format!("blk.{l}.attn_qkv_gate.weight"))?,
+                        beta_alpha: gguf.tensor_handle(&format!("blk.{l}.ssm_beta_alpha.weight"))?,
+                    }
+                } else {
+                    DeltaNetProjs::Split {
+                        qkv: gguf.tensor_handle(&format!("blk.{l}.attn_qkv.weight"))?,
+                        gate: gguf.tensor_handle(&format!("blk.{l}.attn_gate.weight"))?,
+                        beta: gguf.tensor_handle(&format!("blk.{l}.ssm_beta.weight"))?,
+                        alpha: gguf.tensor_handle(&format!("blk.{l}.ssm_alpha.weight"))?,
+                    }
+                };
                 LayerMixer::DeltaNet(DeltaNetWeights {
-                    qkv_gate: gguf.tensor_handle(&format!("blk.{l}.attn_qkv_gate.weight"))?,
-                    beta_alpha: gguf.tensor_handle(&format!("blk.{l}.ssm_beta_alpha.weight"))?,
+                    projs,
                     conv1d: read_tensor_f32(&gguf, &format!("blk.{l}.ssm_conv1d.weight"))?,
                     ssm_a: read_tensor_f32(&gguf, &format!("blk.{l}.ssm_a"))?,
                     ssm_dt_bias: read_tensor_f32(&gguf, &format!("blk.{l}.ssm_dt.bias"))?,
@@ -1042,11 +1078,24 @@ impl TransformerModel {
                     self.backend.matvec(&wo, attn_out, xb2)?;
                 }
                 LayerMixer::DeltaNet(dn) => {
-                    let w_qkv_gate = self.gguf.tensor_from_handle(&dn.qkv_gate);
-                    let w_ba = self.gguf.tensor_from_handle(&dn.beta_alpha);
                     let w_out = self.gguf.tensor_from_handle(&dn.ssm_out);
-
-                    self.backend.matvec_dual(&w_qkv_gate, &w_ba, xb, ssm_qkv_gate, ssm_ba)?;
+                    match &dn.projs {
+                        DeltaNetProjs::Fused { qkv_gate, beta_alpha } => {
+                            let w_qkv_gate = self.gguf.tensor_from_handle(qkv_gate);
+                            let w_ba = self.gguf.tensor_from_handle(beta_alpha);
+                            self.backend.matvec_dual(&w_qkv_gate, &w_ba, xb, ssm_qkv_gate, ssm_ba)?;
+                        }
+                        DeltaNetProjs::Split { qkv, gate, beta, alpha } => {
+                            let w_qkv = self.gguf.tensor_from_handle(qkv);
+                            let w_gate = self.gguf.tensor_from_handle(gate);
+                            let w_beta = self.gguf.tensor_from_handle(beta);
+                            let w_alpha = self.gguf.tensor_from_handle(alpha);
+                            let (qkv_sl, z_sl) = ssm_qkv_gate.split_at_mut(ssm_qkv_dim);
+                            let (b_sl, a_sl) = ssm_ba.split_at_mut(cfg.ssm_time_step_rank);
+                            self.backend.matvec_dual(&w_qkv, &w_gate, xb, qkv_sl, z_sl)?;
+                            self.backend.matvec_dual(&w_beta, &w_alpha, xb, b_sl, a_sl)?;
+                        }
+                    }
                     let qkv_in = &ssm_qkv_gate[..ssm_qkv_dim];
                     let z_gate = &ssm_qkv_gate[ssm_qkv_dim..];
 
@@ -1412,14 +1461,30 @@ impl TransformerModel {
                     self.backend.matvec_batch(&wo, &attn_out, &mut xb2, batch)?;
                 }
                 LayerMixer::DeltaNet(dn) => {
-                    let w_qkv_gate = self.gguf.tensor_from_handle(&dn.qkv_gate);
-                    let w_ba = self.gguf.tensor_from_handle(&dn.beta_alpha);
                     let w_out = self.gguf.tensor_from_handle(&dn.ssm_out);
-
-                    self.backend
-                        .matvec_batch(&w_qkv_gate, &xb, &mut ssm_qkv_gate_all, batch)?;
-                    self.backend
-                        .matvec_batch(&w_ba, &xb, &mut ssm_ba_all, batch)?;
+                    let is_split = matches!(dn.projs, DeltaNetProjs::Split { .. });
+                    match &dn.projs {
+                        DeltaNetProjs::Fused { qkv_gate, beta_alpha } => {
+                            let w_qkv_gate = self.gguf.tensor_from_handle(qkv_gate);
+                            let w_ba = self.gguf.tensor_from_handle(beta_alpha);
+                            self.backend
+                                .matvec_batch(&w_qkv_gate, &xb, &mut ssm_qkv_gate_all, batch)?;
+                            self.backend
+                                .matvec_batch(&w_ba, &xb, &mut ssm_ba_all, batch)?;
+                        }
+                        DeltaNetProjs::Split { qkv, gate, beta, alpha } => {
+                            let w_qkv = self.gguf.tensor_from_handle(qkv);
+                            let w_gate = self.gguf.tensor_from_handle(gate);
+                            let w_beta = self.gguf.tensor_from_handle(beta);
+                            let w_alpha = self.gguf.tensor_from_handle(alpha);
+                            let (qkv_part, z_part) = ssm_qkv_gate_all.split_at_mut(batch * ssm_qkv_dim);
+                            let (b_part, a_part) = ssm_ba_all.split_at_mut(batch * cfg.ssm_time_step_rank);
+                            self.backend.matvec_batch(&w_qkv, &xb, qkv_part, batch)?;
+                            self.backend.matvec_batch(&w_gate, &xb, z_part, batch)?;
+                            self.backend.matvec_batch(&w_beta, &xb, b_part, batch)?;
+                            self.backend.matvec_batch(&w_alpha, &xb, a_part, batch)?;
+                        }
+                    }
 
                     let st = kv.ssm[l]
                         .as_mut()
@@ -1434,10 +1499,27 @@ impl TransformerModel {
                     let s_stride = d_state * d_state;
 
                     for t in 0..batch {
-                        let qkv_gate_t = &ssm_qkv_gate_all[t * ssm_qkv_gate_dim..(t + 1) * ssm_qkv_gate_dim];
-                        let qkv_in = &qkv_gate_t[..ssm_qkv_dim];
-                        let z_gate = &qkv_gate_t[ssm_qkv_dim..];
-                        let ssm_ba = &ssm_ba_all[t * n_v_heads * 2..(t + 1) * n_v_heads * 2];
+                        let (qkv_in, z_gate, beta_sl, alpha_sl) = if is_split {
+                            let qkv_off = t * ssm_qkv_dim;
+                            let z_off = batch * ssm_qkv_dim + t * cfg.ssm_inner_size;
+                            let b_off = t * n_v_heads;
+                            let a_off = batch * n_v_heads + t * n_v_heads;
+                            (
+                                &ssm_qkv_gate_all[qkv_off..qkv_off + ssm_qkv_dim],
+                                &ssm_qkv_gate_all[z_off..z_off + cfg.ssm_inner_size],
+                                &ssm_ba_all[b_off..b_off + n_v_heads],
+                                &ssm_ba_all[a_off..a_off + n_v_heads],
+                            )
+                        } else {
+                            let qkv_gate_t = &ssm_qkv_gate_all[t * ssm_qkv_gate_dim..(t + 1) * ssm_qkv_gate_dim];
+                            let ssm_ba = &ssm_ba_all[t * n_v_heads * 2..(t + 1) * n_v_heads * 2];
+                            (
+                                &qkv_gate_t[..ssm_qkv_dim],
+                                &qkv_gate_t[ssm_qkv_dim..],
+                                &ssm_ba[..n_v_heads],
+                                &ssm_ba[n_v_heads..],
+                            )
+                        };
                         let ssm_out_buf = &mut ssm_out_all[t * cfg.ssm_inner_size..(t + 1) * cfg.ssm_inner_size];
 
                         for c in 0..ssm_qkv_dim {
@@ -1480,8 +1562,8 @@ impl TransformerModel {
                             let z_sl = &z_gate[vh * d_state..(vh + 1) * d_state];
                             let o_sl = &mut ssm_out_buf[vh * d_state..(vh + 1) * d_state];
 
-                            let beta = sigmoid(ssm_ba[vh]);
-                            let alpha = ssm_ba[n_v_heads + vh];
+                            let beta = sigmoid(beta_sl[vh]);
+                            let alpha = alpha_sl[vh];
                             let decay = (dn.ssm_a[vh] * softplus(alpha + dn.ssm_dt_bias[vh])).exp();
                             let s_mat = &mut st.state[vh * s_stride..(vh + 1) * s_stride];
 
