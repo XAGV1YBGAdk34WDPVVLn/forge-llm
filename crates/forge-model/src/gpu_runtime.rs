@@ -7,13 +7,13 @@
 use std::sync::Arc;
 
 use forge_backend::{
-    ComputeBackend, DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams, PinnedBuf,
+    ComputeBackend, DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams, GpuGraph, PinnedBuf,
 };
 use forge_core::{DType, ForgeError, Result, TensorView};
 
 use crate::{DeltaNetProjs, LayerMixer, ModelArch, TransformerModel};
 
-pub const MAX_GPU_TILE: usize = 128;
+pub const MAX_GPU_TILE: usize = 512;
 
 /// Live memory tiering telemetry exposed via `/api/diagnostics` and `forge diag`.
 #[derive(Debug, Clone)]
@@ -390,7 +390,7 @@ impl GpuModelWeights {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(default_reserve_mb);
-        let scratch_and_out = 128 * 1024 * 1024 + out_tv.data.len() + reserve_mb * 1024 * 1024;
+        let scratch_and_out = 224 * 1024 * 1024 + out_tv.data.len() + reserve_mb * 1024 * 1024;
         let per_layer_sizes: Vec<usize> = (0..model.layers.len())
             .map(|l| layer_weight_bytes(model, l))
             .collect();
@@ -682,6 +682,9 @@ pub(crate) struct GpuSessionState {
     d_logits: DeviceBuf,
     host_x: Vec<f32>,
     pub(crate) system_checkpoint: Option<GpuPrefixSnapshot>,
+    /// Captured 1-call CUDA Graphs for single-token Tier-0 decode (`short`: seq<512, `splitk`: seq>=512).
+    decode_graph_short: Option<GpuGraph>,
+    decode_graph_splitk: Option<GpuGraph>,
 }
 
 impl std::fmt::Debug for GpuSessionState {
@@ -769,6 +772,8 @@ impl GpuSessionState {
             d_logits: gpu.alloc_f32(cfg.vocab_size).ok()?,
             host_x: vec![0.0f32; b * cfg.dim],
             system_checkpoint: None,
+            decode_graph_short: None,
+            decode_graph_splitk: None,
         })
     }
 
@@ -989,6 +994,9 @@ impl GpuSessionState {
 impl Drop for GpuSessionState {
     fn drop(&mut self) {
         if let Some(gpu) = self.backend.as_gpu() {
+            for g in [self.decode_graph_short, self.decode_graph_splitk].into_iter().flatten() {
+                let _ = gpu.graph_destroy(g);
+            }
             for layer in self.kv.iter().flatten() {
                 let _ = gpu.free_buf(layer.k_q8);
                 let _ = gpu.free_buf(layer.k_scale);
@@ -1084,6 +1092,37 @@ pub(crate) fn forward_gpu_batch(
         }
     }
     gpu.upload_f32(st.d_x, &st.host_x[..batch * cfg.dim])?;
+
+    // Fast path: 1-call CUDA Graph replay for single-token Tier-0 VRAM decode!
+    // Eliminates ~600-900 per-token WSL2 `/dev/dxg` `cuLaunchKernel` round-trips.
+    let can_use_graph = batch == 1
+        && !record_importance
+        && gw.overflow.is_empty()
+        && logits_out.is_some()
+        && gpu.supports_cuda_graphs();
+    let use_splitk_graph = kv_start_pos + 1 >= 512;
+    let mut capturing_graph = false;
+
+    if can_use_graph {
+        gpu.graph_set_dev_pos(kv_start_pos, rope_start_pos)?;
+        let cached_graph = if use_splitk_graph {
+            st.decode_graph_splitk
+        } else {
+            st.decode_graph_short
+        };
+        if let Some(graph) = cached_graph {
+            gpu.graph_launch(graph)?;
+            if let Some(logits) = logits_out {
+                gpu.download_f32(st.d_logits, logits)?;
+            }
+            return Ok(());
+        }
+        let max_cols = cfg.dim.max(cfg.hidden_dim).max(q_dim).max(cfg.ssm_inner_size);
+        gpu.graph_prepare_scratch(max_cols, cfg.n_heads, cfg.head_dim)?;
+        if gpu.graph_begin_capture().is_ok() {
+            capturing_graph = true;
+        }
+    }
 
     // If Tier-1 overflow streaming is active, kick off prefetch of overflow[0] right away
     // so PCIe DMA overlaps with Tier-0 layers!
@@ -1280,6 +1319,15 @@ pub(crate) fn forward_gpu_batch(
         gpu.gpu_rmsnorm(last_x, gw.output_norm, st.d_xb, 1, cfg.dim, cfg.rms_eps)?;
         let ow = gw.out_weight;
         gpu.gpu_matvec_raw(ow.buf, ow.dtype, ow.rows, ow.cols, st.d_xb, st.d_logits, 1)?;
+        if capturing_graph {
+            let graph = gpu.graph_end_capture()?;
+            if use_splitk_graph {
+                st.decode_graph_splitk = Some(graph);
+            } else {
+                st.decode_graph_short = Some(graph);
+            }
+            gpu.graph_launch(graph)?;
+        }
         gpu.download_f32(st.d_logits, logits)?;
     }
     Ok(())

@@ -346,6 +346,16 @@ async fn index_ui(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+async fn unload_model(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let _load_guard = state.load_lock.lock().ok();
+    let prev = state
+        .loaded
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take().map(|m| m.name));
+    Json(serde_json::json!({ "status": "ok", "unloaded": prev }))
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResp> {
     let info = state.backend.info();
     Json(HealthResp {
@@ -1269,6 +1279,7 @@ pub async fn serve(
         .route("/api/diagnostics", get(diagnostics))
         .route("/api/hardware", get(hardware_advisor))
         .route("/api/bench", post(bench_model))
+        .route("/api/unload", post(unload_model))
         .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", post(openai_chat))
         .route("/api/tags", get(ollama_tags))

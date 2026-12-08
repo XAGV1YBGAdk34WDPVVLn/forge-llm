@@ -56,6 +56,10 @@ impl PinnedBuf {
     pub const NULL: Self = Self(0);
 }
 
+/// Opaque instantiated GPU execution graph handle (`CUgraphExec`) for 1-call single-token decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GpuGraph(pub u64);
+
 #[derive(Debug, Clone, Copy)]
 pub struct GpuAttnParams {
     pub n_heads: usize,
@@ -246,6 +250,35 @@ pub trait GpuBackend: Send + Sync {
         out: DeviceBuf,
         params: GpuDeltaNetParams,
     ) -> Result<()>;
+
+    /// Returns true if the GPU backend supports CUDA Graph capture & replay for 1-call decode.
+    fn supports_cuda_graphs(&self) -> bool {
+        false
+    }
+    /// Pre-allocate scratch buffers (`d_x_q8`, `d_splitk`, `d_pos`) before starting graph capture.
+    fn graph_prepare_scratch(&self, _max_cols: usize, _n_heads: usize, _head_dim: usize) -> Result<()> {
+        Ok(())
+    }
+    /// Async-upload `[kv_pos: i32, rope_pos: i32]` into device-resident position buffer before graph replay.
+    fn graph_set_dev_pos(&self, _kv_pos: usize, _rope_pos: usize) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("CUDA graphs not supported".into()))
+    }
+    /// Begin capturing kernels on `compute_stream` into a CUDA graph (reading positions from `d_pos`).
+    fn graph_begin_capture(&self) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("CUDA graphs not supported".into()))
+    }
+    /// Finish capturing and instantiate an executable `GpuGraph`.
+    fn graph_end_capture(&self) -> Result<GpuGraph> {
+        Err(forge_core::ForgeError::Backend("CUDA graphs not supported".into()))
+    }
+    /// Launch a previously captured `GpuGraph` in a single driver call.
+    fn graph_launch(&self, _graph: GpuGraph) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("CUDA graphs not supported".into()))
+    }
+    /// Destroy a captured `GpuGraph`.
+    fn graph_destroy(&self, _graph: GpuGraph) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Core compute backend trait implemented by CPU SIMD, CUDA (sm_120), and Vulkan SPIR-V backends.

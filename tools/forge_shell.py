@@ -692,7 +692,7 @@ def run_repl() -> int:
         sys_prompt = make_system_prompt()
         tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
 
-        max_steps = 6 if mode == "code" else 1
+        max_steps = 12 if mode == "code" else 1
         for _step in range(max_steps):
             # Hard pre-send budget gate runs before EVERY step (including after parallel multi-file reads!)
             b = ctx.enforce_budget(
@@ -714,6 +714,17 @@ def run_repl() -> int:
                 )
 
             req_messages = ctx.build_request_messages(sys_prompt)
+            # On the final step of a multi-tool chain, keep AGENT_TOOLS (preserves 100% KV prefix cache!)
+            # and inject a transient synthesis directive so the model writes its final answer cleanly.
+            is_final_step = mode == "code" and _step == max_steps - 1
+            if is_final_step:
+                req_messages.append({
+                    "role": "user",
+                    "content": (
+                        "You have reached the tool-call budget for this turn. Do NOT invoke any more tools. "
+                        "Provide your complete, structured final answer now based on everything you inspected."
+                    ),
+                })
             tools_param = AGENT_TOOLS if mode == "code" else None
             text, tool_calls, perf, usage = stream_chat_completion(
                 active_model, req_messages, tools_param, max_tokens, temperature

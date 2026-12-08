@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use forge_backend::{
     BackendInfo, ComputeBackend, DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams,
-    PinnedBuf, RopeParams,
+    GpuGraph, PinnedBuf, RopeParams,
 };
 use forge_core::quant::{dequantize_row, vec_dot_scalar};
 use forge_core::{DType, ForgeError, Result, TensorView};
@@ -114,6 +114,25 @@ mod driver_ffi {
         *mut *mut c_void,
     ) -> c_int;
 
+    pub type CuStreamBeginCapture = unsafe extern "C" fn(*mut c_void, c_uint) -> c_int;
+    pub type CuStreamEndCapture = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int;
+    pub type CuGraphInstantiateWithFlags =
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> c_int;
+    pub type CuGraphLaunch = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    pub type CuGraphDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type CuGraphExecDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    pub const CU_STREAM_CAPTURE_MODE_RELAXED: c_uint = 2;
+
+    pub struct CudaGraphApi {
+        pub begin_capture: CuStreamBeginCapture,
+        pub end_capture: CuStreamEndCapture,
+        pub instantiate: CuGraphInstantiateWithFlags,
+        pub launch: CuGraphLaunch,
+        pub destroy: CuGraphDestroy,
+        pub exec_destroy: CuGraphExecDestroy,
+    }
+
     pub struct CudaApi {
         lib: *mut c_void,
         pub cu_init: CuInit,
@@ -144,6 +163,7 @@ mod driver_ffi {
         pub cu_event_destroy: CuEventDestroy,
         pub cu_event_record: CuEventRecord,
         pub cu_launch_kernel: CuLaunchKernel,
+        pub graph: Option<CudaGraphApi>,
     }
 
     unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Result<T> {
@@ -208,6 +228,17 @@ mod driver_ffi {
                     cu_event_destroy: load_sym(lib, "cuEventDestroy_v2")?,
                     cu_event_record: load_sym(lib, "cuEventRecord")?,
                     cu_launch_kernel: load_sym(lib, "cuLaunchKernel")?,
+                    graph: (|| -> Result<CudaGraphApi> {
+                        Ok(CudaGraphApi {
+                            begin_capture: load_sym(lib, "cuStreamBeginCapture_v2")?,
+                            end_capture: load_sym(lib, "cuStreamEndCapture")?,
+                            instantiate: load_sym(lib, "cuGraphInstantiateWithFlags")?,
+                            launch: load_sym(lib, "cuGraphLaunch")?,
+                            destroy: load_sym(lib, "cuGraphDestroy")?,
+                            exec_destroy: load_sym(lib, "cuGraphExecDestroy")?,
+                        })
+                    })()
+                    .ok(),
                 })
             }
         }
@@ -236,6 +267,8 @@ struct CudaKernels {
     matvec_q5_k: *mut c_void,
     matvec_q6_k: *mut c_void,
     quantize_x_q8_1: *mut c_void,
+    matvec_q8_0_dp4a: *mut c_void,
+    matvec_q3_k_dp4a: *mut c_void,
     matvec_q4_k_dp4a: *mut c_void,
     matvec_q6_k_dp4a: *mut c_void,
     rmsnorm_f32: *mut c_void,
@@ -248,6 +281,8 @@ struct CudaKernels {
     rope_f32: *mut c_void,
     kv_cache_append_q8: *mut c_void,
     attn_gqa_q8: *mut c_void,
+    attn_gqa_q8_prefill: *mut c_void,
+    attn_gqa_q8_fa2_hd128: *mut c_void,
     attn_gqa_q8_splitk: *mut c_void,
     attn_gqa_q8_reduce: *mut c_void,
     kv_score_attn_q8: *mut c_void,
@@ -255,6 +290,7 @@ struct CudaKernels {
     deltanet_conv1d_silu: *mut c_void,
     deltanet_l2norm_qk: *mut c_void,
     deltanet_recurrence: *mut c_void,
+    deltanet_recurrence_reg128: *mut c_void,
     dequant_f32_to_f16: *mut c_void,
     dequant_bf16_to_f16: *mut c_void,
     dequant_q4_0_to_f16: *mut c_void,
@@ -264,6 +300,8 @@ struct CudaKernels {
     dequant_q5_k_to_f16: *mut c_void,
     dequant_q6_k_to_f16: *mut c_void,
     gemm_f16_wmma_nt: *mut c_void,
+    gemm_f16_wmma_nt_64x128: *mut c_void,
+    gemm_f16_wmma_nt_128x128_db: *mut c_void,
 }
 
 #[cfg(target_os = "linux")]
@@ -295,8 +333,16 @@ struct CudaState {
     /// Reusable Split-K FlashDecoding scratch (partial_m, partial_l, partial_o).
     d_splitk: u64,
     d_splitk_cap: usize,
+    /// 8-byte device position buffer `[kv_pos: i32, rope_pos: i32]` for zero-recapture CUDA Graph decode.
+    d_pos: u64,
+    capturing_dev_pos: bool,
+    /// Activation quantization/conversion cache so shared projections (`wq/wk/wv`, `w_gate/w_up`)
+    /// convert `d_xb` to `BlockQ8_1` (decode) or `FP16` (prefill) ONCE instead of 2-3x per layer!
+    last_q8_src: std::cell::Cell<Option<(u64, usize)>>,
+    last_f16_src: std::cell::Cell<Option<(u64, usize, usize)>>,
     use_tc_gemm: bool,
     use_dp4a: bool,
+    use_cuda_graphs: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -385,6 +431,12 @@ impl CudaState {
         }
     }
 
+    #[inline]
+    fn invalidate_act_cache(&self) {
+        self.last_q8_src.set(None);
+        self.last_f16_src.set(None);
+    }
+
     fn launch(
         &self,
         func: *mut c_void,
@@ -393,6 +445,12 @@ impl CudaState {
         params: &mut [*mut c_void],
         name: &str,
     ) -> Result<()> {
+        if !matches!(
+            name,
+            "q8_1" | "matvec_dp4a" | "x_to_f16" | "dq_f32" | "dq_bf16" | "dq_quant" | "gemm_wmma"
+        ) {
+            self.invalidate_act_cache();
+        }
         // SAFETY: `func` is a valid CUfunction from our loaded PTX module; `params` matches its ABI.
         Self::check(
             unsafe {
@@ -471,7 +529,7 @@ impl CudaState {
         self.d_x_q8 = p_q8;
         self.d_x_q8_cap = cap_q8;
 
-        {
+        if self.last_q8_src.get() != Some((d_x, cols)) {
             let mut sx = d_x;
             let mut dst = d_x_q8;
             let mut c_i = cols as c_int;
@@ -481,9 +539,15 @@ impl CudaState {
                 (&mut c_i as *mut c_int).cast(),
             ];
             self.launch(self.k.quantize_x_q8_1, (n_q8_blocks as u32, 1, 1), (32, 1, 1), &mut params, "q8_1")?;
+            self.last_q8_src.set(Some((d_x, cols)));
+        }
+        if d_out == d_x {
+            self.last_q8_src.set(None);
         }
 
         let func = match dtype {
+            DType::Q8_0 => self.k.matvec_q8_0_dp4a,
+            DType::Q3K => self.k.matvec_q3_k_dp4a,
             DType::Q4K => self.k.matvec_q4_k_dp4a,
             DType::Q6K => self.k.matvec_q6_k_dp4a,
             _ => unreachable!(),
@@ -500,7 +564,7 @@ impl CudaState {
             (&mut r_i as *mut c_int).cast(),
             (&mut c_i as *mut c_int).cast(),
         ];
-        self.launch(func, ((rows as u32).div_ceil(8), 1, 1), (32, 8, 1), &mut params, "matvec_dp4a")
+        self.launch(func, ((rows as u32).div_ceil(4), 1, 1), (32, 4, 1), &mut params, "matvec_dp4a")
     }
 
     /// Strip-mined dequant-to-FP16 + WMMA Tensor Core GEMM for fast prefill (`batch >= 16`).
@@ -515,12 +579,12 @@ impl CudaState {
         d_out: u64,
         batch: usize,
     ) -> Result<()> {
-        const TC_W_F16_ELEMS: usize = 16 * 1024 * 1024; // 32 MiB reusable FP16 weight strip
+        const TC_W_F16_ELEMS: usize = 32 * 1024 * 1024; // 64 MiB reusable FP16 weight strip
         let Some(r_bytes) = Self::row_bytes_for(dtype, cols) else {
             return Err(ForgeError::Backend(format!("unsupported TC GEMM dtype/cols {dtype:?}/{cols}")));
         };
 
-        // 1. Convert X[batch, cols] FP32 -> FP16 once
+        // 1. Convert X[batch, cols] FP32 -> FP16 once (reused across wq/wk/wv and w_gate/w_up!)
         let x_elems = batch * cols;
         let x_bytes = x_elems * 2;
         let mut x_ptr = self.d_x_f16;
@@ -528,7 +592,7 @@ impl CudaState {
         let d_x_f16 = self.ensure_buf(&mut x_ptr, &mut x_cap, x_bytes)?;
         self.d_x_f16 = x_ptr;
         self.d_x_f16_cap = x_cap;
-        {
+        if self.last_f16_src.get() != Some((d_x, batch, cols)) {
             let mut src = d_x;
             let mut dst = d_x_f16;
             let mut n_i = x_elems as c_int;
@@ -539,14 +603,20 @@ impl CudaState {
             ];
             let grid_x = (x_elems as u32).div_ceil(256);
             self.launch(self.k.dequant_f32_to_f16, (grid_x, 1, 1), (256, 1, 1), &mut params, "x_to_f16")?;
+            self.last_f16_src.set(Some((d_x, batch, cols)));
+        }
+        if d_out == d_x {
+            self.last_f16_src.set(None);
         }
 
         // 2. Strip-mine rows into reusable 32 MiB FP16 weight buffer (zero-copy if already F16!)
+        let use_big_tile = batch > 32;
+        let tile_n = if use_big_tile { 128 } else { 64 };
         let max_rows = (TC_W_F16_ELEMS / cols.max(1)).max(1);
         let step_rows = if dtype == DType::F16 {
             rows
-        } else if max_rows >= 64 {
-            ((max_rows / 64) * 64).min(rows)
+        } else if max_rows >= tile_n {
+            ((max_rows / tile_n) * tile_n).min(rows)
         } else {
             max_rows.min(rows)
         };
@@ -562,6 +632,19 @@ impl CudaState {
             self.d_w_f16_cap = w_cap;
             buf
         };
+
+        // Pre-zero `d_out` once if any strip will use Split-K atomicAdd accumulation.
+        let need_splitk_zero = batch >= 64
+            && cols >= 4096
+            && ((step_rows as u32).div_ceil(128) * (batch as u32).div_ceil(128) < 48
+                || ((rows % step_rows.max(1)) as u32).div_ceil(128) * (batch as u32).div_ceil(128) < 48);
+        if need_splitk_zero {
+            // SAFETY: `d_out` holds `batch * rows` floats; `compute_stream` (flags=0) is stream-0 ordered.
+            Self::check(
+                unsafe { (self.api.cu_memset_d32)(d_out, 0, batch * rows) },
+                "cuMemsetD32(splitk_gemm)",
+            )?;
+        }
 
         let mut row_off = 0usize;
         while row_off < rows {
@@ -638,9 +721,36 @@ impl CudaState {
                 (&mut c_i as *mut c_int).cast(),
                 (&mut stride_i as *mut c_int).cast(),
             ];
-            let gx = (cur_rows as u32).div_ceil(64);
-            let gy = (batch as u32).div_ceil(32);
-            self.launch(self.k.gemm_f16_wmma_nt, (gx, gy, 1), (128, 1, 1), &mut p, "gemm_wmma")?;
+            if batch >= 64 {
+                let gx = (cur_rows as u32).div_ceil(128);
+                let gy = (batch as u32).div_ceil(128);
+                let split_k = if need_splitk_zero && gx * gy < 48 {
+                    64u32.div_ceil((gx * gy).max(1)).clamp(1, 8)
+                } else {
+                    1
+                };
+                self.launch(
+                    self.k.gemm_f16_wmma_nt_128x128_db,
+                    (gx, gy, split_k),
+                    (256, 1, 1),
+                    &mut p,
+                    "gemm_wmma",
+                )?;
+            } else if use_big_tile {
+                let gx = (cur_rows as u32).div_ceil(128);
+                let gy = (batch as u32).div_ceil(64);
+                self.launch(
+                    self.k.gemm_f16_wmma_nt_64x128,
+                    (gx, gy, 1),
+                    (256, 1, 1),
+                    &mut p,
+                    "gemm_wmma",
+                )?;
+            } else {
+                let gx = (cur_rows as u32).div_ceil(64);
+                let gy = (batch as u32).div_ceil(32);
+                self.launch(self.k.gemm_f16_wmma_nt, (gx, gy, 1), (128, 1, 1), &mut p, "gemm_wmma")?;
+            }
             row_off += cur_rows;
         }
         Ok(())
@@ -655,7 +765,7 @@ impl Drop for CudaState {
                 // SAFETY: Each `dptr` was allocated via `cuMemAlloc_v2` in this context.
                 let _ = unsafe { (self.api.cu_mem_free)(dptr) };
             }
-            for dptr in [self.d_x, self.d_out1, self.d_out2, self.d_x_f16, self.d_w_f16, self.d_x_q8, self.d_splitk] {
+            for dptr in [self.d_x, self.d_out1, self.d_out2, self.d_x_f16, self.d_w_f16, self.d_x_q8, self.d_splitk, self.d_pos] {
                 if dptr != 0 {
                     // SAFETY: Buffer allocated via `cuMemAlloc_v2`.
                     let _ = unsafe { (self.api.cu_mem_free)(dptr) };
@@ -791,6 +901,8 @@ impl CudaBackend {
             matvec_q5_k: get_fn("matvec_q5_k")?,
             matvec_q6_k: get_fn("matvec_q6_k")?,
             quantize_x_q8_1: get_fn("quantize_x_q8_1")?,
+            matvec_q8_0_dp4a: get_fn("matvec_q8_0_dp4a")?,
+            matvec_q3_k_dp4a: get_fn("matvec_q3_k_dp4a")?,
             matvec_q4_k_dp4a: get_fn("matvec_q4_k_dp4a")?,
             matvec_q6_k_dp4a: get_fn("matvec_q6_k_dp4a")?,
             rmsnorm_f32: get_fn("rmsnorm_f32")?,
@@ -803,6 +915,8 @@ impl CudaBackend {
             rope_f32: get_fn("rope_f32")?,
             kv_cache_append_q8: get_fn("kv_cache_append_q8")?,
             attn_gqa_q8: get_fn("attn_gqa_q8")?,
+            attn_gqa_q8_prefill: get_fn("attn_gqa_q8_prefill")?,
+            attn_gqa_q8_fa2_hd128: get_fn("attn_gqa_q8_fa2_hd128")?,
             attn_gqa_q8_splitk: get_fn("attn_gqa_q8_splitk")?,
             attn_gqa_q8_reduce: get_fn("attn_gqa_q8_reduce")?,
             kv_score_attn_q8: get_fn("kv_score_attn_q8")?,
@@ -810,6 +924,7 @@ impl CudaBackend {
             deltanet_conv1d_silu: get_fn("deltanet_conv1d_silu")?,
             deltanet_l2norm_qk: get_fn("deltanet_l2norm_qk")?,
             deltanet_recurrence: get_fn("deltanet_recurrence")?,
+            deltanet_recurrence_reg128: get_fn("deltanet_recurrence_reg128")?,
             dequant_f32_to_f16: get_fn("dequant_f32_to_f16")?,
             dequant_bf16_to_f16: get_fn("dequant_bf16_to_f16")?,
             dequant_q4_0_to_f16: get_fn("dequant_q4_0_to_f16")?,
@@ -819,6 +934,8 @@ impl CudaBackend {
             dequant_q5_k_to_f16: get_fn("dequant_q5_k_to_f16")?,
             dequant_q6_k_to_f16: get_fn("dequant_q6_k_to_f16")?,
             gemm_f16_wmma_nt: get_fn("gemm_f16_wmma_nt")?,
+            gemm_f16_wmma_nt_64x128: get_fn("gemm_f16_wmma_nt_64x128")?,
+            gemm_f16_wmma_nt_128x128_db: get_fn("gemm_f16_wmma_nt_128x128_db")?,
         };
 
         let use_tc_gemm = std::env::var("FORGE_DISABLE_TC_GEMM")
@@ -827,6 +944,14 @@ impl CudaBackend {
         let use_dp4a = std::env::var("FORGE_DISABLE_DP4A")
             .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
+        let use_cuda_graphs = api.graph.is_some()
+            && std::env::var("FORGE_DISABLE_CUDA_GRAPH")
+                .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+                .unwrap_or(true);
+
+        let mut d_pos = 0u64;
+        // SAFETY: Context is bound; allocates 8 bytes `[kv_pos: i32, rope_pos: i32]` for CUDA Graphs.
+        CudaState::check(unsafe { (api.cu_mem_alloc)(&mut d_pos, 8) }, "cuMemAlloc(d_pos)")?;
 
         let state = CudaState {
             api,
@@ -852,8 +977,13 @@ impl CudaBackend {
             d_x_q8_cap: 0,
             d_splitk: 0,
             d_splitk_cap: 0,
+            d_pos,
+            capturing_dev_pos: false,
+            last_q8_src: std::cell::Cell::new(None),
+            last_f16_src: std::cell::Cell::new(None),
             use_tc_gemm,
             use_dp4a,
+            use_cuda_graphs,
         };
 
         Ok(Self {
@@ -943,6 +1073,7 @@ impl GpuBackend for CudaBackend {
             return Ok(());
         }
         let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.invalidate_act_cache();
         st.bind_ctx()?;
         let bytes = std::mem::size_of_val(src);
         // SAFETY: `dst` holds at least `bytes`; synchronous HtoD is safe for any pageable `&[f32]`.
@@ -1020,6 +1151,7 @@ impl GpuBackend for CudaBackend {
             return Ok(());
         }
         let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.invalidate_act_cache();
         st.bind_ctx()?;
         let d = dst.offset_bytes(dst_off).0;
         let s = src.offset_bytes(src_off).0;
@@ -1157,7 +1289,11 @@ impl GpuBackend for CudaBackend {
         if st.use_tc_gemm && batch >= 16 && CudaState::row_bytes_for(dtype, cols).is_some() {
             return st.launch_tc_gemm(d_weight.0, dtype, rows, cols, x.0, out.0, batch);
         }
-        if st.use_dp4a && batch == 1 && matches!(dtype, DType::Q4K | DType::Q6K) && cols.is_multiple_of(256) {
+        if st.use_dp4a
+            && batch == 1
+            && ((dtype == DType::Q8_0 && cols.is_multiple_of(32))
+                || (matches!(dtype, DType::Q3K | DType::Q4K | DType::Q6K) && cols.is_multiple_of(256)))
+        {
             return st.launch_dp4a_decode(d_weight.0, dtype, rows, cols, x.0, out.0);
         }
         let Some(func) = st.kernel_for(dtype) else {
@@ -1330,7 +1466,8 @@ impl GpuBackend for CudaBackend {
         let mut ybf = p.yarn_beta_fast;
         let mut ybs = p.yarn_beta_slow;
         let mut ats = p.attn_temp_scale;
-        let mut params: [*mut c_void; 12] = [
+        let mut dev_rope_pos = if st.capturing_dev_pos { st.d_pos + 4 } else { 0u64 };
+        let mut params: [*mut c_void; 13] = [
             (&mut dv as *mut u64).cast(),
             (&mut nh as *mut c_int).cast(),
             (&mut hd as *mut c_int).cast(),
@@ -1343,6 +1480,7 @@ impl GpuBackend for CudaBackend {
             (&mut ybf as *mut f32).cast(),
             (&mut ybs as *mut f32).cast(),
             (&mut ats as *mut f32).cast(),
+            (&mut dev_rope_pos as *mut u64).cast(),
         ];
         let half = (p.rot_dim / 2).max(1) as u32;
         st.launch(
@@ -1384,7 +1522,8 @@ impl GpuBackend for CudaBackend {
             p.n_kv_heads as c_int,
             p.head_dim as c_int,
         );
-        let mut p_app: [*mut c_void; 9] = [
+        let mut dev_kv_pos = if st.capturing_dev_pos { st.d_pos } else { 0u64 };
+        let mut p_app: [*mut c_void; 10] = [
             (&mut dki as *mut u64).cast(),
             (&mut dvi as *mut u64).cast(),
             (&mut dkc as *mut u64).cast(),
@@ -1394,6 +1533,7 @@ impl GpuBackend for CudaBackend {
             (&mut sp as *mut c_int).cast(),
             (&mut nkvh as *mut c_int).cast(),
             (&mut hd as *mut c_int).cast(),
+            (&mut dev_kv_pos as *mut u64).cast(),
         ];
         st.launch(
             st.k.kv_cache_append_q8,
@@ -1406,7 +1546,12 @@ impl GpuBackend for CudaBackend {
         // 2. FlashDecoding Split-K for long-context decode (`batch == 1 && seq_len >= 512`)
         let seq_len = p.start_pos + 1;
         if p.batch == 1 && seq_len >= 512 {
-            let num_splits = seq_len.div_ceil(256).clamp(2, 16);
+            // Fixed 16 splits when graph-capturing so ONE graph serves all positions 512..max_seq!
+            let num_splits = if st.capturing_dev_pos {
+                16usize
+            } else {
+                seq_len.div_ceil(256).clamp(2, 16)
+            };
             let slots = p.n_heads * num_splits;
             let m_bytes = slots * 4;
             let l_bytes = slots * 4;
@@ -1430,7 +1575,8 @@ impl GpuBackend for CudaBackend {
                 seq_len as c_int,
                 num_splits as c_int,
             );
-            let mut p_split: [*mut c_void; 13] = [
+            let mut dev_kv_pos2 = dev_kv_pos;
+            let mut p_split: [*mut c_void; 14] = [
                 (&mut dq as *mut u64).cast(),
                 (&mut dkc2 as *mut u64).cast(),
                 (&mut dks2 as *mut u64).cast(),
@@ -1444,6 +1590,7 @@ impl GpuBackend for CudaBackend {
                 (&mut hd2 as *mut c_int).cast(),
                 (&mut sl as *mut c_int).cast(),
                 (&mut ns as *mut c_int).cast(),
+                (&mut dev_kv_pos2 as *mut u64).cast(),
             ];
             st.launch(
                 st.k.attn_gqa_q8_splitk,
@@ -1473,7 +1620,77 @@ impl GpuBackend for CudaBackend {
             );
         }
 
-        // 2b. Tiled FlashAttention over Hadamard-Q8_0 KV cache + optional sigmoid output gate
+        // 2b-fast. FlashAttention-2 Tensor Core GQA for prefill (`batch >= 16 && head_dim == 128`)
+        if p.batch >= 16 && p.head_dim == 128 && !st.capturing_dev_pos {
+            let (mut dq, mut dkc2, mut dks2, mut dvc2, mut dvs2) =
+                (q.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
+            let mut dqg = q_gate.map_or(0u64, |g| g.0);
+            let mut dout = out.0;
+            let (mut nh, mut nkvh2, mut sp2, mut batch_i) = (
+                p.n_heads as c_int,
+                p.n_kv_heads as c_int,
+                p.start_pos as c_int,
+                p.batch as c_int,
+            );
+            let mut p_fa2: [*mut c_void; 11] = [
+                (&mut dq as *mut u64).cast(),
+                (&mut dkc2 as *mut u64).cast(),
+                (&mut dks2 as *mut u64).cast(),
+                (&mut dvc2 as *mut u64).cast(),
+                (&mut dvs2 as *mut u64).cast(),
+                (&mut dqg as *mut u64).cast(),
+                (&mut dout as *mut u64).cast(),
+                (&mut nh as *mut c_int).cast(),
+                (&mut nkvh2 as *mut c_int).cast(),
+                (&mut sp2 as *mut c_int).cast(),
+                (&mut batch_i as *mut c_int).cast(),
+            ];
+            return st.launch(
+                st.k.attn_gqa_q8_fa2_hd128,
+                (p.n_heads as u32, (p.batch as u32).div_ceil(64), 1),
+                (128, 1, 1),
+                &mut p_fa2,
+                "attn_fa2_hd128",
+            );
+        }
+
+        // 2b-tiled. Multi-query tiled Hadamard-Q8 prefill attention (`batch >= 8`, e.g. Qwen3.5 hd=256)
+        if p.batch >= 8 && p.head_dim <= 256 && p.head_dim.is_multiple_of(4) && !st.capturing_dev_pos {
+            let (mut dq, mut dkc2, mut dks2, mut dvc2, mut dvs2) =
+                (q.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
+            let mut dqg = q_gate.map_or(0u64, |g| g.0);
+            let mut dout = out.0;
+            let (mut nh, mut nkvh2, mut hd2, mut sp2, mut batch_i) = (
+                p.n_heads as c_int,
+                p.n_kv_heads as c_int,
+                p.head_dim as c_int,
+                p.start_pos as c_int,
+                p.batch as c_int,
+            );
+            let mut p_pre: [*mut c_void; 12] = [
+                (&mut dq as *mut u64).cast(),
+                (&mut dkc2 as *mut u64).cast(),
+                (&mut dks2 as *mut u64).cast(),
+                (&mut dvc2 as *mut u64).cast(),
+                (&mut dvs2 as *mut u64).cast(),
+                (&mut dqg as *mut u64).cast(),
+                (&mut dout as *mut u64).cast(),
+                (&mut nh as *mut c_int).cast(),
+                (&mut nkvh2 as *mut c_int).cast(),
+                (&mut hd2 as *mut c_int).cast(),
+                (&mut sp2 as *mut c_int).cast(),
+                (&mut batch_i as *mut c_int).cast(),
+            ];
+            return st.launch(
+                st.k.attn_gqa_q8_prefill,
+                (p.n_heads as u32, (p.batch as u32).div_ceil(8), 1),
+                (32, 8, 1),
+                &mut p_pre,
+                "attn_prefill",
+            );
+        }
+
+        // 2c. Tiled FlashAttention over Hadamard-Q8_0 KV cache + optional sigmoid output gate
         let (mut dq, mut dkc2, mut dks2, mut dvc2, mut dvs2) =
             (q.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
         let mut dqg = q_gate.map_or(0u64, |g| g.0);
@@ -1484,7 +1701,8 @@ impl GpuBackend for CudaBackend {
             p.head_dim as c_int,
             p.start_pos as c_int,
         );
-        let mut p_attn: [*mut c_void; 11] = [
+        let mut dev_kv_pos3 = dev_kv_pos;
+        let mut p_attn: [*mut c_void; 12] = [
             (&mut dq as *mut u64).cast(),
             (&mut dkc2 as *mut u64).cast(),
             (&mut dks2 as *mut u64).cast(),
@@ -1496,6 +1714,7 @@ impl GpuBackend for CudaBackend {
             (&mut nkvh2 as *mut c_int).cast(),
             (&mut hd2 as *mut c_int).cast(),
             (&mut sp2 as *mut c_int).cast(),
+            (&mut dev_kv_pos3 as *mut u64).cast(),
         ];
         st.launch(
             st.k.attn_gqa_q8,
@@ -1674,32 +1893,162 @@ impl GpuBackend for CudaBackend {
             p.batch as c_int,
         );
         let mut eps2 = p.eps;
-        let mut p3: [*mut c_void; 17] = [
-            (&mut dco3 as *mut u64).cast(),
-            (&mut dz3 as *mut u64).cast(),
-            (&mut dbeta3 as *mut u64).cast(),
-            (&mut dalpha3 as *mut u64).cast(),
-            (&mut da as *mut u64).cast(),
-            (&mut ddt as *mut u64).cast(),
-            (&mut dsn as *mut u64).cast(),
-            (&mut dst as *mut u64).cast(),
-            (&mut dout as *mut u64).cast(),
-            (&mut qkvd3 as *mut c_int).cast(),
-            (&mut zstr3 as *mut c_int).cast(),
-            (&mut bastr3 as *mut c_int).cast(),
-            (&mut nkh2 as *mut c_int).cast(),
-            (&mut nvh as *mut c_int).cast(),
-            (&mut ds2 as *mut c_int).cast(),
-            (&mut batch3 as *mut c_int).cast(),
-            (&mut eps2 as *mut f32).cast(),
-        ];
-        st.launch(
-            st.k.deltanet_recurrence,
-            (p.n_v_heads as u32, 1, 1),
-            (p.d_state as u32, 1, 1),
-            &mut p3,
-            "deltanet_recurrence",
+        if p.d_state == 128 {
+            let mut p3_reg: [*mut c_void; 16] = [
+                (&mut dco3 as *mut u64).cast(),
+                (&mut dz3 as *mut u64).cast(),
+                (&mut dbeta3 as *mut u64).cast(),
+                (&mut dalpha3 as *mut u64).cast(),
+                (&mut da as *mut u64).cast(),
+                (&mut ddt as *mut u64).cast(),
+                (&mut dsn as *mut u64).cast(),
+                (&mut dst as *mut u64).cast(),
+                (&mut dout as *mut u64).cast(),
+                (&mut qkvd3 as *mut c_int).cast(),
+                (&mut zstr3 as *mut c_int).cast(),
+                (&mut bastr3 as *mut c_int).cast(),
+                (&mut nkh2 as *mut c_int).cast(),
+                (&mut nvh as *mut c_int).cast(),
+                (&mut batch3 as *mut c_int).cast(),
+                (&mut eps2 as *mut f32).cast(),
+            ];
+            st.launch(
+                st.k.deltanet_recurrence_reg128,
+                (p.n_v_heads as u32, 1, 1),
+                (128, 4, 1),
+                &mut p3_reg,
+                "deltanet_recurrence_reg128",
+            )
+        } else {
+            let mut p3: [*mut c_void; 17] = [
+                (&mut dco3 as *mut u64).cast(),
+                (&mut dz3 as *mut u64).cast(),
+                (&mut dbeta3 as *mut u64).cast(),
+                (&mut dalpha3 as *mut u64).cast(),
+                (&mut da as *mut u64).cast(),
+                (&mut ddt as *mut u64).cast(),
+                (&mut dsn as *mut u64).cast(),
+                (&mut dst as *mut u64).cast(),
+                (&mut dout as *mut u64).cast(),
+                (&mut qkvd3 as *mut c_int).cast(),
+                (&mut zstr3 as *mut c_int).cast(),
+                (&mut bastr3 as *mut c_int).cast(),
+                (&mut nkh2 as *mut c_int).cast(),
+                (&mut nvh as *mut c_int).cast(),
+                (&mut ds2 as *mut c_int).cast(),
+                (&mut batch3 as *mut c_int).cast(),
+                (&mut eps2 as *mut f32).cast(),
+            ];
+            st.launch(
+                st.k.deltanet_recurrence,
+                (p.n_v_heads as u32, 1, 1),
+                (p.d_state as u32, 1, 1),
+                &mut p3,
+                "deltanet_recurrence",
+            )
+        }
+    }
+
+    fn supports_cuda_graphs(&self) -> bool {
+        self.state.lock().map(|st| st.use_cuda_graphs).unwrap_or(false)
+    }
+
+    fn graph_prepare_scratch(&self, max_cols: usize, n_heads: usize, head_dim: usize) -> Result<()> {
+        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        // Pre-allocate `d_x_q8` and `d_splitk` BEFORE graph capture (cuMemAlloc is illegal during capture!).
+        let q8_bytes = max_cols.div_ceil(32) * 40;
+        let mut p_q8 = st.d_x_q8;
+        let mut cap_q8 = st.d_x_q8_cap;
+        st.ensure_buf(&mut p_q8, &mut cap_q8, q8_bytes)?;
+        st.d_x_q8 = p_q8;
+        st.d_x_q8_cap = cap_q8;
+
+        let slots = n_heads * 16;
+        let sk_bytes = slots * (4 + 4 + head_dim * 4);
+        let mut p_sk = st.d_splitk;
+        let mut cap_sk = st.d_splitk_cap;
+        st.ensure_buf(&mut p_sk, &mut cap_sk, sk_bytes)?;
+        st.d_splitk = p_sk;
+        st.d_splitk_cap = cap_sk;
+        Ok(())
+    }
+
+    fn graph_set_dev_pos(&self, kv_pos: usize, rope_pos: usize) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let pos_pair: [c_int; 2] = [kv_pos as c_int, rope_pos as c_int];
+        // SAFETY: `st.d_pos` is an 8-byte device buffer; `pos_pair` is 8 bytes; synchronous HtoD completes before return.
+        CudaState::check(
+            unsafe { (st.api.cu_memcpy_htod)(st.d_pos, pos_pair.as_ptr().cast(), 8) },
+            "cuMemcpyHtoD(d_pos)",
         )
+    }
+
+    fn graph_begin_capture(&self) -> Result<()> {
+        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        let Some(ref gapi) = st.api.graph else {
+            return Err(ForgeError::Backend("CUDA graph API unavailable".into()));
+        };
+        st.invalidate_act_cache();
+        st.bind_ctx()?;
+        // SAFETY: `compute_stream` is valid and idle/ready for relaxed graph capture.
+        CudaState::check(
+            unsafe { (gapi.begin_capture)(st.compute_stream, driver_ffi::CU_STREAM_CAPTURE_MODE_RELAXED) },
+            "cuStreamBeginCapture_v2",
+        )?;
+        st.capturing_dev_pos = true;
+        Ok(())
+    }
+
+    fn graph_end_capture(&self) -> Result<GpuGraph> {
+        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.capturing_dev_pos = false;
+        st.invalidate_act_cache();
+        let Some(ref gapi) = st.api.graph else {
+            return Err(ForgeError::Backend("CUDA graph API unavailable".into()));
+        };
+        st.bind_ctx()?;
+        let mut raw_graph: *mut c_void = ptr::null_mut();
+        // SAFETY: Ends the active capture on `compute_stream`.
+        CudaState::check(
+            unsafe { (gapi.end_capture)(st.compute_stream, &mut raw_graph) },
+            "cuStreamEndCapture",
+        )?;
+        let mut exec: *mut c_void = ptr::null_mut();
+        // SAFETY: Instantiates `raw_graph` into an executable CUDA graph, then destroys the template graph.
+        let inst_res = unsafe { (gapi.instantiate)(&mut exec, raw_graph, 0) };
+        let _ = unsafe { (gapi.destroy)(raw_graph) };
+        CudaState::check(inst_res, "cuGraphInstantiateWithFlags")?;
+        Ok(GpuGraph(exec as usize as u64))
+    }
+
+    fn graph_launch(&self, graph: GpuGraph) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.invalidate_act_cache();
+        let Some(ref gapi) = st.api.graph else {
+            return Err(ForgeError::Backend("CUDA graph API unavailable".into()));
+        };
+        st.bind_ctx()?;
+        // SAFETY: `graph.0` is a live `CUgraphExec` instantiated in this context.
+        CudaState::check(
+            unsafe { (gapi.launch)(graph.0 as usize as *mut c_void, st.compute_stream) },
+            "cuGraphLaunch",
+        )
+    }
+
+    fn graph_destroy(&self, graph: GpuGraph) -> Result<()> {
+        if graph.0 == 0 {
+            return Ok(());
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        let Some(ref gapi) = st.api.graph else {
+            return Ok(());
+        };
+        st.bind_ctx()?;
+        // SAFETY: `graph.0` is a live `CUgraphExec` owned by caller.
+        let _ = unsafe { (gapi.exec_destroy)(graph.0 as usize as *mut c_void) };
+        Ok(())
     }
 }
 

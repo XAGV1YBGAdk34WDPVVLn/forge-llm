@@ -19,6 +19,7 @@ venv/
 *.part
 /data/
 /models/
+/benchmarks/
 fixtures/perf_ledger.db
 
 # Environment & secrets
