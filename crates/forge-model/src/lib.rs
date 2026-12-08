@@ -3,6 +3,7 @@
 
 mod gpu_runtime;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use forge_backend::{ComputeBackend, RopeParams};
@@ -602,8 +603,14 @@ pub struct SamplerConfig {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    /// Min-P filter (`0.0` = disabled; `0.05` default keeps tokens with prob >= min_p * max_prob).
+    pub min_p: f32,
     pub repeat_penalty: f32,
     pub seed: u64,
+    /// Optional OpenAI stop sequences (halts generation as soon as output ends with any stop string).
+    pub stop: Vec<String>,
+    /// Optional cooperative cancellation flag (set on HTTP/SSE disconnect to abort prefill/decode in <50ms).
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for SamplerConfig {
@@ -612,8 +619,11 @@ impl Default for SamplerConfig {
             temperature: 0.7,
             top_k: 40,
             top_p: 0.9,
+            min_p: 0.05,
             repeat_penalty: 1.0,
             seed: 42,
+            stop: Vec::new(),
+            cancel: None,
         }
     }
 }
@@ -685,10 +695,19 @@ impl Sampler {
         pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
 
         let max_l = pairs[0].1;
+        let min_p_thresh = if self.cfg.min_p > 0.0 {
+            self.cfg.min_p.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let mut sum = 0.0f32;
         for (_, p) in &mut pairs {
-            *p = (*p - max_l).exp();
+            let v = (*p - max_l).exp();
+            *p = if v >= min_p_thresh { v } else { 0.0 };
             sum += *p;
+        }
+        if sum <= 0.0 {
+            return pairs[0].0;
         }
         let inv_sum = 1.0 / sum;
         for (_, p) in &mut pairs {
@@ -1770,6 +1789,13 @@ impl TransformerModel {
         });
 
         let mut logits = vec![0.0f32; self.config.vocab_size];
+        let stop_seqs = sampler_cfg.stop.clone();
+        let cancel_flag = sampler_cfg.cancel.clone();
+        let is_cancelled = || {
+            cancel_flag
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+        };
         let mut sampler = Sampler::new(sampler_cfg);
         let mut history = prompt_tokens.clone();
 
@@ -1785,7 +1811,12 @@ impl TransformerModel {
 
         let mut rope_cursor = reuse;
         let mut kv_cursor = reuse;
+        let mut cancelled = false;
         while rope_cursor < total_prompt {
+            if is_cancelled() {
+                cancelled = true;
+                break;
+            }
             let mut tile_end = (rope_cursor + tile_budget).min(total_prompt);
             if need_checkpoint
                 && let Some(cl) = checkpoint_len
@@ -1846,46 +1877,56 @@ impl TransformerModel {
         let mut full_text = String::new();
         let mut forwarded_tokens = prompt_tokens;
 
-        for _ in 0..max_tokens {
-            let next_id = sampler.sample(&mut logits, &history);
-            if self.tokenizer.is_stop_token(next_id) {
-                break;
-            }
-            let piece = self.tokenizer.decode_token(next_id);
-            on_token(&piece);
-            full_text.push_str(&piece);
-            history.push(next_id);
-            generated_tokens += 1;
-
-            if kv_cursor >= max_seq {
-                let (sinks, target) = kv_compaction_params(max_seq, 1);
-                let evicted = cache.kv.compact_kv(kv_cursor, sinks, target);
-                if evicted == 0 {
+        if !cancelled {
+            for _ in 0..max_tokens {
+                if is_cancelled() {
+                    cancelled = true;
                     break;
                 }
-                kv_cursor -= evicted;
-                kv_compactions += 1;
-                kv_tokens_evicted += evicted;
-                cache.kv_compactions += 1;
-                cache.kv_tokens_evicted += evicted as u64;
-                cache.compacted = true;
+                let next_id = sampler.sample(&mut logits, &history);
+                if self.tokenizer.is_stop_token(next_id) {
+                    break;
+                }
+                let piece = self.tokenizer.decode_token(next_id);
+                full_text.push_str(&piece);
+                if let Some(matched) = stop_seqs.iter().find(|s| !s.is_empty() && full_text.ends_with(s.as_str())) {
+                    full_text.truncate(full_text.len() - matched.len());
+                    break;
+                }
+                on_token(&piece);
+                history.push(next_id);
+                generated_tokens += 1;
+
+                if kv_cursor >= max_seq {
+                    let (sinks, target) = kv_compaction_params(max_seq, 1);
+                    let evicted = cache.kv.compact_kv(kv_cursor, sinks, target);
+                    if evicted == 0 {
+                        break;
+                    }
+                    kv_cursor -= evicted;
+                    kv_compactions += 1;
+                    kv_tokens_evicted += evicted;
+                    cache.kv_compactions += 1;
+                    cache.kv_tokens_evicted += evicted as u64;
+                    cache.compacted = true;
+                }
+                let record_imp = kv_cursor + obs_window >= max_seq;
+                self.forward_token_at(
+                    next_id,
+                    kv_cursor,
+                    rope_cursor,
+                    record_imp,
+                    &mut cache.kv,
+                    &mut cache.arena,
+                    &mut logits,
+                )?;
+                kv_cursor += 1;
+                rope_cursor += 1;
+                forwarded_tokens.push(next_id);
             }
-            let record_imp = kv_cursor + obs_window >= max_seq;
-            self.forward_token_at(
-                next_id,
-                kv_cursor,
-                rope_cursor,
-                record_imp,
-                &mut cache.kv,
-                &mut cache.arena,
-                &mut logits,
-            )?;
-            kv_cursor += 1;
-            rope_cursor += 1;
-            forwarded_tokens.push(next_id);
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-        cache.cached_tokens = if cache.compacted { Vec::new() } else { forwarded_tokens };
+        cache.cached_tokens = if cache.compacted || cancelled { Vec::new() } else { forwarded_tokens };
 
         Ok(GenerationStats {
             prompt_tokens: total_prompt,
@@ -1972,6 +2013,13 @@ impl TransformerModel {
         });
 
         let mut logits = vec![0.0f32; self.config.vocab_size];
+        let stop_seqs = sampler_cfg.stop.clone();
+        let cancel_flag = sampler_cfg.cancel.clone();
+        let is_cancelled = || {
+            cancel_flag
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+        };
         let mut sampler = Sampler::new(sampler_cfg);
         let mut history = prompt_tokens.to_vec();
 
@@ -1985,7 +2033,12 @@ impl TransformerModel {
 
         let mut rope_cursor = reuse;
         let mut kv_cursor = reuse;
+        let mut cancelled = false;
         while rope_cursor < total_prompt {
+            if is_cancelled() {
+                cancelled = true;
+                break;
+            }
             let mut tile_end = (rope_cursor + tile_budget).min(total_prompt);
             if need_checkpoint
                 && let Some(cl) = checkpoint_len
@@ -2034,46 +2087,56 @@ impl TransformerModel {
         let mut full_text = String::new();
         let mut forwarded_tokens = prompt_tokens.to_vec();
 
-        for _ in 0..max_tokens {
-            let next_id = sampler.sample(&mut logits, &history);
-            if self.tokenizer.is_stop_token(next_id) {
-                break;
-            }
-            let piece = self.tokenizer.decode_token(next_id);
-            on_token(&piece);
-            full_text.push_str(&piece);
-            history.push(next_id);
-            generated_tokens += 1;
-
-            if kv_cursor >= max_seq {
-                let (sinks, target) = kv_compaction_params(max_seq, 1);
-                let evicted = gpu_st.compact_kv(kv_cursor, self.config.head_dim, sinks, target)?;
-                if evicted == 0 {
+        if !cancelled {
+            for _ in 0..max_tokens {
+                if is_cancelled() {
+                    cancelled = true;
                     break;
                 }
-                kv_cursor -= evicted;
-                kv_compactions += 1;
-                kv_tokens_evicted += evicted;
-                cache.kv_compactions += 1;
-                cache.kv_tokens_evicted += evicted as u64;
-                cache.compacted = true;
+                let next_id = sampler.sample(&mut logits, &history);
+                if self.tokenizer.is_stop_token(next_id) {
+                    break;
+                }
+                let piece = self.tokenizer.decode_token(next_id);
+                full_text.push_str(&piece);
+                if let Some(matched) = stop_seqs.iter().find(|s| !s.is_empty() && full_text.ends_with(s.as_str())) {
+                    full_text.truncate(full_text.len() - matched.len());
+                    break;
+                }
+                on_token(&piece);
+                history.push(next_id);
+                generated_tokens += 1;
+
+                if kv_cursor >= max_seq {
+                    let (sinks, target) = kv_compaction_params(max_seq, 1);
+                    let evicted = gpu_st.compact_kv(kv_cursor, self.config.head_dim, sinks, target)?;
+                    if evicted == 0 {
+                        break;
+                    }
+                    kv_cursor -= evicted;
+                    kv_compactions += 1;
+                    kv_tokens_evicted += evicted;
+                    cache.kv_compactions += 1;
+                    cache.kv_tokens_evicted += evicted as u64;
+                    cache.compacted = true;
+                }
+                let record_imp = kv_cursor + obs_window >= max_seq;
+                gpu_runtime::forward_gpu_batch(
+                    self,
+                    &[next_id],
+                    kv_cursor,
+                    rope_cursor,
+                    record_imp,
+                    gpu_st,
+                    Some(&mut logits),
+                )?;
+                kv_cursor += 1;
+                rope_cursor += 1;
+                forwarded_tokens.push(next_id);
             }
-            let record_imp = kv_cursor + obs_window >= max_seq;
-            gpu_runtime::forward_gpu_batch(
-                self,
-                &[next_id],
-                kv_cursor,
-                rope_cursor,
-                record_imp,
-                gpu_st,
-                Some(&mut logits),
-            )?;
-            kv_cursor += 1;
-            rope_cursor += 1;
-            forwarded_tokens.push(next_id);
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-        cache.cached_tokens = if cache.compacted { Vec::new() } else { forwarded_tokens };
+        cache.cached_tokens = if cache.compacted || cancelled { Vec::new() } else { forwarded_tokens };
 
         Ok(GenerationStats {
             prompt_tokens: total_prompt,

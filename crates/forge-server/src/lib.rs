@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -125,6 +125,22 @@ impl ChatMessage {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StopSeq {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StopSeq {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct OpenAiChatReq {
     model: String,
     messages: Vec<ChatMessage>,
@@ -138,6 +154,12 @@ struct OpenAiChatReq {
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stop: Option<StopSeq>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -597,12 +619,39 @@ async fn openai_models(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     }
 }
 
+fn classify_vram_fit(state: &AppState, model_size_bytes: u64) -> (&'static str, &'static str, u64) {
+    let Some((_, total_vram)) = state.backend.as_gpu().and_then(|g| g.vram_info().ok()) else {
+        return ("cpu", "CPU", 0);
+    };
+    // Account for WSL2/WDDM reserve (2560 MiB) or native Linux reserve (640 MiB) + ~1.5 GiB KV/scratch headroom
+    let reserve_mb: u64 = if std::path::Path::new("/dev/dxg").exists() { 2560 } else { 640 };
+    let overhead_bytes = (reserve_mb + 1600) * 1024 * 1024;
+    let usable_vram = (total_vram as u64).saturating_sub(overhead_bytes);
+    if model_size_bytes <= usable_vram {
+        ("full_gpu", "100% GPU", usable_vram)
+    } else {
+        ("hybrid", "Hybrid (GPU+RAM — slower)", usable_vram)
+    }
+}
+
 async fn ollama_tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.hub.list() {
         Ok(models) => {
             let data: Vec<_> = models
                 .into_iter()
-                .map(|m| serde_json::json!({"name": m.name, "model": m.name, "size": m.size_bytes, "digest": m.sha256}))
+                .map(|m| {
+                    let (vram_fit, vram_fit_label, usable_vram_bytes) =
+                        classify_vram_fit(&state, m.size_bytes);
+                    serde_json::json!({
+                        "name": m.name,
+                        "model": m.name,
+                        "size": m.size_bytes,
+                        "digest": m.sha256,
+                        "vram_fit": vram_fit,
+                        "vram_fit_label": vram_fit_label,
+                        "usable_vram_bytes": usable_vram_bytes
+                    })
+                })
                 .collect();
             (StatusCode::OK, Json(serde_json::json!({"models": data}))).into_response()
         }
@@ -785,6 +834,9 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     let max_tokens = req.max_tokens.unwrap_or(512);
     let temp = req.temperature.unwrap_or(0.7);
     let top_p = req.top_p.unwrap_or(0.9);
+    let min_p = req.min_p.unwrap_or(0.05);
+    let seed = req.seed.unwrap_or(42);
+    let stop = req.stop.map(StopSeq::into_vec).unwrap_or_default();
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let tools_owned = req.tools.clone();
     let allowed_tools = tool_names_from_defs(req.tools.as_deref());
@@ -828,13 +880,22 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 .tokenizer
                 .system_checkpoint_prefix(&turns, tools_owned.as_deref())
                 .filter(|ckpt| prompt.starts_with(ckpt));
+            let cancel = Arc::new(AtomicBool::new(false));
             let cfg = SamplerConfig {
                 temperature: temp,
                 top_p,
+                min_p,
+                seed,
+                stop,
+                cancel: Some(Arc::clone(&cancel)),
                 ..Default::default()
             };
             let mut full_out = String::new();
+            let mut suppress_tool_markup = false;
+            let mut in_think = false;
             let tx_pf = tx.clone();
+            let cancel_pf = Arc::clone(&cancel);
+            let cancel_tok = Arc::clone(&cancel);
             let model_name_pf = model_name.clone();
             let gen_res = match cache_arc.lock() {
                 Ok(mut cache) => model.generate_with_cache(
@@ -844,6 +905,10 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                     cfg,
                     &mut cache,
                     |done, total, tok_s| {
+                        if tx_pf.is_closed() {
+                            cancel_pf.store(true, Ordering::Relaxed);
+                            return;
+                        }
                         let pf_evt = serde_json::json!({
                             "id": "chatcmpl-forge",
                             "object": "chat.completion.chunk",
@@ -861,22 +926,58 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                                 "tok_s": (tok_s * 10.0).round() / 10.0
                             }
                         });
-                        let _ = tx_pf.blocking_send(Ok(Event::default().data(pf_evt.to_string())));
+                        if tx_pf.blocking_send(Ok(Event::default().data(pf_evt.to_string()))).is_err() {
+                            cancel_pf.store(true, Ordering::Relaxed);
+                        }
                     },
                     |piece| {
+                        if tx.is_closed() {
+                            cancel_tok.store(true, Ordering::Relaxed);
+                            return;
+                        }
                         full_out.push_str(piece);
-                        let chunk = serde_json::json!({
-                            "id": "chatcmpl-forge",
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{
-                                "index": 0,
-                                "delta": {"content": piece},
-                                "finish_reason": null
-                            }]
-                        });
-                        let _ = tx.blocking_send(Ok(Event::default().data(chunk.to_string())));
+                        if piece.contains("<think>") || piece.contains("[THINK]") {
+                            in_think = true;
+                        }
+                        if piece.contains("</think>") || piece.contains("[/THINK]") {
+                            in_think = false;
+                        }
+                        let mut emit: &str = piece;
+                        if has_tools && !in_think {
+                            if suppress_tool_markup {
+                                emit = "";
+                            } else {
+                                for marker in [
+                                    "[TOOL_CALLS]",
+                                    "<tool_call>",
+                                    "<|python_tag|>",
+                                    "<｜tool▁calls▁begin｜>",
+                                    "<｜tool▁call▁begin｜>",
+                                ] {
+                                    if let Some(pos) = piece.find(marker) {
+                                        suppress_tool_markup = true;
+                                        emit = &piece[..pos];
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !emit.is_empty() {
+                            let chunk = serde_json::json!({
+                                "id": "chatcmpl-forge",
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": emit},
+                                    "finish_reason": null
+                                }]
+                            });
+                            if tx.blocking_send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                                cancel_tok.store(true, Ordering::Relaxed);
+                            }
+                        }
                     },
                 ),
                 Err(_) => Err(forge_core::ForgeError::Backend("session cache lock poisoned".into())),
@@ -1007,6 +1108,9 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
         let cfg = SamplerConfig {
             temperature: temp,
             top_p,
+            min_p,
+            seed,
+            stop,
             ..Default::default()
         };
         let mut cache = cache_arc.lock().map_err(|e| e.to_string())?;

@@ -231,8 +231,13 @@ struct CudaKernels {
     matvec_f16: *mut c_void,
     matvec_q8_0: *mut c_void,
     matvec_q4_0: *mut c_void,
+    matvec_q3_k: *mut c_void,
     matvec_q4_k: *mut c_void,
+    matvec_q5_k: *mut c_void,
     matvec_q6_k: *mut c_void,
+    quantize_x_q8_1: *mut c_void,
+    matvec_q4_k_dp4a: *mut c_void,
+    matvec_q6_k_dp4a: *mut c_void,
     rmsnorm_f32: *mut c_void,
     qk_norm_inplace: *mut c_void,
     add_inplace_f32: *mut c_void,
@@ -243,6 +248,8 @@ struct CudaKernels {
     rope_f32: *mut c_void,
     kv_cache_append_q8: *mut c_void,
     attn_gqa_q8: *mut c_void,
+    attn_gqa_q8_splitk: *mut c_void,
+    attn_gqa_q8_reduce: *mut c_void,
     kv_score_attn_q8: *mut c_void,
     kv_compact_gather_q8: *mut c_void,
     deltanet_conv1d_silu: *mut c_void,
@@ -252,7 +259,9 @@ struct CudaKernels {
     dequant_bf16_to_f16: *mut c_void,
     dequant_q4_0_to_f16: *mut c_void,
     dequant_q8_0_to_f16: *mut c_void,
+    dequant_q3_k_to_f16: *mut c_void,
     dequant_q4_k_to_f16: *mut c_void,
+    dequant_q5_k_to_f16: *mut c_void,
     dequant_q6_k_to_f16: *mut c_void,
     gemm_f16_wmma_nt: *mut c_void,
 }
@@ -280,7 +289,14 @@ struct CudaState {
     d_x_f16_cap: usize,
     d_w_f16: u64,
     d_w_f16_cap: usize,
+    /// Reusable BlockQ8_1 activation scratch for hardware `__dp4a` Q4_K / Q6_K decode.
+    d_x_q8: u64,
+    d_x_q8_cap: usize,
+    /// Reusable Split-K FlashDecoding scratch (partial_m, partial_l, partial_o).
+    d_splitk: u64,
+    d_splitk_cap: usize,
     use_tc_gemm: bool,
+    use_dp4a: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -361,7 +377,9 @@ impl CudaState {
             DType::F16 => Some(self.k.matvec_f16),
             DType::Q8_0 => Some(self.k.matvec_q8_0),
             DType::Q4_0 => Some(self.k.matvec_q4_0),
+            DType::Q3K => Some(self.k.matvec_q3_k),
             DType::Q4K => Some(self.k.matvec_q4_k),
+            DType::Q5K => Some(self.k.matvec_q5_k),
             DType::Q6K => Some(self.k.matvec_q6_k),
             _ => None,
         }
@@ -427,10 +445,62 @@ impl CudaState {
             DType::F16 | DType::BF16 => Some(cols * 2),
             DType::Q4_0 if cols.is_multiple_of(32) => Some((cols / 32) * 18),
             DType::Q8_0 if cols.is_multiple_of(32) => Some((cols / 32) * 34),
+            DType::Q3K if cols.is_multiple_of(256) => Some((cols / 256) * 110),
             DType::Q4K if cols.is_multiple_of(256) => Some((cols / 256) * 144),
+            DType::Q5K if cols.is_multiple_of(256) => Some((cols / 256) * 176),
             DType::Q6K if cols.is_multiple_of(256) => Some((cols / 256) * 210),
             _ => None,
         }
+    }
+
+    /// Single-token hardware `__dp4a` INT8 decode for Q4_K & Q6_K (`batch == 1`, `cols % 256 == 0`).
+    fn launch_dp4a_decode(
+        &mut self,
+        d_weight: u64,
+        dtype: DType,
+        rows: usize,
+        cols: usize,
+        d_x: u64,
+        d_out: u64,
+    ) -> Result<()> {
+        let n_q8_blocks = cols / 32;
+        let q8_bytes = n_q8_blocks * 40; // sizeof(BlockQ8_1) = 40
+        let mut p_q8 = self.d_x_q8;
+        let mut cap_q8 = self.d_x_q8_cap;
+        let d_x_q8 = self.ensure_buf(&mut p_q8, &mut cap_q8, q8_bytes)?;
+        self.d_x_q8 = p_q8;
+        self.d_x_q8_cap = cap_q8;
+
+        {
+            let mut sx = d_x;
+            let mut dst = d_x_q8;
+            let mut c_i = cols as c_int;
+            let mut params: [*mut c_void; 3] = [
+                (&mut sx as *mut u64).cast(),
+                (&mut dst as *mut u64).cast(),
+                (&mut c_i as *mut c_int).cast(),
+            ];
+            self.launch(self.k.quantize_x_q8_1, (n_q8_blocks as u32, 1, 1), (32, 1, 1), &mut params, "q8_1")?;
+        }
+
+        let func = match dtype {
+            DType::Q4K => self.k.matvec_q4_k_dp4a,
+            DType::Q6K => self.k.matvec_q6_k_dp4a,
+            _ => unreachable!(),
+        };
+        let mut dw = d_weight;
+        let mut dx = d_x_q8;
+        let mut dout = d_out;
+        let mut r_i = rows as c_int;
+        let mut c_i = cols as c_int;
+        let mut params: [*mut c_void; 5] = [
+            (&mut dw as *mut u64).cast(),
+            (&mut dx as *mut u64).cast(),
+            (&mut dout as *mut u64).cast(),
+            (&mut r_i as *mut c_int).cast(),
+            (&mut c_i as *mut c_int).cast(),
+        ];
+        self.launch(func, ((rows as u32).div_ceil(8), 1, 1), (32, 8, 1), &mut params, "matvec_dp4a")
     }
 
     /// Strip-mined dequant-to-FP16 + WMMA Tensor Core GEMM for fast prefill (`batch >= 16`).
@@ -525,11 +595,13 @@ impl CudaState {
                     self.launch(self.k.dequant_bf16_to_f16, ((n as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut p, "dq_bf16")?;
                     d_w_f16
                 }
-                DType::Q4_0 | DType::Q8_0 | DType::Q4K | DType::Q6K => {
+                DType::Q4_0 | DType::Q8_0 | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K => {
                     let (func, qk) = match dtype {
                         DType::Q4_0 => (self.k.dequant_q4_0_to_f16, 32usize),
                         DType::Q8_0 => (self.k.dequant_q8_0_to_f16, 32usize),
+                        DType::Q3K => (self.k.dequant_q3_k_to_f16, 256usize),
                         DType::Q4K => (self.k.dequant_q4_k_to_f16, 256usize),
+                        DType::Q5K => (self.k.dequant_q5_k_to_f16, 256usize),
                         DType::Q6K => (self.k.dequant_q6_k_to_f16, 256usize),
                         _ => unreachable!(),
                     };
@@ -583,7 +655,7 @@ impl Drop for CudaState {
                 // SAFETY: Each `dptr` was allocated via `cuMemAlloc_v2` in this context.
                 let _ = unsafe { (self.api.cu_mem_free)(dptr) };
             }
-            for dptr in [self.d_x, self.d_out1, self.d_out2, self.d_x_f16, self.d_w_f16] {
+            for dptr in [self.d_x, self.d_out1, self.d_out2, self.d_x_f16, self.d_w_f16, self.d_x_q8, self.d_splitk] {
                 if dptr != 0 {
                     // SAFETY: Buffer allocated via `cuMemAlloc_v2`.
                     let _ = unsafe { (self.api.cu_mem_free)(dptr) };
@@ -714,8 +786,13 @@ impl CudaBackend {
             matvec_f16: get_fn("matvec_f16")?,
             matvec_q8_0: get_fn("matvec_q8_0")?,
             matvec_q4_0: get_fn("matvec_q4_0")?,
+            matvec_q3_k: get_fn("matvec_q3_k")?,
             matvec_q4_k: get_fn("matvec_q4_k")?,
+            matvec_q5_k: get_fn("matvec_q5_k")?,
             matvec_q6_k: get_fn("matvec_q6_k")?,
+            quantize_x_q8_1: get_fn("quantize_x_q8_1")?,
+            matvec_q4_k_dp4a: get_fn("matvec_q4_k_dp4a")?,
+            matvec_q6_k_dp4a: get_fn("matvec_q6_k_dp4a")?,
             rmsnorm_f32: get_fn("rmsnorm_f32")?,
             qk_norm_inplace: get_fn("qk_norm_inplace")?,
             add_inplace_f32: get_fn("add_inplace_f32")?,
@@ -726,6 +803,8 @@ impl CudaBackend {
             rope_f32: get_fn("rope_f32")?,
             kv_cache_append_q8: get_fn("kv_cache_append_q8")?,
             attn_gqa_q8: get_fn("attn_gqa_q8")?,
+            attn_gqa_q8_splitk: get_fn("attn_gqa_q8_splitk")?,
+            attn_gqa_q8_reduce: get_fn("attn_gqa_q8_reduce")?,
             kv_score_attn_q8: get_fn("kv_score_attn_q8")?,
             kv_compact_gather_q8: get_fn("kv_compact_gather_q8")?,
             deltanet_conv1d_silu: get_fn("deltanet_conv1d_silu")?,
@@ -735,12 +814,17 @@ impl CudaBackend {
             dequant_bf16_to_f16: get_fn("dequant_bf16_to_f16")?,
             dequant_q4_0_to_f16: get_fn("dequant_q4_0_to_f16")?,
             dequant_q8_0_to_f16: get_fn("dequant_q8_0_to_f16")?,
+            dequant_q3_k_to_f16: get_fn("dequant_q3_k_to_f16")?,
             dequant_q4_k_to_f16: get_fn("dequant_q4_k_to_f16")?,
+            dequant_q5_k_to_f16: get_fn("dequant_q5_k_to_f16")?,
             dequant_q6_k_to_f16: get_fn("dequant_q6_k_to_f16")?,
             gemm_f16_wmma_nt: get_fn("gemm_f16_wmma_nt")?,
         };
 
         let use_tc_gemm = std::env::var("FORGE_DISABLE_TC_GEMM")
+            .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        let use_dp4a = std::env::var("FORGE_DISABLE_DP4A")
             .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
 
@@ -764,7 +848,12 @@ impl CudaBackend {
             d_x_f16_cap: 0,
             d_w_f16: 0,
             d_w_f16_cap: 0,
+            d_x_q8: 0,
+            d_x_q8_cap: 0,
+            d_splitk: 0,
+            d_splitk_cap: 0,
             use_tc_gemm,
+            use_dp4a,
         };
 
         Ok(Self {
@@ -1068,6 +1157,9 @@ impl GpuBackend for CudaBackend {
         if st.use_tc_gemm && batch >= 16 && CudaState::row_bytes_for(dtype, cols).is_some() {
             return st.launch_tc_gemm(d_weight.0, dtype, rows, cols, x.0, out.0, batch);
         }
+        if st.use_dp4a && batch == 1 && matches!(dtype, DType::Q4K | DType::Q6K) && cols.is_multiple_of(256) {
+            return st.launch_dp4a_decode(d_weight.0, dtype, rows, cols, x.0, out.0);
+        }
         let Some(func) = st.kernel_for(dtype) else {
             return Err(ForgeError::Backend(format!("unsupported GPU matvec dtype {dtype:?}")));
         };
@@ -1275,7 +1367,7 @@ impl GpuBackend for CudaBackend {
         out: DeviceBuf,
         p: GpuAttnParams,
     ) -> Result<()> {
-        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
 
         // 1. Hadamard-rotate & Q8_0-quantize K and V into KV cache
@@ -1311,7 +1403,77 @@ impl GpuBackend for CudaBackend {
             "kv_cache_append_q8",
         )?;
 
-        // 2. Tiled FlashAttention over Hadamard-Q8_0 KV cache + optional sigmoid output gate
+        // 2. FlashDecoding Split-K for long-context decode (`batch == 1 && seq_len >= 512`)
+        let seq_len = p.start_pos + 1;
+        if p.batch == 1 && seq_len >= 512 {
+            let num_splits = seq_len.div_ceil(256).clamp(2, 16);
+            let slots = p.n_heads * num_splits;
+            let m_bytes = slots * 4;
+            let l_bytes = slots * 4;
+            let o_bytes = slots * p.head_dim * 4;
+            let need_bytes = m_bytes + l_bytes + o_bytes;
+            let mut p_sk = st.d_splitk;
+            let mut cap_sk = st.d_splitk_cap;
+            let base = st.ensure_buf(&mut p_sk, &mut cap_sk, need_bytes)?;
+            st.d_splitk = p_sk;
+            st.d_splitk_cap = cap_sk;
+            let mut pm = base;
+            let mut pl = base + m_bytes as u64;
+            let mut po = pl + l_bytes as u64;
+
+            let (mut dq, mut dkc2, mut dks2, mut dvc2, mut dvs2) =
+                (q.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
+            let (mut nh, mut nkvh2, mut hd2, mut sl, mut ns) = (
+                p.n_heads as c_int,
+                p.n_kv_heads as c_int,
+                p.head_dim as c_int,
+                seq_len as c_int,
+                num_splits as c_int,
+            );
+            let mut p_split: [*mut c_void; 13] = [
+                (&mut dq as *mut u64).cast(),
+                (&mut dkc2 as *mut u64).cast(),
+                (&mut dks2 as *mut u64).cast(),
+                (&mut dvc2 as *mut u64).cast(),
+                (&mut dvs2 as *mut u64).cast(),
+                (&mut pm as *mut u64).cast(),
+                (&mut pl as *mut u64).cast(),
+                (&mut po as *mut u64).cast(),
+                (&mut nh as *mut c_int).cast(),
+                (&mut nkvh2 as *mut c_int).cast(),
+                (&mut hd2 as *mut c_int).cast(),
+                (&mut sl as *mut c_int).cast(),
+                (&mut ns as *mut c_int).cast(),
+            ];
+            st.launch(
+                st.k.attn_gqa_q8_splitk,
+                (p.n_heads as u32, num_splits as u32, 1),
+                (128, 1, 1),
+                &mut p_split,
+                "attn_splitk",
+            )?;
+
+            let mut dqg = q_gate.map_or(0u64, |g| g.0);
+            let mut dout = out.0;
+            let mut p_red: [*mut c_void; 7] = [
+                (&mut pm as *mut u64).cast(),
+                (&mut pl as *mut u64).cast(),
+                (&mut po as *mut u64).cast(),
+                (&mut dqg as *mut u64).cast(),
+                (&mut dout as *mut u64).cast(),
+                (&mut hd2 as *mut c_int).cast(),
+                (&mut ns as *mut c_int).cast(),
+            ];
+            return st.launch(
+                st.k.attn_gqa_q8_reduce,
+                (p.n_heads as u32, 1, 1),
+                (128, 1, 1),
+                &mut p_red,
+                "attn_reduce",
+            );
+        }
+
+        // 2b. Tiled FlashAttention over Hadamard-Q8_0 KV cache + optional sigmoid output gate
         let (mut dq, mut dkc2, mut dks2, mut dvc2, mut dvs2) =
             (q.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
         let mut dqg = q_gate.map_or(0u64, |g| g.0);

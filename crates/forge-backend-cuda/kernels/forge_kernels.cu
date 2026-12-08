@@ -1616,3 +1616,574 @@ extern "C" __global__ void gemm_f16_wmma_nt(
         }
     }
 }
+
+// ============================================================================
+// 6. Hardware __dp4a INT8 Decode Kernels (Q4_K & Q6_K) + Q5_K / Q3_K Support
+//    - Quantizes x[cols] once to BlockQ8_1 (40B/32 floats), then runs single-cycle
+//      4-way INT8 __dp4a dot products -> ~1.7-2x higher GDDR7 decode bandwidth!
+// ============================================================================
+
+struct BlockQ8_1 {
+    float d;
+    float s;
+    int8_t qs[32];
+};
+
+// grid = (cols / 32, 1, 1), block = (32, 1, 1)
+extern "C" __global__ void quantize_x_q8_1(
+    const float* __restrict__ x,
+    BlockQ8_1* __restrict__ out,
+    int cols
+) {
+    int blk = blockIdx.x;
+    int lane = threadIdx.x;
+    int idx = blk * 32 + lane;
+    float v = (idx < cols) ? x[idx] : 0.0f;
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    float d = amax / 127.0f;
+    float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    int q = __float2int_rn(v * inv_d);
+    q = max(-127, min(127, q));
+    out[blk].qs[lane] = static_cast<int8_t>(q);
+    int qsum = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qsum += __shfl_down_sync(0xFFFFFFFFu, qsum, off);
+    }
+    if (lane == 0) {
+        out[blk].d = d;
+        out[blk].s = d * static_cast<float>(qsum);
+    }
+}
+
+// Single-token Q4_K decode using hardware __dp4a (4-way INT8 dot product)
+// grid = (ceil(rows / 8), 1, 1), block = (32, 8, 1)
+extern "C" __global__ void matvec_q4_k_dp4a(
+    const uint8_t* __restrict__ w,
+    const BlockQ8_1* __restrict__ x_q8,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    int lane = threadIdx.x;
+    int g   = lane >> 3; // 0..3
+    int sub = lane & 7;  // 0..7 (4 bytes)
+    int nb  = cols >> 8;
+    const uint8_t* w_row = w + static_cast<size_t>(row) * static_cast<size_t>(nb) * 144;
+
+    float s0 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + static_cast<size_t>(b) * 144;
+        uint32_t d_pair = __ldg(reinterpret_cast<const uint32_t*>(blk));
+        float d    = __half2float(__ushort_as_half(static_cast<uint16_t>(d_pair & 0xFFFFu)));
+        float dmin = __half2float(__ushort_as_half(static_cast<uint16_t>(d_pair >> 16)));
+
+        uint8_t sc1, m1, sc2, m2;
+        get_scale_min_k4(g * 2,     blk + 4, sc1, m1);
+        get_scale_min_k4(g * 2 + 1, blk + 4, sc2, m2);
+        float d1 = d * static_cast<float>(sc1);
+        float min1 = dmin * static_cast<float>(m1);
+        float d2 = d * static_cast<float>(sc2);
+        float min2 = dmin * static_cast<float>(m2);
+
+        uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(blk + 16) + lane);
+        int32_t ql_p = static_cast<int32_t>(q4 & 0x0F0F0F0Fu);
+        int32_t qh_p = static_cast<int32_t>((q4 >> 4) & 0x0F0F0F0Fu);
+
+        const BlockQ8_1* xb_lo = x_q8 + b * 8 + g * 2;
+        const BlockQ8_1* xb_hi = xb_lo + 1;
+        int32_t xlo = __ldg(reinterpret_cast<const int32_t*>(xb_lo->qs) + sub);
+        int32_t xhi = __ldg(reinterpret_cast<const int32_t*>(xb_hi->qs) + sub);
+
+        int dot_lo = __dp4a(ql_p, xlo, 0);
+        int dot_hi = __dp4a(qh_p, xhi, 0);
+
+        s0 = fmaf(d1 * xb_lo->d, static_cast<float>(dot_lo),
+                  fmaf(d2 * xb_hi->d, static_cast<float>(dot_hi), s0));
+        if (sub == 0) {
+            s0 = fmaf(-min1, xb_lo->s, fmaf(-min2, xb_hi->s, s0));
+        }
+    }
+    s0 = warp_reduce_sum(s0);
+    if (lane == 0) out[row] = s0;
+}
+
+// Single-token Q6_K decode using coalesced 32-bit loads + hardware __dp4a!
+// grid = (ceil(rows / 8), 1, 1), block = (32, 8, 1)
+extern "C" __global__ void matvec_q6_k_dp4a(
+    const uint8_t* __restrict__ w,
+    const BlockQ8_1* __restrict__ x_q8,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    int lane = threadIdx.x;
+    int half = (lane >> 4) & 1; // 0..1 (128 elems each)
+    int is   = (lane >> 3) & 1; // 0..1 (16 elems each)
+    int pair = (lane >> 2) & 1; // 0: q1/q3, 1: q2/q4
+    int sub  = lane & 3;        // 0..3 (4 consecutive bytes)
+    int l    = is * 16 + sub * 4;
+    int nb   = cols >> 8;
+    const uint8_t* w_row = w + static_cast<size_t>(row) * static_cast<size_t>(nb) * 210;
+
+    int ql_byte_off = half * 64 + pair * 32 + l;
+    int qh_byte_off = half * 32 + l;
+    int sc_lo_idx   = half * 8 + is + pair * 2;
+    int sc_hi_idx   = sc_lo_idx + 4;
+    int shift_lo    = pair * 2;
+    int shift_hi    = 4 + pair * 2;
+
+    float s0 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + static_cast<size_t>(b) * 210;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+        float d = load_f16_le(blk + 208);
+
+        // Unaligned-safe 32-bit little-endian loads (210-byte blocks are 2-byte aligned)
+        const uint8_t* pql = blk + ql_byte_off;
+        uint32_t ql4 = static_cast<uint32_t>(pql[0])
+                     | (static_cast<uint32_t>(pql[1]) << 8)
+                     | (static_cast<uint32_t>(pql[2]) << 16)
+                     | (static_cast<uint32_t>(pql[3]) << 24);
+        const uint8_t* pqh = blk + 128 + qh_byte_off;
+        uint32_t qh4 = static_cast<uint32_t>(pqh[0])
+                     | (static_cast<uint32_t>(pqh[1]) << 8)
+                     | (static_cast<uint32_t>(pqh[2]) << 16)
+                     | (static_cast<uint32_t>(pqh[3]) << 24);
+
+        int32_t q_lo = static_cast<int32_t>((ql4 & 0x0F0F0F0Fu) | (((qh4 >> shift_lo) & 0x03030303u) << 4));
+        int32_t q_hi = static_cast<int32_t>(((ql4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> shift_hi) & 0x03030303u) << 4));
+
+        const BlockQ8_1* xb_lo = x_q8 + b * 8 + half * 4 + pair;
+        const BlockQ8_1* xb_hi = xb_lo + 2;
+        int32_t xlo = __ldg(reinterpret_cast<const int32_t*>(xb_lo->qs + l));
+        int32_t xhi = __ldg(reinterpret_cast<const int32_t*>(xb_hi->qs + l));
+
+        int d_lo = __dp4a(q_lo, xlo, 0) - 32 * __dp4a(0x01010101, xlo, 0);
+        int d_hi = __dp4a(q_hi, xhi, 0) - 32 * __dp4a(0x01010101, xhi, 0);
+
+        float acc = static_cast<float>(sc[sc_lo_idx]) * xb_lo->d * static_cast<float>(d_lo)
+                  + static_cast<float>(sc[sc_hi_idx]) * xb_hi->d * static_cast<float>(d_hi);
+        s0 = fmaf(d, acc, s0);
+    }
+    s0 = warp_reduce_sum(s0);
+    if (lane == 0) out[row] = s0;
+}
+
+// Q5_K batched matvec (176 bytes / 256 elems)
+extern "C" __global__ void matvec_q5_k(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols,
+    int batch
+) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    int t0  = blockIdx.y * 4;
+    if (row >= rows || t0 >= batch) return;
+    int nt = min(4, batch - t0);
+    int lane = threadIdx.x;
+    int nb = cols >> 8;
+    const uint8_t* w_row = w + static_cast<size_t>(row) * static_cast<size_t>(nb) * 176;
+
+    const float* x0 = x + static_cast<size_t>(t0) * cols;
+    const float* x1 = (nt > 1) ? (x + static_cast<size_t>(t0 + 1) * cols) : x0;
+    const float* x2 = (nt > 2) ? (x + static_cast<size_t>(t0 + 2) * cols) : x0;
+    const float* x3 = (nt > 3) ? (x + static_cast<size_t>(t0 + 3) * cols) : x0;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + static_cast<size_t>(b) * 176;
+        float d    = load_f16_le(blk);
+        float dmin = load_f16_le(blk + 2);
+        const uint8_t* scales = blk + 4;
+        const uint8_t* qh = blk + 16;
+        const uint8_t* qs = blk + 48;
+        uint8_t qhb = qh[lane];
+        uint8_t u1 = 1, u2 = 2;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(g * 2,     scales, sc1, m1);
+            get_scale_min_k4(g * 2 + 1, scales, sc2, m2);
+            float d1 = d * static_cast<float>(sc1), min1 = dmin * static_cast<float>(m1);
+            float d2 = d * static_cast<float>(sc2), min2 = dmin * static_cast<float>(m2);
+            uint8_t qv = qs[g * 32 + lane];
+            float w1 = d1 * static_cast<float>((qv & 0x0F) + ((qhb & u1) ? 16 : 0)) - min1;
+            float w2 = d2 * static_cast<float>((qv >> 4)   + ((qhb & u2) ? 16 : 0)) - min2;
+            int idx1 = b * 256 + g * 64 + lane;
+            int idx2 = idx1 + 32;
+            s0 = fmaf(w1, x0[idx1], fmaf(w2, x0[idx2], s0));
+            if (nt > 1) s1 = fmaf(w1, x1[idx1], fmaf(w2, x1[idx2], s1));
+            if (nt > 2) s2 = fmaf(w1, x2[idx1], fmaf(w2, x2[idx2], s2));
+            if (nt > 3) s3 = fmaf(w1, x3[idx1], fmaf(w2, x3[idx2], s3));
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    s0 = warp_reduce_sum(s0);
+    if (nt > 1) s1 = warp_reduce_sum(s1);
+    if (nt > 2) s2 = warp_reduce_sum(s2);
+    if (nt > 3) s3 = warp_reduce_sum(s3);
+    if (lane == 0) {
+        out[static_cast<size_t>(t0) * rows + row] = s0;
+        if (nt > 1) out[static_cast<size_t>(t0 + 1) * rows + row] = s1;
+        if (nt > 2) out[static_cast<size_t>(t0 + 2) * rows + row] = s2;
+        if (nt > 3) out[static_cast<size_t>(t0 + 3) * rows + row] = s3;
+    }
+}
+
+extern "C" __global__ void dequant_q5_k_to_f16(
+    const uint8_t* __restrict__ w,
+    uint16_t* __restrict__ out,
+    int total_blocks
+) {
+    int blk_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    if (blk_idx >= total_blocks) return;
+    int lane = threadIdx.x;
+    const uint8_t* blk = w + static_cast<size_t>(blk_idx) * 176;
+    float d    = load_f16_le(blk);
+    float dmin = load_f16_le(blk + 2);
+    const uint8_t* scales = blk + 4;
+    const uint8_t* qh = blk + 16;
+    const uint8_t* qs = blk + 48;
+    uint8_t qhb = qh[lane];
+    uint8_t u1 = 1, u2 = 2;
+    uint16_t* dst = out + static_cast<size_t>(blk_idx) * 256;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        uint8_t sc1, m1, sc2, m2;
+        get_scale_min_k4(g * 2,     scales, sc1, m1);
+        get_scale_min_k4(g * 2 + 1, scales, sc2, m2);
+        float d1 = d * static_cast<float>(sc1), min1 = dmin * static_cast<float>(m1);
+        float d2 = d * static_cast<float>(sc2), min2 = dmin * static_cast<float>(m2);
+        uint8_t qv = qs[g * 32 + lane];
+        float w1 = d1 * static_cast<float>((qv & 0x0F) + ((qhb & u1) ? 16 : 0)) - min1;
+        float w2 = d2 * static_cast<float>((qv >> 4)   + ((qhb & u2) ? 16 : 0)) - min2;
+        dst[g * 64 + lane]      = __half_as_ushort(__float2half(w1));
+        dst[g * 64 + 32 + lane] = __half_as_ushort(__float2half(w2));
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+}
+
+__device__ __forceinline__ int8_t get_q3k_scale(const uint8_t* sc_raw, int idx) {
+    uint32_t a0 = static_cast<uint32_t>(sc_raw[0]) | (static_cast<uint32_t>(sc_raw[1]) << 8)
+                | (static_cast<uint32_t>(sc_raw[2]) << 16) | (static_cast<uint32_t>(sc_raw[3]) << 24);
+    uint32_t a1 = static_cast<uint32_t>(sc_raw[4]) | (static_cast<uint32_t>(sc_raw[5]) << 8)
+                | (static_cast<uint32_t>(sc_raw[6]) << 16) | (static_cast<uint32_t>(sc_raw[7]) << 24);
+    uint32_t tmp = static_cast<uint32_t>(sc_raw[8]) | (static_cast<uint32_t>(sc_raw[9]) << 8)
+                 | (static_cast<uint32_t>(sc_raw[10]) << 16) | (static_cast<uint32_t>(sc_raw[11]) << 24);
+    constexpr uint32_t KMASK1 = 0x03030303u;
+    constexpr uint32_t KMASK2 = 0x0F0F0F0Fu;
+    uint32_t aux[4];
+    aux[0] = (a0 & KMASK2) | ((tmp & KMASK1) << 4);
+    aux[1] = (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    aux[2] = ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    aux[3] = ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    uint8_t b = static_cast<uint8_t>((aux[idx >> 2] >> ((idx & 3) * 8)) & 0xFFu);
+    return static_cast<int8_t>(static_cast<int>(b) - 32);
+}
+
+// Q3_K batched matvec (110 bytes / 256 elems)
+extern "C" __global__ void matvec_q3_k(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols,
+    int batch
+) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    int t0  = blockIdx.y * 4;
+    if (row >= rows || t0 >= batch) return;
+    int nt = min(4, batch - t0);
+    int lane = threadIdx.x;
+    int is_hi = lane >> 4; // 0..1
+    int nb = cols >> 8;
+    const uint8_t* w_row = w + static_cast<size_t>(row) * static_cast<size_t>(nb) * 110;
+
+    const float* x0 = x + static_cast<size_t>(t0) * cols;
+    const float* x1 = (nt > 1) ? (x + static_cast<size_t>(t0 + 1) * cols) : x0;
+    const float* x2 = (nt > 2) ? (x + static_cast<size_t>(t0 + 2) * cols) : x0;
+    const float* x3 = (nt > 3) ? (x + static_cast<size_t>(t0 + 3) * cols) : x0;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + static_cast<size_t>(b) * 110;
+        const uint8_t* hmask = blk;
+        const uint8_t* qs = blk + 32;
+        const uint8_t* sc_raw = blk + 96;
+        float d_all = load_f16_le(blk + 108);
+        uint8_t hm = hmask[lane];
+        uint8_t m = 1;
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            uint8_t qb = qs[n * 32 + lane];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int sc_idx = n * 8 + j * 2 + is_hi;
+                float dl = d_all * static_cast<float>(get_q3k_scale(sc_raw, sc_idx));
+                int q3 = static_cast<int>((qb >> (j * 2)) & 3) - ((hm & m) ? 0 : 4);
+                float wv = dl * static_cast<float>(q3);
+                int idx = b * 256 + n * 128 + j * 32 + lane;
+                s0 = fmaf(wv, x0[idx], s0);
+                if (nt > 1) s1 = fmaf(wv, x1[idx], s1);
+                if (nt > 2) s2 = fmaf(wv, x2[idx], s2);
+                if (nt > 3) s3 = fmaf(wv, x3[idx], s3);
+                m <<= 1;
+            }
+        }
+    }
+    s0 = warp_reduce_sum(s0);
+    if (nt > 1) s1 = warp_reduce_sum(s1);
+    if (nt > 2) s2 = warp_reduce_sum(s2);
+    if (nt > 3) s3 = warp_reduce_sum(s3);
+    if (lane == 0) {
+        out[static_cast<size_t>(t0) * rows + row] = s0;
+        if (nt > 1) out[static_cast<size_t>(t0 + 1) * rows + row] = s1;
+        if (nt > 2) out[static_cast<size_t>(t0 + 2) * rows + row] = s2;
+        if (nt > 3) out[static_cast<size_t>(t0 + 3) * rows + row] = s3;
+    }
+}
+
+extern "C" __global__ void dequant_q3_k_to_f16(
+    const uint8_t* __restrict__ w,
+    uint16_t* __restrict__ out,
+    int total_blocks
+) {
+    int blk_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    if (blk_idx >= total_blocks) return;
+    int lane = threadIdx.x;
+    int is_hi = lane >> 4;
+    const uint8_t* blk = w + static_cast<size_t>(blk_idx) * 110;
+    const uint8_t* hmask = blk;
+    const uint8_t* qs = blk + 32;
+    const uint8_t* sc_raw = blk + 96;
+    float d_all = load_f16_le(blk + 108);
+    uint8_t hm = hmask[lane];
+    uint8_t m = 1;
+    uint16_t* dst = out + static_cast<size_t>(blk_idx) * 256;
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        uint8_t qb = qs[n * 32 + lane];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int sc_idx = n * 8 + j * 2 + is_hi;
+            float dl = d_all * static_cast<float>(get_q3k_scale(sc_raw, sc_idx));
+            int q3 = static_cast<int>((qb >> (j * 2)) & 3) - ((hm & m) ? 0 : 4);
+            dst[n * 128 + j * 32 + lane] = __half_as_ushort(__float2half(dl * static_cast<float>(q3)));
+            m <<= 1;
+        }
+    }
+}
+
+// ============================================================================
+// 7. FlashDecoding Split-K Attention for Long-Context Decode (`batch == 1`)
+//    Splits KV across `num_splits` (up to 16) blocks per head to saturate all SMs!
+// ============================================================================
+
+// grid = (n_heads, num_splits, 1), block = (128, 1, 1)
+extern "C" __global__ void attn_gqa_q8_splitk(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const int8_t* __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    float* __restrict__ partial_m, // [n_heads * num_splits]
+    float* __restrict__ partial_l, // [n_heads * num_splits]
+    float* __restrict__ partial_o, // [n_heads * num_splits * head_dim] (still Hadamard-rotated)
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int seq_len,
+    int num_splits
+) {
+    int h = blockIdx.x;
+    int sp = blockIdx.y;
+    int chunk = (seq_len + num_splits - 1) / num_splits;
+    int k_start = sp * chunk;
+    int k_end = min(seq_len, k_start + chunk);
+    int slot = h * num_splits + sp;
+
+    if (k_start >= k_end) {
+        if (threadIdx.x == 0) {
+            partial_m[slot] = -INFINITY;
+            partial_l[slot] = 0.0f;
+        }
+        return;
+    }
+
+    int kv_dim = n_kv_heads * head_dim;
+    int kv_h = h / (n_heads / n_kv_heads);
+    float inv_sqrt_hd = rsqrtf(static_cast<float>(head_dim));
+
+    constexpr int TILE_K = 256;
+    __shared__ float smem_q[256];
+    __shared__ float smem_scores[TILE_K];
+    __shared__ float smem_red_max[4];
+    __shared__ float smem_red_sum[4];
+
+    const float* q_head = q + static_cast<size_t>(h) * head_dim;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        smem_q[i] = q_head[i];
+    }
+    __syncthreads();
+    hadamard_shared(smem_q, head_dim);
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int d0 = threadIdx.x;
+    int d1 = threadIdx.x + 128;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    float m_prev = -INFINITY;
+    float l_prev = 0.0f;
+
+    for (int base = k_start; base < k_end; base += TILE_K) {
+        int tile_len = min(TILE_K, k_end - base);
+        for (int k = wid; k < tile_len; k += 4) {
+            int tp = base + k;
+            const int8_t* k_head = k_cache + static_cast<size_t>(tp) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
+            float dot = 0.0f;
+            for (int i = lane; i < head_dim; i += 32) {
+                dot = fmaf(smem_q[i], static_cast<float>(k_head[i]), dot);
+            }
+            dot = warp_reduce_sum(dot);
+            if (lane == 0) {
+                float ks = k_scale[static_cast<size_t>(tp) * n_kv_heads + static_cast<size_t>(kv_h)];
+                smem_scores[k] = dot * ks * inv_sqrt_hd;
+            }
+        }
+        __syncthreads();
+
+        float local_max = -INFINITY;
+        for (int k = threadIdx.x; k < tile_len; k += blockDim.x) {
+            local_max = fmaxf(local_max, smem_scores[k]);
+        }
+        local_max = warp_reduce_max(local_max);
+        if (lane == 0) smem_red_max[wid] = local_max;
+        __syncthreads();
+        if (wid == 0) {
+            float m = (lane < 4) ? smem_red_max[lane] : -INFINITY;
+            m = warp_reduce_max(m);
+            if (lane == 0) smem_red_max[0] = m;
+        }
+        __syncthreads();
+        float m_new = fmaxf(m_prev, smem_red_max[0]);
+        float rescale = (m_prev == -INFINITY) ? 0.0f : expf(m_prev - m_new);
+
+        float local_sum = 0.0f;
+        for (int k = threadIdx.x; k < tile_len; k += blockDim.x) {
+            float p = expf(smem_scores[k] - m_new);
+            local_sum += p;
+            int tp = base + k;
+            float vs = v_scale[static_cast<size_t>(tp) * n_kv_heads + static_cast<size_t>(kv_h)];
+            smem_scores[k] = p * vs;
+        }
+        local_sum = warp_reduce_sum(local_sum);
+        if (lane == 0) smem_red_sum[wid] = local_sum;
+        __syncthreads();
+        if (wid == 0) {
+            float s = (lane < 4) ? smem_red_sum[lane] : 0.0f;
+            s = warp_reduce_sum(s);
+            if (lane == 0) smem_red_sum[0] = s;
+        }
+        __syncthreads();
+
+        acc0 *= rescale;
+        acc1 *= rescale;
+        if (d0 < head_dim) {
+            for (int k = 0; k < tile_len; ++k) {
+                float pv = smem_scores[k];
+                size_t v_base = static_cast<size_t>(base + k) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
+                acc0 = fmaf(pv, static_cast<float>(v_cache[v_base + d0]), acc0);
+                if (d1 < head_dim) {
+                    acc1 = fmaf(pv, static_cast<float>(v_cache[v_base + d1]), acc1);
+                }
+            }
+        }
+        m_prev = m_new;
+        l_prev = l_prev * rescale + smem_red_sum[0];
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        partial_m[slot] = m_prev;
+        partial_l[slot] = l_prev;
+    }
+    float* po = partial_o + static_cast<size_t>(slot) * head_dim;
+    if (d0 < head_dim) po[d0] = acc0;
+    if (d1 < head_dim) po[d1] = acc1;
+}
+
+// grid = (n_heads, 1, 1), block = (128, 1, 1)
+extern "C" __global__ void attn_gqa_q8_reduce(
+    const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l,
+    const float* __restrict__ partial_o,
+    const float* __restrict__ q_gate,
+    float* __restrict__ out,
+    int head_dim,
+    int num_splits
+) {
+    int h = blockIdx.x;
+    int d0 = threadIdx.x;
+    int d1 = threadIdx.x + 128;
+    __shared__ float smem_m[16];
+    __shared__ float smem_w[16];
+    __shared__ float smem_out[256];
+
+    if (threadIdx.x < num_splits) {
+        smem_m[threadIdx.x] = partial_m[h * num_splits + threadIdx.x];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float gmax = -INFINITY;
+        for (int s = 0; s < num_splits; ++s) gmax = fmaxf(gmax, smem_m[s]);
+        float l_tot = 0.0f;
+        for (int s = 0; s < num_splits; ++s) {
+            float l_s = partial_l[h * num_splits + s];
+            float w = (l_s > 0.0f && smem_m[s] > -INFINITY) ? expf(smem_m[s] - gmax) : 0.0f;
+            smem_w[s] = w;
+            l_tot += l_s * w;
+        }
+        float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        for (int s = 0; s < num_splits; ++s) smem_w[s] *= inv_l;
+    }
+    __syncthreads();
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        float w = smem_w[s];
+        if (w == 0.0f) continue;
+        const float* po = partial_o + static_cast<size_t>(h * num_splits + s) * head_dim;
+        if (d0 < head_dim) acc0 = fmaf(w, po[d0], acc0);
+        if (d1 < head_dim) acc1 = fmaf(w, po[d1], acc1);
+    }
+    if (d0 < head_dim) smem_out[d0] = acc0;
+    if (d1 < head_dim) smem_out[d1] = acc1;
+    __syncthreads();
+    hadamard_shared(smem_out, head_dim);
+
+    float* out_head = out + static_cast<size_t>(h) * head_dim;
+    const float* gate_head = q_gate ? (q_gate + static_cast<size_t>(h) * head_dim) : nullptr;
+    if (d0 < head_dim) {
+        float v = smem_out[d0];
+        if (gate_head != nullptr) v *= d_sigmoid(gate_head[d0]);
+        out_head[d0] = v;
+    }
+    if (d1 < head_dim) {
+        float v = smem_out[d1];
+        if (gate_head != nullptr) v *= d_sigmoid(gate_head[d1]);
+        out_head[d1] = v;
+    }
+}

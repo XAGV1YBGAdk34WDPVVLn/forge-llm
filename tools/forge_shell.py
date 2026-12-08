@@ -444,6 +444,25 @@ def print_help() -> None:
   {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit""")
 
 
+def format_vram_badge(model_info: dict) -> str:
+    fit = model_info.get("vram_fit", "")
+    if fit == "full_gpu":
+        return f"{C_GREEN}[100% GPU]{C_RESET}"
+    if fit == "hybrid":
+        return f"{C_YELLOW}[Hybrid GPU+RAM — slower]{C_RESET}"
+    if fit == "cpu":
+        return f"{C_DIM}[CPU]{C_RESET}"
+    return ""
+
+
+def pick_default_model(models: list[dict]) -> str | None:
+    """Prefer the fastest 100%-GPU model on startup over a PCIe-spilled hybrid model."""
+    for m in models:
+        if m.get("vram_fit") == "full_gpu":
+            return m["name"]
+    return models[0]["name"] if models else None
+
+
 def run_repl() -> int:
     try:
         if HISTORY_FILE.exists():
@@ -461,7 +480,7 @@ def run_repl() -> int:
     if srv_ctx:
         ctx.sync_context_window(srv_ctx)
     models = fetch_installed_models()
-    active_model: str | None = models[0]["name"] if models else None
+    active_model: str | None = pick_default_model(models)
     mode = "code"
     max_tokens = 1024
     temperature = 0.3
@@ -470,7 +489,10 @@ def run_repl() -> int:
     print(f"{C_BOLD}ForgeLLM Agent{C_RESET} {C_DIM}({workspace} | session {ctx.session_id} | ctx={ctx.context_window}){C_RESET}")
     if pinned_rules:
         print(f"{C_DIM}Pinned project rules loaded (survives compaction).{C_RESET}")
-    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET} | Mode: {C_GREEN}{mode}{C_RESET} | Type {C_CYAN}/help{C_RESET} for commands.")
+    active_meta = next((m for m in models if m["name"] == active_model), {})
+    badge = format_vram_badge(active_meta)
+    badge_s = f" {badge}" if badge else ""
+    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Mode: {C_GREEN}{mode}{C_RESET} | Type {C_CYAN}/help{C_RESET} for commands.")
 
     def make_system_prompt() -> str:
         base = custom_system or (
@@ -598,7 +620,9 @@ def run_repl() -> int:
                 models = fetch_installed_models()
                 for i, m in enumerate(models, 1):
                     mark = f"{C_GREEN}*{C_RESET}" if m["name"] == active_model else " "
-                    print(f" {mark} [{i}] {m['name']} {C_DIM}({m['size'] / 1048576:.1f} MiB){C_RESET}")
+                    badge = format_vram_badge(m)
+                    badge_s = f" {badge}" if badge else ""
+                    print(f" {mark} [{i}] {m['name']} {C_DIM}({m['size'] / 1048576:.1f} MiB){C_RESET}{badge_s}")
             elif cmd == "/model":
                 models = fetch_installed_models()
                 chosen = resolve_model_choice(arg, models) if arg else None

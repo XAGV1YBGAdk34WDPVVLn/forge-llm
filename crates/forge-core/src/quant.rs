@@ -107,6 +107,56 @@ pub fn dequantize_row(dtype: DType, raw: &[u8], out: &mut [f32]) -> Result<()> {
                 }
             }
         }
+        DType::Q3K => {
+            const KMASK1: u32 = 0x0303_0303;
+            const KMASK2: u32 = 0x0f0f_0f0f;
+            for (blk, dst) in raw.chunks_exact(110).zip(out.chunks_exact_mut(256)) {
+                let hmask = &blk[0..32];
+                let qs = &blk[32..96];
+                let sc_raw = &blk[96..108];
+                let d_all = f16_to_f32(read_u16_le(&blk[108..110]));
+                let a0 = read_u32_le(&sc_raw[0..4]);
+                let a1 = read_u32_le(&sc_raw[4..8]);
+                let tmp = read_u32_le(&sc_raw[8..12]);
+                let aux = [
+                    (a0 & KMASK2) | ((tmp & KMASK1) << 4),
+                    (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4),
+                    ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4),
+                    ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4),
+                ];
+                let mut scales = [0i8; 16];
+                for (i, &w) in aux.iter().enumerate() {
+                    let bs = w.to_le_bytes();
+                    for j in 0..4 {
+                        scales[i * 4 + j] = (bs[j] as i32 - 32) as i8;
+                    }
+                }
+                let mut is = 0usize;
+                let mut m: u8 = 1;
+                let mut out_off = 0usize;
+                for n in 0..2 {
+                    let q = &qs[n * 32..n * 32 + 32];
+                    for j in 0..4 {
+                        let shift = j * 2;
+                        let dl1 = d_all * (scales[is] as f32);
+                        is += 1;
+                        for l in 0..16 {
+                            let q3 = ((q[l] >> shift) & 3) as i32 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                            dst[out_off + l] = dl1 * (q3 as f32);
+                        }
+                        out_off += 16;
+                        let dl2 = d_all * (scales[is] as f32);
+                        is += 1;
+                        for l in 0..16 {
+                            let q3 = ((q[l + 16] >> shift) & 3) as i32 - if (hmask[l + 16] & m) != 0 { 0 } else { 4 };
+                            dst[out_off + l] = dl2 * (q3 as f32);
+                        }
+                        out_off += 16;
+                        m = m.wrapping_shl(1);
+                    }
+                }
+            }
+        }
         DType::Q4K => {
             for (blk, dst) in raw.chunks_exact(144).zip(out.chunks_exact_mut(256)) {
                 let d = f16_to_f32(read_u16_le(&blk[0..2]));
@@ -366,6 +416,17 @@ pub fn vec_dot_scalar(dtype: DType, raw: &[u8], x: &[f32]) -> Result<f32> {
                     u1 <<= 2;
                     u2 <<= 2;
                 }
+            }
+        }
+        DType::Q3K => {
+            let mut buf = [0.0f32; 256];
+            for (blk, xs) in raw.chunks_exact(110).zip(x.chunks_exact(256)) {
+                dequantize_row(DType::Q3K, blk, &mut buf)?;
+                let mut local = 0.0f32;
+                for (&w, &xv) in buf.iter().zip(xs.iter()) {
+                    local += w * xv;
+                }
+                sum += local;
             }
         }
         DType::Q6K => {

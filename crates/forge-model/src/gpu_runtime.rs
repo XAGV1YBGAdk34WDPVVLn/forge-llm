@@ -30,7 +30,14 @@ pub struct GpuTierStats {
 fn gpu_dtype_supported(dt: DType) -> bool {
     matches!(
         dt,
-        DType::F32 | DType::F16 | DType::Q8_0 | DType::Q4_0 | DType::Q4K | DType::Q6K
+        DType::F32
+            | DType::F16
+            | DType::Q8_0
+            | DType::Q4_0
+            | DType::Q3K
+            | DType::Q4K
+            | DType::Q5K
+            | DType::Q6K
     )
 }
 
