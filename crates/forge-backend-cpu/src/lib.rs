@@ -341,9 +341,38 @@ impl ComputeBackend for CpuBackend {
         let half = p.rot_dim / 2;
         let pos_f = p.pos as f32;
         let inv_rot = 2.0f32 / (p.rot_dim as f32);
+        let use_yarn = p.yarn_factor > 1.0 && p.yarn_orig_ctx > 0;
+        let (low, high) = if use_yarn {
+            let two_pi = std::f32::consts::TAU;
+            let denom = 2.0 * p.freq_base.ln();
+            let orig = p.yarn_orig_ctx as f32;
+            let rd = p.rot_dim as f32;
+            let l = (rd * (orig / (p.yarn_beta_fast * two_pi)).ln() / denom).floor().max(0.0);
+            let h = (rd * (orig / (p.yarn_beta_slow * two_pi)).ln() / denom)
+                .ceil()
+                .min((half.saturating_sub(1)) as f32);
+            (l, h)
+        } else {
+            (0.0, 0.0)
+        };
+        let q_scale = if p.attn_temp_scale != 0.0 && p.yarn_orig_ctx > 0 {
+            let bucket = (pos_f / (p.yarn_orig_ctx as f32)).floor();
+            1.0 + p.attn_temp_scale * (1.0 + bucket).ln()
+        } else {
+            1.0
+        };
         for i in 0..half {
-            let freq = 1.0f32 / p.freq_base.powf((i as f32) * inv_rot);
-            let (sin_a, cos_a) = (pos_f * freq).sin_cos();
+            let inv_extrap = 1.0f32 / p.freq_base.powf((i as f32) * inv_rot);
+            let freq = if use_yarn {
+                let inv_interp = inv_extrap / p.yarn_factor;
+                let ramp = (((i as f32) - low) / (high - low).max(0.001)).clamp(0.0, 1.0);
+                inv_interp * ramp + inv_extrap * (1.0 - ramp)
+            } else {
+                inv_extrap
+            };
+            let (s0, c0) = (pos_f * freq).sin_cos();
+            let sin_a = s0 * q_scale;
+            let cos_a = c0 * q_scale;
             if p.neox {
                 for h in 0..p.n_heads {
                     let base = h * p.head_dim;
@@ -359,6 +388,14 @@ impl ComputeBackend for CpuBackend {
                     let x1 = vec[base + 1];
                     vec[base] = x0 * cos_a - x1 * sin_a;
                     vec[base + 1] = x0 * sin_a + x1 * cos_a;
+                }
+            }
+        }
+        if q_scale != 1.0 && p.rot_dim < p.head_dim {
+            for h in 0..p.n_heads {
+                let base = h * p.head_dim;
+                for v in &mut vec[base + p.rot_dim..base + p.head_dim] {
+                    *v *= q_scale;
                 }
             }
         }

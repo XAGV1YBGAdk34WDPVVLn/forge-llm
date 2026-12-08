@@ -13,7 +13,7 @@ ForgeLLM is a **from-scratch, production-grade Rust inference engine and model h
 | Component | Target | Key Optimization Leverage |
 | :--- | :--- | :--- |
 | **CPU (Zero-Config Default)** | x86_64 (`AVX2`, `FMA`, `F16C`) & ARM64 scalar fallback | Runtime ISA dispatch, cache-blocked 4-wide batched GEMM prefill, dedicated P-core-sized Rayon pool (`FORGE_THREADS`) |
-| **GPU (NVIDIA CUDA)** | Ampere / Ada / Hopper / Blackwell (`sm_80` – `sm_120+`) | Runtime `libcuda.so.1` driver loader + embedded forward-compatible PTX, 100% GPU-resident VRAM forward pass, 4-token-per-warp quantized GEMM, coalesced column-major DeltaNet SSM |
+| **GPU (NVIDIA CUDA)** | Ampere / Ada / Hopper / Blackwell (`sm_80` – `sm_120+`) | Runtime `libcuda.so.1` driver loader + embedded forward-compatible PTX, 100% GPU-resident VRAM forward pass, WMMA FP16 Tensor Core prefill GEMM (`128`-token tiles), YaRN RoPE + Mistral-3 dynamic Q scaling, coalesced column-major DeltaNet SSM |
 | **GPU (Portable / Vulkan)** | Cross-vendor via `/dev/dri/renderD128` | Hardware probing & scaffolded SPIR-V compute crate (`forge-backend-vulkan`) |
 | **Runtime** | Docker + Docker Compose v2 | Zero host Rust/CUDA toolchain installation; models stored in persistent Docker volume `/data/models` |
 

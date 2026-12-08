@@ -7,13 +7,13 @@
 use std::sync::Arc;
 
 use forge_backend::{
-    ComputeBackend, DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams, PinnedBuf, RopeParams,
+    ComputeBackend, DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams, PinnedBuf,
 };
 use forge_core::{DType, ForgeError, Result, TensorView};
 
 use crate::{DeltaNetProjs, LayerMixer, ModelArch, TransformerModel};
 
-pub const MAX_GPU_TILE: usize = 32;
+pub const MAX_GPU_TILE: usize = 128;
 
 /// Live memory tiering telemetry exposed via `/api/diagnostics` and `forge diag`.
 #[derive(Debug, Clone)]
@@ -383,7 +383,7 @@ impl GpuModelWeights {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(default_reserve_mb);
-        let scratch_and_out = 64 * 1024 * 1024 + out_tv.data.len() + reserve_mb * 1024 * 1024;
+        let scratch_and_out = 128 * 1024 * 1024 + out_tv.data.len() + reserve_mb * 1024 * 1024;
         let per_layer_sizes: Vec<usize> = (0..model.layers.len())
             .map(|l| layer_weight_bytes(model, l))
             .collect();
@@ -1309,30 +1309,8 @@ fn apply_attn_core(
         gpu.gpu_qk_norm(st.d_k, kn, batch * cfg.n_kv_heads, cfg.head_dim, cfg.rms_eps)?;
     }
 
-    gpu.gpu_rope(
-        st.d_q,
-        batch,
-        RopeParams {
-            n_heads: cfg.n_heads,
-            head_dim: cfg.head_dim,
-            rot_dim: cfg.rot_dim,
-            pos: rope_start_pos,
-            freq_base: cfg.rope_freq_base,
-            neox: cfg.neox_rope,
-        },
-    )?;
-    gpu.gpu_rope(
-        st.d_k,
-        batch,
-        RopeParams {
-            n_heads: cfg.n_kv_heads,
-            head_dim: cfg.head_dim,
-            rot_dim: cfg.rot_dim,
-            pos: rope_start_pos,
-            freq_base: cfg.rope_freq_base,
-            neox: cfg.neox_rope,
-        },
-    )?;
+    gpu.gpu_rope(st.d_q, batch, cfg.rope_params(cfg.n_heads, rope_start_pos, true))?;
+    gpu.gpu_rope(st.d_k, batch, cfg.rope_params(cfg.n_kv_heads, rope_start_pos, false))?;
 
     let kv_layer = st.kv[l]
         .as_ref()

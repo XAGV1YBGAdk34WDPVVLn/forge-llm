@@ -39,6 +39,11 @@ pub struct ModelConfig {
     pub rms_eps: f32,
     pub rope_freq_base: f32,
     pub neox_rope: bool,
+    pub rope_yarn_factor: f32,
+    pub rope_yarn_orig_ctx: usize,
+    pub rope_yarn_beta_fast: f32,
+    pub rope_yarn_beta_slow: f32,
+    pub attn_temp_scale: f32,
     pub tie_embeddings: bool,
     // Hybrid SSM / Gated DeltaNet parameters (Qwen3.5)
     pub ssm_conv_kernel: usize,
@@ -110,6 +115,28 @@ impl ModelConfig {
         let rope_freq_base = gguf
             .get_f32(&format!("{arch_name}.rope.freq_base"))
             .unwrap_or(10000.0);
+        let rope_scaling_type = gguf
+            .get_str(&format!("{arch_name}.rope.scaling.type"))
+            .unwrap_or("none");
+        let rope_yarn_factor = if rope_scaling_type == "yarn" {
+            gguf.get_f32(&format!("{arch_name}.rope.scaling.factor"))
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let rope_yarn_orig_ctx = gguf
+            .get_u32(&format!("{arch_name}.rope.scaling.original_context_length"))
+            .map(|v| v as usize)
+            .unwrap_or(0);
+        let rope_yarn_beta_fast = gguf
+            .get_f32(&format!("{arch_name}.rope.scaling.yarn_beta_fast"))
+            .unwrap_or(32.0);
+        let rope_yarn_beta_slow = gguf
+            .get_f32(&format!("{arch_name}.rope.scaling.yarn_beta_slow"))
+            .unwrap_or(1.0);
+        let attn_temp_scale = gguf
+            .get_f32(&format!("{arch_name}.attention.temperature_scale"))
+            .unwrap_or(0.0);
 
         let embd = gguf.tensor("token_embd.weight")?;
         let vocab_size = embd.rows();
@@ -157,6 +184,11 @@ impl ModelConfig {
             rms_eps,
             rope_freq_base,
             neox_rope,
+            rope_yarn_factor,
+            rope_yarn_orig_ctx,
+            rope_yarn_beta_fast,
+            rope_yarn_beta_slow,
+            attn_temp_scale,
             tie_embeddings,
             ssm_conv_kernel,
             ssm_state_size,
@@ -169,6 +201,23 @@ impl ModelConfig {
     #[inline]
     pub fn ssm_qkv_dim(&self) -> usize {
         self.ssm_group_count * self.ssm_state_size * 2 + self.ssm_inner_size
+    }
+
+    #[inline]
+    pub fn rope_params(&self, n_heads: usize, pos: usize, is_query: bool) -> RopeParams {
+        RopeParams {
+            n_heads,
+            head_dim: self.head_dim,
+            rot_dim: self.rot_dim,
+            pos,
+            freq_base: self.rope_freq_base,
+            neox: self.neox_rope,
+            yarn_factor: self.rope_yarn_factor,
+            yarn_orig_ctx: self.rope_yarn_orig_ctx,
+            yarn_beta_fast: self.rope_yarn_beta_fast,
+            yarn_beta_slow: self.rope_yarn_beta_slow,
+            attn_temp_scale: if is_query { self.attn_temp_scale } else { 0.0 },
+        }
     }
 }
 
@@ -1012,28 +1061,8 @@ impl TransformerModel {
                         }
                     }
 
-                    self.backend.rope(
-                        q,
-                        RopeParams {
-                            n_heads: cfg.n_heads,
-                            head_dim: cfg.head_dim,
-                            rot_dim: cfg.rot_dim,
-                            pos: rope_pos,
-                            freq_base: cfg.rope_freq_base,
-                            neox: cfg.neox_rope,
-                        },
-                    );
-                    self.backend.rope(
-                        k,
-                        RopeParams {
-                            n_heads: cfg.n_kv_heads,
-                            head_dim: cfg.head_dim,
-                            rot_dim: cfg.rot_dim,
-                            pos: rope_pos,
-                            freq_base: cfg.rope_freq_base,
-                            neox: cfg.neox_rope,
-                        },
-                    );
+                    self.backend.rope(q, cfg.rope_params(cfg.n_heads, rope_pos, true));
+                    self.backend.rope(k, cfg.rope_params(cfg.n_kv_heads, rope_pos, false));
 
                     let cache_off = kv_pos * kv_dim;
                     kv.k[l][cache_off..cache_off + kv_dim].copy_from_slice(k);
@@ -1392,28 +1421,8 @@ impl TransformerModel {
                             }
                         }
 
-                        self.backend.rope(
-                            &mut q_tok,
-                            RopeParams {
-                                n_heads: cfg.n_heads,
-                                head_dim: cfg.head_dim,
-                                rot_dim: cfg.rot_dim,
-                                pos: rope_pos,
-                                freq_base: cfg.rope_freq_base,
-                                neox: cfg.neox_rope,
-                            },
-                        );
-                        self.backend.rope(
-                            k_sl,
-                            RopeParams {
-                                n_heads: cfg.n_kv_heads,
-                                head_dim: cfg.head_dim,
-                                rot_dim: cfg.rot_dim,
-                                pos: rope_pos,
-                                freq_base: cfg.rope_freq_base,
-                                neox: cfg.neox_rope,
-                            },
-                        );
+                        self.backend.rope(&mut q_tok, cfg.rope_params(cfg.n_heads, rope_pos, true));
+                        self.backend.rope(k_sl, cfg.rope_params(cfg.n_kv_heads, rope_pos, false));
 
                         let cache_off = kv_pos * kv_dim;
                         kv.k[l][cache_off..cache_off + kv_dim].copy_from_slice(k_sl);

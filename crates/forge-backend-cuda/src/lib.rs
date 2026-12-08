@@ -248,6 +248,13 @@ struct CudaKernels {
     deltanet_conv1d_silu: *mut c_void,
     deltanet_l2norm_qk: *mut c_void,
     deltanet_recurrence: *mut c_void,
+    dequant_f32_to_f16: *mut c_void,
+    dequant_bf16_to_f16: *mut c_void,
+    dequant_q4_0_to_f16: *mut c_void,
+    dequant_q8_0_to_f16: *mut c_void,
+    dequant_q4_k_to_f16: *mut c_void,
+    dequant_q6_k_to_f16: *mut c_void,
+    gemm_f16_wmma_nt: *mut c_void,
 }
 
 #[cfg(target_os = "linux")]
@@ -268,6 +275,12 @@ struct CudaState {
     d_out1_cap: usize,
     d_out2: u64,
     d_out2_cap: usize,
+    /// Reusable FP16 scratch buffers for Tensor Core prefill GEMM (lazily allocated when batch >= 16).
+    d_x_f16: u64,
+    d_x_f16_cap: usize,
+    d_w_f16: u64,
+    d_w_f16_cap: usize,
+    use_tc_gemm: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -407,6 +420,159 @@ impl CudaState {
         let grid_y = (batch as u32).div_ceil(4);
         self.launch(func, (grid_x, grid_y, 1), (32, 8, 1), &mut params, "matvec")
     }
+
+    fn row_bytes_for(dtype: DType, cols: usize) -> Option<usize> {
+        match dtype {
+            DType::F32 => Some(cols * 4),
+            DType::F16 | DType::BF16 => Some(cols * 2),
+            DType::Q4_0 if cols.is_multiple_of(32) => Some((cols / 32) * 18),
+            DType::Q8_0 if cols.is_multiple_of(32) => Some((cols / 32) * 34),
+            DType::Q4K if cols.is_multiple_of(256) => Some((cols / 256) * 144),
+            DType::Q6K if cols.is_multiple_of(256) => Some((cols / 256) * 210),
+            _ => None,
+        }
+    }
+
+    /// Strip-mined dequant-to-FP16 + WMMA Tensor Core GEMM for fast prefill (`batch >= 16`).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_tc_gemm(
+        &mut self,
+        d_weight: u64,
+        dtype: DType,
+        rows: usize,
+        cols: usize,
+        d_x: u64,
+        d_out: u64,
+        batch: usize,
+    ) -> Result<()> {
+        const TC_W_F16_ELEMS: usize = 16 * 1024 * 1024; // 32 MiB reusable FP16 weight strip
+        let Some(r_bytes) = Self::row_bytes_for(dtype, cols) else {
+            return Err(ForgeError::Backend(format!("unsupported TC GEMM dtype/cols {dtype:?}/{cols}")));
+        };
+
+        // 1. Convert X[batch, cols] FP32 -> FP16 once
+        let x_elems = batch * cols;
+        let x_bytes = x_elems * 2;
+        let mut x_ptr = self.d_x_f16;
+        let mut x_cap = self.d_x_f16_cap;
+        let d_x_f16 = self.ensure_buf(&mut x_ptr, &mut x_cap, x_bytes)?;
+        self.d_x_f16 = x_ptr;
+        self.d_x_f16_cap = x_cap;
+        {
+            let mut src = d_x;
+            let mut dst = d_x_f16;
+            let mut n_i = x_elems as c_int;
+            let mut params: [*mut c_void; 3] = [
+                (&mut src as *mut u64).cast(),
+                (&mut dst as *mut u64).cast(),
+                (&mut n_i as *mut c_int).cast(),
+            ];
+            let grid_x = (x_elems as u32).div_ceil(256);
+            self.launch(self.k.dequant_f32_to_f16, (grid_x, 1, 1), (256, 1, 1), &mut params, "x_to_f16")?;
+        }
+
+        // 2. Strip-mine rows into reusable 32 MiB FP16 weight buffer (zero-copy if already F16!)
+        let max_rows = (TC_W_F16_ELEMS / cols.max(1)).max(1);
+        let step_rows = if dtype == DType::F16 {
+            rows
+        } else if max_rows >= 64 {
+            ((max_rows / 64) * 64).min(rows)
+        } else {
+            max_rows.min(rows)
+        };
+
+        let d_w_f16 = if dtype == DType::F16 {
+            0u64
+        } else {
+            let need_w_bytes = step_rows * cols * 2;
+            let mut w_ptr = self.d_w_f16;
+            let mut w_cap = self.d_w_f16_cap;
+            let buf = self.ensure_buf(&mut w_ptr, &mut w_cap, need_w_bytes)?;
+            self.d_w_f16 = w_ptr;
+            self.d_w_f16_cap = w_cap;
+            buf
+        };
+
+        let mut row_off = 0usize;
+        while row_off < rows {
+            let cur_rows = (rows - row_off).min(step_rows);
+            let w_src = d_weight + (row_off * r_bytes) as u64;
+            let w_f16_ptr = match dtype {
+                DType::F16 => w_src,
+                DType::F32 => {
+                    let n = cur_rows * cols;
+                    let mut s = w_src;
+                    let mut d = d_w_f16;
+                    let mut n_i = n as c_int;
+                    let mut p: [*mut c_void; 3] = [
+                        (&mut s as *mut u64).cast(),
+                        (&mut d as *mut u64).cast(),
+                        (&mut n_i as *mut c_int).cast(),
+                    ];
+                    self.launch(self.k.dequant_f32_to_f16, ((n as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut p, "dq_f32")?;
+                    d_w_f16
+                }
+                DType::BF16 => {
+                    let n = cur_rows * cols;
+                    let mut s = w_src;
+                    let mut d = d_w_f16;
+                    let mut n_i = n as c_int;
+                    let mut p: [*mut c_void; 3] = [
+                        (&mut s as *mut u64).cast(),
+                        (&mut d as *mut u64).cast(),
+                        (&mut n_i as *mut c_int).cast(),
+                    ];
+                    self.launch(self.k.dequant_bf16_to_f16, ((n as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut p, "dq_bf16")?;
+                    d_w_f16
+                }
+                DType::Q4_0 | DType::Q8_0 | DType::Q4K | DType::Q6K => {
+                    let (func, qk) = match dtype {
+                        DType::Q4_0 => (self.k.dequant_q4_0_to_f16, 32usize),
+                        DType::Q8_0 => (self.k.dequant_q8_0_to_f16, 32usize),
+                        DType::Q4K => (self.k.dequant_q4_k_to_f16, 256usize),
+                        DType::Q6K => (self.k.dequant_q6_k_to_f16, 256usize),
+                        _ => unreachable!(),
+                    };
+                    let total_blocks = cur_rows * (cols / qk);
+                    let mut s = w_src;
+                    let mut d = d_w_f16;
+                    let mut nb_i = total_blocks as c_int;
+                    let mut p: [*mut c_void; 3] = [
+                        (&mut s as *mut u64).cast(),
+                        (&mut d as *mut u64).cast(),
+                        (&mut nb_i as *mut c_int).cast(),
+                    ];
+                    self.launch(func, ((total_blocks as u32).div_ceil(4), 1, 1), (32, 4, 1), &mut p, "dq_quant")?;
+                    d_w_f16
+                }
+                other => {
+                    return Err(ForgeError::Backend(format!("unsupported TC GEMM dtype {other:?}")));
+                }
+            };
+
+            let mut px = d_x_f16;
+            let mut pw = w_f16_ptr;
+            let mut po = d_out + (row_off * std::mem::size_of::<f32>()) as u64;
+            let mut b_i = batch as c_int;
+            let mut r_i = cur_rows as c_int;
+            let mut c_i = cols as c_int;
+            let mut stride_i = rows as c_int;
+            let mut p: [*mut c_void; 7] = [
+                (&mut px as *mut u64).cast(),
+                (&mut pw as *mut u64).cast(),
+                (&mut po as *mut u64).cast(),
+                (&mut b_i as *mut c_int).cast(),
+                (&mut r_i as *mut c_int).cast(),
+                (&mut c_i as *mut c_int).cast(),
+                (&mut stride_i as *mut c_int).cast(),
+            ];
+            let gx = (cur_rows as u32).div_ceil(64);
+            let gy = (batch as u32).div_ceil(32);
+            self.launch(self.k.gemm_f16_wmma_nt, (gx, gy, 1), (128, 1, 1), &mut p, "gemm_wmma")?;
+            row_off += cur_rows;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -417,7 +583,7 @@ impl Drop for CudaState {
                 // SAFETY: Each `dptr` was allocated via `cuMemAlloc_v2` in this context.
                 let _ = unsafe { (self.api.cu_mem_free)(dptr) };
             }
-            for dptr in [self.d_x, self.d_out1, self.d_out2] {
+            for dptr in [self.d_x, self.d_out1, self.d_out2, self.d_x_f16, self.d_w_f16] {
                 if dptr != 0 {
                     // SAFETY: Buffer allocated via `cuMemAlloc_v2`.
                     let _ = unsafe { (self.api.cu_mem_free)(dptr) };
@@ -565,7 +731,18 @@ impl CudaBackend {
             deltanet_conv1d_silu: get_fn("deltanet_conv1d_silu")?,
             deltanet_l2norm_qk: get_fn("deltanet_l2norm_qk")?,
             deltanet_recurrence: get_fn("deltanet_recurrence")?,
+            dequant_f32_to_f16: get_fn("dequant_f32_to_f16")?,
+            dequant_bf16_to_f16: get_fn("dequant_bf16_to_f16")?,
+            dequant_q4_0_to_f16: get_fn("dequant_q4_0_to_f16")?,
+            dequant_q8_0_to_f16: get_fn("dequant_q8_0_to_f16")?,
+            dequant_q4_k_to_f16: get_fn("dequant_q4_k_to_f16")?,
+            dequant_q6_k_to_f16: get_fn("dequant_q6_k_to_f16")?,
+            gemm_f16_wmma_nt: get_fn("gemm_f16_wmma_nt")?,
         };
+
+        let use_tc_gemm = std::env::var("FORGE_DISABLE_TC_GEMM")
+            .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
 
         let state = CudaState {
             api,
@@ -583,6 +760,11 @@ impl CudaBackend {
             d_out1_cap: 0,
             d_out2: 0,
             d_out2_cap: 0,
+            d_x_f16: 0,
+            d_x_f16_cap: 0,
+            d_w_f16: 0,
+            d_w_f16_cap: 0,
+            use_tc_gemm,
         };
 
         Ok(Self {
@@ -881,11 +1063,14 @@ impl GpuBackend for CudaBackend {
         if batch == 0 {
             return Ok(());
         }
-        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        if st.use_tc_gemm && batch >= 16 && CudaState::row_bytes_for(dtype, cols).is_some() {
+            return st.launch_tc_gemm(d_weight.0, dtype, rows, cols, x.0, out.0, batch);
+        }
         let Some(func) = st.kernel_for(dtype) else {
             return Err(ForgeError::Backend(format!("unsupported GPU matvec dtype {dtype:?}")));
         };
-        st.bind_ctx()?;
         st.launch_matvec_inner(
             func,
             d_weight.0,
@@ -1048,7 +1233,12 @@ impl GpuBackend for CudaBackend {
         let mut sp = p.pos as c_int;
         let mut fb = p.freq_base;
         let mut neox = i32::from(p.neox);
-        let mut params: [*mut c_void; 7] = [
+        let mut yf = p.yarn_factor;
+        let mut yo = p.yarn_orig_ctx as c_int;
+        let mut ybf = p.yarn_beta_fast;
+        let mut ybs = p.yarn_beta_slow;
+        let mut ats = p.attn_temp_scale;
+        let mut params: [*mut c_void; 12] = [
             (&mut dv as *mut u64).cast(),
             (&mut nh as *mut c_int).cast(),
             (&mut hd as *mut c_int).cast(),
@@ -1056,6 +1246,11 @@ impl GpuBackend for CudaBackend {
             (&mut sp as *mut c_int).cast(),
             (&mut fb as *mut f32).cast(),
             (&mut neox as *mut c_int).cast(),
+            (&mut yf as *mut f32).cast(),
+            (&mut yo as *mut c_int).cast(),
+            (&mut ybf as *mut f32).cast(),
+            (&mut ybs as *mut f32).cast(),
+            (&mut ats as *mut f32).cast(),
         ];
         let half = (p.rot_dim / 2).max(1) as u32;
         st.launch(
@@ -1551,9 +1746,38 @@ impl ComputeBackend for CudaBackend {
         let half = p.rot_dim / 2;
         let pos_f = p.pos as f32;
         let inv_rot = 2.0f32 / (p.rot_dim as f32);
+        let use_yarn = p.yarn_factor > 1.0 && p.yarn_orig_ctx > 0;
+        let (low, high) = if use_yarn {
+            let two_pi = std::f32::consts::TAU;
+            let denom = 2.0 * p.freq_base.ln();
+            let orig = p.yarn_orig_ctx as f32;
+            let rd = p.rot_dim as f32;
+            let l = (rd * (orig / (p.yarn_beta_fast * two_pi)).ln() / denom).floor().max(0.0);
+            let h = (rd * (orig / (p.yarn_beta_slow * two_pi)).ln() / denom)
+                .ceil()
+                .min((half.saturating_sub(1)) as f32);
+            (l, h)
+        } else {
+            (0.0, 0.0)
+        };
+        let q_scale = if p.attn_temp_scale != 0.0 && p.yarn_orig_ctx > 0 {
+            let bucket = (pos_f / (p.yarn_orig_ctx as f32)).floor();
+            1.0 + p.attn_temp_scale * (1.0 + bucket).ln()
+        } else {
+            1.0
+        };
         for i in 0..half {
-            let freq = 1.0f32 / p.freq_base.powf((i as f32) * inv_rot);
-            let (sin_a, cos_a) = (pos_f * freq).sin_cos();
+            let inv_extrap = 1.0f32 / p.freq_base.powf((i as f32) * inv_rot);
+            let freq = if use_yarn {
+                let inv_interp = inv_extrap / p.yarn_factor;
+                let ramp = (((i as f32) - low) / (high - low).max(0.001)).clamp(0.0, 1.0);
+                inv_interp * ramp + inv_extrap * (1.0 - ramp)
+            } else {
+                inv_extrap
+            };
+            let (s0, c0) = (pos_f * freq).sin_cos();
+            let sin_a = s0 * q_scale;
+            let cos_a = c0 * q_scale;
             if p.neox {
                 for h in 0..p.n_heads {
                     let base = h * p.head_dim;
@@ -1569,6 +1793,14 @@ impl ComputeBackend for CudaBackend {
                     let x1 = vec[base + 1];
                     vec[base] = x0 * cos_a - x1 * sin_a;
                     vec[base + 1] = x0 * sin_a + x1 * cos_a;
+                }
+            }
+        }
+        if q_scale != 1.0 && p.rot_dim < p.head_dim {
+            for h in 0..p.n_heads {
+                let base = h * p.head_dim;
+                for v in &mut vec[base + p.rot_dim..base + p.head_dim] {
+                    *v *= q_scale;
                 }
             }
         }

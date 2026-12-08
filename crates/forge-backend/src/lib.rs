@@ -18,6 +18,16 @@ pub struct RopeParams {
     pub pos: usize,
     pub freq_base: f32,
     pub neox: bool,
+    /// YaRN context extension factor (`> 1.0` enables YaRN NTK-by-parts scaling; `1.0` = standard RoPE).
+    pub yarn_factor: f32,
+    /// Original pretraining context length for YaRN and Mistral-3 / Llama-4 dynamic Q scaling (e.g. `8192`).
+    pub yarn_orig_ctx: usize,
+    /// YaRN high-frequency boundary (`beta_fast`, default `32.0`).
+    pub yarn_beta_fast: f32,
+    /// YaRN low-frequency boundary (`beta_slow`, default `1.0`).
+    pub yarn_beta_slow: f32,
+    /// Mistral-3 / Llama-4 dynamic Q attention temperature scale (`0.0` = disabled; `0.1` for Devstral-2, Q only).
+    pub attn_temp_scale: f32,
 }
 
 /// Opaque device buffer handle (CUDA `CUdeviceptr` or Vulkan buffer ID) for zero-PCIe GPU-resident execution.
