@@ -87,6 +87,19 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         raw: bool,
     },
+    /// Benchmark prompt prefill (`pp`) and token generation (`tg`) apples-to-apples with llama-bench
+    Bench {
+        model: String,
+        /// Comma-separated prompt lengths (e.g. `512,2048`)
+        #[arg(short = 'p', long, default_value = "512,2048")]
+        prompt_lens: String,
+        /// Number of decode tokens to benchmark (`tg`)
+        #[arg(short = 'n', long, default_value_t = 128)]
+        gen_tokens: usize,
+        /// Repetitions per benchmark (after 1 warmup pass)
+        #[arg(short = 'r', long, default_value_t = 3)]
+        reps: usize,
+    },
     /// Start the OpenAI + Ollama-compatible HTTP server & local Web UI
     Serve {
         #[arg(long, env = "FORGE_HOST", default_value = "0.0.0.0")]
@@ -238,6 +251,71 @@ async fn main() {
                 stats.generated_tokens,
                 stats.decode_tok_s()
             );
+        }
+        Commands::Bench {
+            model,
+            prompt_lens,
+            gen_tokens,
+            reps,
+        } => {
+            let path = hub.resolve(&model).expect("resolve model");
+            let gguf = GgufFile::open(&path).expect("open gguf");
+            let loaded = TransformerModel::load(gguf, Arc::clone(&backend)).expect("load model");
+            let be_info = backend.info();
+            eprintln!(
+                "[ForgeBench] {} | arch={} | backend={}",
+                loaded.config.name, loaded.config.arch_name, be_info.device
+            );
+            let mut cache = forge_model::ModelSessionCache::new(&loaded);
+            let greedy = SamplerConfig {
+                temperature: 0.0,
+                repeat_penalty: 1.0,
+                ..Default::default()
+            };
+            // Warmup pass (populates OS page cache for Tier-1 host weights + JIT caches, matching llama-bench)
+            let warm_prompt = "hello ".repeat(64);
+            let _ = loaded
+                .generate_with_cache(&warm_prompt, None, 4, greedy.clone(), &mut cache, |_, _, _| {}, |_| {})
+                .expect("warmup failed");
+
+            let summarize = |vals: &[f64]| -> (f64, f64) {
+                let mean = vals.iter().sum::<f64>() / (vals.len().max(1) as f64);
+                let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (vals.len().max(1) as f64);
+                (mean, var.sqrt())
+            };
+
+            let pp_list: Vec<usize> = prompt_lens
+                .split(',')
+                .filter_map(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .collect();
+
+            for &pp in &pp_list {
+                let prompt = "hello ".repeat(pp.saturating_sub(1).max(1));
+                let mut scores = Vec::with_capacity(reps);
+                for _ in 0..reps {
+                    cache.clear();
+                    let st = loaded
+                        .generate_with_cache(&prompt, None, 1, greedy.clone(), &mut cache, |_, _, _| {}, |_| {})
+                        .expect("pp bench failed");
+                    scores.push(st.prefill_tok_s());
+                }
+                let (mean, std) = summarize(&scores);
+                println!("| {:<28} | {:>10} | {:>10.2} ± {:<6.2} t/s |", loaded.config.name, format!("pp{pp}"), mean, std);
+            }
+            if gen_tokens > 0 {
+                let prompt = "hello ";
+                let mut scores = Vec::with_capacity(reps);
+                for _ in 0..reps {
+                    cache.clear();
+                    let st = loaded
+                        .generate_with_cache(prompt, None, gen_tokens, greedy.clone(), &mut cache, |_, _, _| {}, |_| {})
+                        .expect("tg bench failed");
+                    scores.push(st.decode_tok_s());
+                }
+                let (mean, std) = summarize(&scores);
+                println!("| {:<28} | {:>10} | {:>10.2} ± {:<6.2} t/s |", loaded.config.name, format!("tg{gen_tokens}"), mean, std);
+            }
         }
         Commands::Serve { host, port, web_dir } => {
             let addr: SocketAddr = format!("{host}:{port}").parse().expect("valid socket addr");

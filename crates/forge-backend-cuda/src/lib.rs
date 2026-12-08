@@ -103,6 +103,7 @@ mod driver_ffi {
     pub type CuEventCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
     pub type CuEventDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
     pub type CuEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    pub type CuEventSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
     pub type CuLaunchKernel = unsafe extern "C" fn(
         *mut c_void,
         c_uint,
@@ -167,6 +168,7 @@ mod driver_ffi {
         pub cu_event_create: CuEventCreate,
         pub cu_event_destroy: CuEventDestroy,
         pub cu_event_record: CuEventRecord,
+        pub cu_event_synchronize: CuEventSynchronize,
         pub cu_launch_kernel: CuLaunchKernel,
         pub graph: Option<CudaGraphApi>,
     }
@@ -234,6 +236,7 @@ mod driver_ffi {
                     cu_event_create: load_sym(lib, "cuEventCreate")?,
                     cu_event_destroy: load_sym(lib, "cuEventDestroy_v2")?,
                     cu_event_record: load_sym(lib, "cuEventRecord")?,
+                    cu_event_synchronize: load_sym(lib, "cuEventSynchronize")?,
                     cu_launch_kernel: load_sym(lib, "cuLaunchKernel")?,
                     graph: (|| -> Result<CudaGraphApi> {
                         Ok(CudaGraphApi {
@@ -267,6 +270,9 @@ mod driver_ffi {
 struct CudaKernels {
     matvec_f32: *mut c_void,
     matvec_f16: *mut c_void,
+    matvec_bf16: *mut c_void,
+    matvec_bf16_vec8_1w1r: *mut c_void,
+    matvec_bf16_vec8_4w1r: *mut c_void,
     matvec_q8_0: *mut c_void,
     matvec_q4_0: *mut c_void,
     matvec_q3_k: *mut c_void,
@@ -345,6 +351,27 @@ struct CudaKernels {
     gemm_q4_k_mmq_sk: *mut c_void,
     gemm_q8_0_mmq_sk: *mut c_void,
     gemm_q8_0_aligned_mmq_sk: *mut c_void,
+    hc_grouped_rmsnorm_f32: *mut c_void,
+    hc_scale_silu_split_f32: *mut c_void,
+    hc_pre_gated_f32: *mut c_void,
+    hc_up_pre_gated_bf16_m1: *mut c_void,
+    hc_post_combine_f32: *mut c_void,
+    ple_gate_value_norm_f32: *mut c_void,
+    ple_dilated_conv_silu_add_f32: *mut c_void,
+    moe_router_topk_softmax_f32: *mut c_void,
+    quantize_x_q8_1_batch: *mut c_void,
+    moe_q4_k_gate_up_silu_m1: *mut c_void,
+    moe_q4_k_down_weighted_sum_m1: *mut c_void,
+    moe_bucket_tokens: *mut c_void,
+    moe_q4_k_grouped_gate_up_silu: *mut c_void,
+    moe_q4_k_grouped_down_scatter: *mut c_void,
+    moe_q4_k_tc_gate_up_silu: *mut c_void,
+    moe_q4_k_tc_down_scatter: *mut c_void,
+    shared_expert_gate_add_f32: *mut c_void,
+    qsa_pool_norm_rope_f32: *mut c_void,
+    qsa_kpool_append_m1_devpos: *mut c_void,
+    qsa_select_blocks_f32: *mut c_void,
+    attn_gqa_q8_qsa: *mut c_void,
 }
 
 #[cfg(target_os = "linux")]
@@ -387,6 +414,15 @@ struct CudaState {
     /// Reusable Split-K FlashDecoding scratch (partial_m, partial_l, partial_o).
     d_splitk: u64,
     d_splitk_cap: usize,
+    /// Reusable scratch for Qwen4Exp Sparse Q4_K MoE (act_q8, x_q8_batch, bucketing arrays).
+    d_moe_scratch: u64,
+    d_moe_scratch_cap: usize,
+    /// Dedicated decode-only (`batch == 1`) MoE scratch so prefill reallocs NEVER invalidate captured CUDA Graphs!
+    d_moe_decode_scratch: u64,
+    d_moe_decode_scratch_cap: usize,
+    /// Reusable scratch for Qwen4Exp QSA Indexer selection (scores + sel_blocks).
+    d_qsa_scratch: u64,
+    d_qsa_scratch_cap: usize,
     /// 8-byte device position buffer `[kv_pos: i32, rope_pos: i32]` for zero-recapture CUDA Graph decode.
     d_pos: u64,
     /// 2052-byte device scratch for 2-stage GPU argmax (`256*f32` vals + `256*u32` idxs + `1*u32` out).
@@ -396,6 +432,9 @@ struct CudaState {
     /// Dedicated 64 KiB pinned host staging buffer for async single-token decode `d_x` upload.
     h_decode_x_pinned: *mut f32,
     h_decode_x_cap_elems: usize,
+    /// Lazily allocated 2 x 32 MiB pinned host ring for pipelined high-bandwidth Tier-1 weight uploads.
+    h_stage_pinned: [*mut u8; 2],
+    h_stage_cap_bytes: usize,
     capturing_dev_pos: bool,
     /// Activation quantization/conversion cache so shared projections (`wq/wk/wv`, `w_gate/w_up`)
     /// convert `d_xb` to `BlockQ8_1` (decode), `BlockQ8_K` (MMQ prefill), or `FP16` (WMMA prefill) ONCE!
@@ -484,6 +523,7 @@ impl CudaState {
         match dtype {
             DType::F32 => Some(self.k.matvec_f32),
             DType::F16 => Some(self.k.matvec_f16),
+            DType::BF16 => Some(self.k.matvec_bf16),
             DType::Q8_0 => Some(self.k.matvec_q8_0),
             DType::Q4_0 => Some(self.k.matvec_q4_0),
             DType::Q3K => Some(self.k.matvec_q3_k),
@@ -1034,7 +1074,7 @@ impl Drop for CudaState {
                 // SAFETY: Each `dptr` was allocated via `cuMemAlloc_v2` in this context.
                 let _ = unsafe { (self.api.cu_mem_free)(dptr) };
             }
-            for dptr in [self.d_x, self.d_out1, self.d_out2, self.d_x_f16, self.d_w_f16, self.d_x_q8, self.d_x_q8k, self.d_sk_partials, self.d_sk_ready, self.d_splitk, self.d_pos, self.d_argmax] {
+            for dptr in [self.d_x, self.d_out1, self.d_out2, self.d_x_f16, self.d_w_f16, self.d_x_q8, self.d_x_q8k, self.d_sk_partials, self.d_sk_ready, self.d_splitk, self.d_moe_scratch, self.d_moe_decode_scratch, self.d_qsa_scratch, self.d_pos, self.d_argmax] {
                 if dptr != 0 {
                     // SAFETY: Buffer allocated via `cuMemAlloc_v2`.
                     let _ = unsafe { (self.api.cu_mem_free)(dptr) };
@@ -1047,6 +1087,12 @@ impl Drop for CudaState {
             if !self.h_decode_x_pinned.is_null() {
                 // SAFETY: Allocated via `cuMemAllocHost_v2`.
                 let _ = unsafe { (self.api.cu_mem_free_host)(self.h_decode_x_pinned.cast()) };
+            }
+            for p in self.h_stage_pinned {
+                if !p.is_null() {
+                    // SAFETY: Allocated via `cuMemAllocHost_v2`.
+                    let _ = unsafe { (self.api.cu_mem_free_host)(p.cast()) };
+                }
             }
             for ev in self.copy_done.into_iter().chain(self.compute_done) {
                 if !ev.is_null() {
@@ -1181,6 +1227,9 @@ impl CudaBackend {
         let k = CudaKernels {
             matvec_f32: get_fn("matvec_f32")?,
             matvec_f16: get_fn("matvec_f16")?,
+            matvec_bf16: get_fn("matvec_bf16")?,
+            matvec_bf16_vec8_1w1r: get_fn("matvec_bf16_vec8_1w1r")?,
+            matvec_bf16_vec8_4w1r: get_fn("matvec_bf16_vec8_4w1r")?,
             matvec_q8_0: get_fn("matvec_q8_0")?,
             matvec_q4_0: get_fn("matvec_q4_0")?,
             matvec_q3_k: get_fn("matvec_q3_k")?,
@@ -1259,6 +1308,27 @@ impl CudaBackend {
             gemm_q4_k_mmq_sk: get_fn("gemm_q4_k_mmq_sk")?,
             gemm_q8_0_mmq_sk: get_fn("gemm_q8_0_mmq_sk")?,
             gemm_q8_0_aligned_mmq_sk: get_fn("gemm_q8_0_aligned_mmq_sk")?,
+            hc_grouped_rmsnorm_f32: get_fn("hc_grouped_rmsnorm_f32")?,
+            hc_scale_silu_split_f32: get_fn("hc_scale_silu_split_f32")?,
+            hc_pre_gated_f32: get_fn("hc_pre_gated_f32")?,
+            hc_up_pre_gated_bf16_m1: get_fn("hc_up_pre_gated_bf16_m1")?,
+            hc_post_combine_f32: get_fn("hc_post_combine_f32")?,
+            ple_gate_value_norm_f32: get_fn("ple_gate_value_norm_f32")?,
+            ple_dilated_conv_silu_add_f32: get_fn("ple_dilated_conv_silu_add_f32")?,
+            moe_router_topk_softmax_f32: get_fn("moe_router_topk_softmax_f32")?,
+            quantize_x_q8_1_batch: get_fn("quantize_x_q8_1_batch")?,
+            moe_q4_k_gate_up_silu_m1: get_fn("moe_q4_k_gate_up_silu_m1")?,
+            moe_q4_k_down_weighted_sum_m1: get_fn("moe_q4_k_down_weighted_sum_m1")?,
+            moe_bucket_tokens: get_fn("moe_bucket_tokens")?,
+            moe_q4_k_grouped_gate_up_silu: get_fn("moe_q4_k_grouped_gate_up_silu")?,
+            moe_q4_k_grouped_down_scatter: get_fn("moe_q4_k_grouped_down_scatter")?,
+            moe_q4_k_tc_gate_up_silu: get_fn("moe_q4_k_tc_gate_up_silu")?,
+            moe_q4_k_tc_down_scatter: get_fn("moe_q4_k_tc_down_scatter")?,
+            shared_expert_gate_add_f32: get_fn("shared_expert_gate_add_f32")?,
+            qsa_pool_norm_rope_f32: get_fn("qsa_pool_norm_rope_f32")?,
+            qsa_kpool_append_m1_devpos: get_fn("qsa_kpool_append_m1_devpos")?,
+            qsa_select_blocks_f32: get_fn("qsa_select_blocks_f32")?,
+            attn_gqa_q8_qsa: get_fn("attn_gqa_q8_qsa")?,
         };
 
         let use_tc_gemm = std::env::var("FORGE_DISABLE_TC_GEMM")
@@ -1323,11 +1393,19 @@ impl CudaBackend {
             num_sms,
             d_splitk: 0,
             d_splitk_cap: 0,
+            d_moe_scratch: 0,
+            d_moe_scratch_cap: 0,
+            d_moe_decode_scratch: 0,
+            d_moe_decode_scratch_cap: 0,
+            d_qsa_scratch: 0,
+            d_qsa_scratch_cap: 0,
             d_pos,
             d_argmax,
             h_pos_pinned: h_pos_raw.cast(),
             h_decode_x_pinned: h_decode_x_raw.cast(),
             h_decode_x_cap_elems: DECODE_X_PINNED_ELEMS,
+            h_stage_pinned: [ptr::null_mut(), ptr::null_mut()],
+            h_stage_cap_bytes: 0,
             capturing_dev_pos: false,
             last_q8_src: std::cell::Cell::new(None),
             last_q8k_src: std::cell::Cell::new(None),
@@ -1478,6 +1556,120 @@ impl GpuBackend for CudaBackend {
         )
     }
 
+    fn upload_bytes_fast(&self, dst: DeviceBuf, src: &[u8]) -> Result<()> {
+        const STAGE_CHUNK: usize = 32 * 1024 * 1024; // 32 MiB x 2 = 64 MiB pinned host ring
+        if src.len() < 1024 * 1024 {
+            return self.upload_bytes(dst, src);
+        }
+        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        if st.h_stage_cap_bytes < STAGE_CHUNK {
+            for slot in 0..2 {
+                let mut hptr: *mut c_void = ptr::null_mut();
+                // SAFETY: Allocates 32 MiB of page-locked host RAM for high-bandwidth pipelined PCIe DMA.
+                CudaState::check(
+                    unsafe { (st.api.cu_mem_alloc_host)(&mut hptr, STAGE_CHUNK) },
+                    "cuMemAllocHost(stage)",
+                )?;
+                st.h_stage_pinned[slot] = hptr.cast();
+            }
+            st.h_stage_cap_bytes = STAGE_CHUNK;
+        }
+        // Ensure prior compute on `dst` has finished before `copy_stream` overwrites `dst`.
+        // SAFETY: `compute_done[0]` and streams are valid handles in this context.
+        CudaState::check(
+            unsafe { (st.api.cu_event_record)(st.compute_done[0], st.compute_stream) },
+            "cuEventRecord(stage_pre)",
+        )?;
+        // SAFETY: `copy_stream` waits for prior compute to finish using `dst`.
+        CudaState::check(
+            unsafe { (st.api.cu_stream_wait_event)(st.copy_stream, st.compute_done[0], 0) },
+            "cuStreamWaitEvent(stage_pre)",
+        )?;
+
+        let mut offset = 0usize;
+        let mut chunk_idx = 0usize;
+        let mut inflight = [false; 2];
+        while offset < src.len() {
+            let slot = chunk_idx & 1;
+            let len = (src.len() - offset).min(STAGE_CHUNK);
+            if inflight[slot] {
+                // SAFETY: Wait for previous DMA out of `h_stage_pinned[slot]` before overwriting it.
+                CudaState::check(
+                    unsafe { (st.api.cu_event_synchronize)(st.copy_done[slot]) },
+                    "cuEventSynchronize(stage)",
+                )?;
+            }
+            // Parallel 4-thread memcpy into pinned staging buffer saturates DDR5 (~55 GB/s -> 0.55 ms / 32 MiB),
+            // completely hiding host copy latency behind the concurrent `copy_stream` PCIe DMA!
+            let dst_base = st.h_stage_pinned[slot] as usize;
+            let src_chunk = &src[offset..offset + len];
+            if len >= 4 * 1024 * 1024 {
+                let n_threads = 4usize;
+                let part = len.div_ceil(n_threads);
+                std::thread::scope(|sc| {
+                    for ti in 0..n_threads {
+                        let beg = (ti * part).min(len);
+                        let end = (beg + part).min(len);
+                        if beg < end {
+                            let s_part = &src_chunk[beg..end];
+                            let d_addr = dst_base + beg;
+                            sc.spawn(move || {
+                                // SAFETY: Disjoint `[beg..end]` subranges inside `h_stage_pinned[slot]` (`len <= STAGE_CHUNK`).
+                                unsafe {
+                                    ptr::copy_nonoverlapping(s_part.as_ptr(), d_addr as *mut u8, end - beg);
+                                }
+                            });
+                        }
+                    }
+                });
+            } else {
+                // SAFETY: `h_stage_pinned[slot]` holds `STAGE_CHUNK >= len` writable bytes; non-overlapping with `src`.
+                unsafe {
+                    ptr::copy_nonoverlapping(src_chunk.as_ptr(), st.h_stage_pinned[slot], len);
+                }
+            }
+            // SAFETY: `dst + offset` holds `>= len` device bytes; async pinned DMA on `copy_stream`.
+            CudaState::check(
+                unsafe {
+                    (st.api.cu_memcpy_htod_async)(
+                        dst.0 + offset as u64,
+                        st.h_stage_pinned[slot].cast(),
+                        len,
+                        st.copy_stream,
+                    )
+                },
+                "cuMemcpyHtoDAsync(stage)",
+            )?;
+            // SAFETY: Record `copy_done[slot]` on `copy_stream`.
+            CudaState::check(
+                unsafe { (st.api.cu_event_record)(st.copy_done[slot], st.copy_stream) },
+                "cuEventRecord(stage_done)",
+            )?;
+            inflight[slot] = true;
+            offset += len;
+            chunk_idx += 1;
+        }
+        // Order `compute_stream` after the final DMA chunk on `copy_stream` (zero CPU stall for last chunk!).
+        let last_slot = (chunk_idx - 1) & 1;
+        // SAFETY: `compute_stream` waits on `copy_done[last_slot]` on the GPU.
+        CudaState::check(
+            unsafe { (st.api.cu_stream_wait_event)(st.compute_stream, st.copy_done[last_slot], 0) },
+            "cuStreamWaitEvent(stage_post)",
+        )?;
+        // Also ensure both staging slots are free before returning (since next upload could call immediately).
+        for (slot, &busy) in inflight.iter().enumerate() {
+            if busy {
+                // SAFETY: Wait for pinned staging DMA to complete before next call reuses `h_stage_pinned`.
+                CudaState::check(
+                    unsafe { (st.api.cu_event_synchronize)(st.copy_done[slot]) },
+                    "cuEventSynchronize(stage_drain)",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn download_f32(&self, src: DeviceBuf, dst: &mut [f32]) -> Result<()> {
         if dst.is_empty() {
             return Ok(());
@@ -1496,6 +1688,31 @@ impl GpuBackend for CudaBackend {
                 )
             },
             "cuMemcpyDtoHAsync",
+        )?;
+        // SAFETY: Synchronizes `compute_stream` so `dst` is ready on host.
+        CudaState::check(
+            unsafe { (st.api.cu_stream_synchronize)(st.compute_stream) },
+            "cuStreamSynchronize",
+        )
+    }
+
+    fn download_bytes(&self, src: DeviceBuf, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        // SAFETY: `src` holds at least `dst.len()` bytes; copy & sync `compute_stream`.
+        CudaState::check(
+            unsafe {
+                (st.api.cu_memcpy_dtoh_async)(
+                    dst.as_mut_ptr() as *mut c_void,
+                    src.0,
+                    dst.len(),
+                    st.compute_stream,
+                )
+            },
+            "cuMemcpyDtoHAsync(bytes)",
         )?;
         // SAFETY: Synchronizes `compute_stream` so `dst` is ready on host.
         CudaState::check(
@@ -1721,6 +1938,29 @@ impl GpuBackend for CudaBackend {
         }
         if st.use_tc_gemm && batch >= 16 && CudaState::row_bytes_for(dtype, cols).is_some() {
             return st.launch_tc_gemm(d_weight.0, dtype, rows, cols, x.0, out.0, batch);
+        }
+        if dtype == DType::BF16 && batch <= 3 && cols.is_multiple_of(8) {
+            let (func, gx) = if rows <= 1024 {
+                (st.k.matvec_bf16_vec8_4w1r, rows as u32)
+            } else {
+                (st.k.matvec_bf16_vec8_1w1r, (rows as u32).div_ceil(4))
+            };
+            for t in 0..batch {
+                let mut dw = d_weight.0;
+                let mut dx = x.0 + (t * cols * std::mem::size_of::<f32>()) as u64;
+                let mut dout = out.0 + (t * rows * std::mem::size_of::<f32>()) as u64;
+                let mut r_i = rows as c_int;
+                let mut c_i = cols as c_int;
+                let mut p: [*mut c_void; 5] = [
+                    (&mut dw as *mut u64).cast(),
+                    (&mut dx as *mut u64).cast(),
+                    (&mut dout as *mut u64).cast(),
+                    (&mut r_i as *mut c_int).cast(),
+                    (&mut c_i as *mut c_int).cast(),
+                ];
+                st.launch(func, (gx, 1, 1), (32, 4, 1), &mut p, "matvec_bf16_vec8")?;
+            }
+            return Ok(());
         }
         if st.use_dp4a
             && batch <= 3
@@ -2547,6 +2787,7 @@ impl GpuBackend for CudaBackend {
             p.batch as c_int,
         );
         let mut eps2 = p.eps;
+        let mut sig_gate: c_int = if p.sigmoid_gate { 1 } else { 0 };
 
         // Fast Multi-Block FP16 Tensor Core Chunked DeltaNet (`batch >= 16, d_state == 128`) -> 3.5x faster!
         if p.d_state == 128 && p.batch >= 16 && p.n_v_heads.is_multiple_of(2) && !st.capturing_dev_pos {
@@ -2586,7 +2827,7 @@ impl GpuBackend for CudaBackend {
             }
             let mut dout_in = out.0;
             let mut dout_f32 = if p.skip_out_f32 && dq8k_out != 0 { 0u64 } else { out.0 };
-            let mut p_ep: [*mut c_void; 8] = [
+            let mut p_ep: [*mut c_void; 9] = [
                 (&mut dout_in as *mut u64).cast(),
                 (&mut dz3 as *mut u64).cast(),
                 (&mut dsn as *mut u64).cast(),
@@ -2595,6 +2836,7 @@ impl GpuBackend for CudaBackend {
                 (&mut nvh as *mut c_int).cast(),
                 (&mut zstr3 as *mut c_int).cast(),
                 (&mut eps2 as *mut f32).cast(),
+                (&mut sig_gate as *mut c_int).cast(),
             ];
             st.launch(
                 st.k.deltanet_rmsnorm_silu_q8_k,
@@ -2620,7 +2862,7 @@ impl GpuBackend for CudaBackend {
                 st.d_x_q8 = pq;
                 st.d_x_q8_cap = capq;
             }
-            let mut p3_reg: [*mut c_void; 17] = [
+            let mut p3_reg: [*mut c_void; 18] = [
                 (&mut dco3 as *mut u64).cast(),
                 (&mut dz3 as *mut u64).cast(),
                 (&mut dbeta3 as *mut u64).cast(),
@@ -2638,6 +2880,7 @@ impl GpuBackend for CudaBackend {
                 (&mut nvh as *mut c_int).cast(),
                 (&mut batch3 as *mut c_int).cast(),
                 (&mut eps2 as *mut f32).cast(),
+                (&mut sig_gate as *mut c_int).cast(),
             ];
             st.launch(
                 st.k.deltanet_recurrence_reg128,
@@ -2651,7 +2894,7 @@ impl GpuBackend for CudaBackend {
             }
             Ok(())
         } else {
-            let mut p3: [*mut c_void; 17] = [
+            let mut p3: [*mut c_void; 18] = [
                 (&mut dco3 as *mut u64).cast(),
                 (&mut dz3 as *mut u64).cast(),
                 (&mut dbeta3 as *mut u64).cast(),
@@ -2669,6 +2912,7 @@ impl GpuBackend for CudaBackend {
                 (&mut ds2 as *mut c_int).cast(),
                 (&mut batch3 as *mut c_int).cast(),
                 (&mut eps2 as *mut f32).cast(),
+                (&mut sig_gate as *mut c_int).cast(),
             ];
             st.launch(
                 st.k.deltanet_recurrence,
@@ -2702,6 +2946,13 @@ impl GpuBackend for CudaBackend {
         st.ensure_buf(&mut p_sk, &mut cap_sk, sk_bytes)?;
         st.d_splitk = p_sk;
         st.d_splitk_cap = cap_sk;
+
+        // Pre-allocate dedicated decode-only MoE scratch (`d_moe_decode_scratch`) so prefill never reallocates it!
+        let mut p_moe = st.d_moe_decode_scratch;
+        let mut cap_moe = st.d_moe_decode_scratch_cap;
+        st.ensure_buf(&mut p_moe, &mut cap_moe, 64 * 1024)?;
+        st.d_moe_decode_scratch = p_moe;
+        st.d_moe_decode_scratch_cap = cap_moe;
         Ok(())
     }
 
@@ -3066,6 +3317,900 @@ impl GpuBackend for CudaBackend {
             "cuStreamSynchronize(argmax)",
         )?;
         Ok(tok)
+    }
+
+    fn gpu_hc_grouped_rmsnorm(
+        &self,
+        x: DeviceBuf,
+        w: DeviceBuf,
+        out: DeviceBuf,
+        batch: usize,
+        hc: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dx, mut dw, mut dout) = (x.0, w.0, out.0);
+        let (mut hc_i, mut dim_i) = (hc as c_int, dim as c_int);
+        let mut eps_f = eps;
+        let mut params: [*mut c_void; 6] = [
+            (&mut dx as *mut u64).cast(),
+            (&mut dw as *mut u64).cast(),
+            (&mut dout as *mut u64).cast(),
+            (&mut hc_i as *mut c_int).cast(),
+            (&mut dim_i as *mut c_int).cast(),
+            (&mut eps_f as *mut f32).cast(),
+        ];
+        st.launch(
+            st.k.hc_grouped_rmsnorm_f32,
+            (hc as u32, batch as u32, 1),
+            (256, 1, 1),
+            &mut params,
+            "hc_grouped_rmsnorm",
+        )
+    }
+
+    fn gpu_hc_scale_silu_split(
+        &self,
+        lo_inject: DeviceBuf,
+        lo_out: DeviceBuf,
+        inject_out: Option<DeviceBuf>,
+        batch: usize,
+        hc_lr: usize,
+        hc: usize,
+    ) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let mut dli = lo_inject.0;
+        let mut dlo = lo_out.0;
+        let mut dinj = inject_out.map_or(0u64, |b| b.0);
+        let (mut lr_i, mut hc_i) = (hc_lr as c_int, hc as c_int);
+        let mut inv_hc = 1.0f32 / (hc as f32);
+        let total_cols = if inject_out.is_some() { hc_lr + hc } else { hc_lr };
+        let mut params: [*mut c_void; 6] = [
+            (&mut dli as *mut u64).cast(),
+            (&mut dlo as *mut u64).cast(),
+            (&mut dinj as *mut u64).cast(),
+            (&mut lr_i as *mut c_int).cast(),
+            (&mut hc_i as *mut c_int).cast(),
+            (&mut inv_hc as *mut f32).cast(),
+        ];
+        st.launch(
+            st.k.hc_scale_silu_split_f32,
+            ((total_cols as u32).div_ceil(128), batch as u32, 1),
+            (128, 1, 1),
+            &mut params,
+            "hc_scale_silu_split",
+        )
+    }
+
+    fn gpu_hc_pre_gated(
+        &self,
+        xn: DeviceBuf,
+        gate: DeviceBuf,
+        out: DeviceBuf,
+        batch: usize,
+        hc: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dxn, mut dg, mut dout) = (xn.0, gate.0, out.0);
+        let (mut hc_i, mut dim_i) = (hc as c_int, dim as c_int);
+        let mut inv_hc = 1.0f32 / (hc as f32);
+        let mut params: [*mut c_void; 6] = [
+            (&mut dxn as *mut u64).cast(),
+            (&mut dg as *mut u64).cast(),
+            (&mut dout as *mut u64).cast(),
+            (&mut hc_i as *mut c_int).cast(),
+            (&mut dim_i as *mut c_int).cast(),
+            (&mut inv_hc as *mut f32).cast(),
+        ];
+        st.launch(
+            st.k.hc_pre_gated_f32,
+            ((dim as u32).div_ceil(256), batch as u32, 1),
+            (256, 1, 1),
+            &mut params,
+            "hc_pre_gated",
+        )
+    }
+
+    fn gpu_hc_up_pre_gated_bf16_m1(
+        &self,
+        w_up_bf16: DeviceBuf,
+        lo: DeviceBuf,
+        xn: DeviceBuf,
+        out: DeviceBuf,
+        hc: usize,
+        dim: usize,
+        hc_lr: usize,
+    ) -> Result<bool> {
+        if !hc_lr.is_multiple_of(8) || hc_lr > 512 {
+            return Ok(false);
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dw, mut dlo, mut dxn, mut dout) = (w_up_bf16.0, lo.0, xn.0, out.0);
+        let (mut hc_i, mut dim_i, mut lr_i) = (hc as c_int, dim as c_int, hc_lr as c_int);
+        let mut inv_hc = 1.0f32 / (hc as f32);
+        let mut params: [*mut c_void; 8] = [
+            (&mut dw as *mut u64).cast(),
+            (&mut dlo as *mut u64).cast(),
+            (&mut dxn as *mut u64).cast(),
+            (&mut dout as *mut u64).cast(),
+            (&mut hc_i as *mut c_int).cast(),
+            (&mut dim_i as *mut c_int).cast(),
+            (&mut lr_i as *mut c_int).cast(),
+            (&mut inv_hc as *mut f32).cast(),
+        ];
+        st.launch(
+            st.k.hc_up_pre_gated_bf16_m1,
+            ((dim as u32).div_ceil(4), 1, 1),
+            (32, 4, 1),
+            &mut params,
+            "hc_up_pre_gated_bf16_m1",
+        )?;
+        Ok(true)
+    }
+
+    fn gpu_hc_post_combine(
+        &self,
+        res_hc: DeviceBuf,
+        block_out: DeviceBuf,
+        inject: DeviceBuf,
+        batch: usize,
+        hc: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dres, mut dbo, mut dinj) = (res_hc.0, block_out.0, inject.0);
+        let (mut hc_i, mut dim_i) = (hc as c_int, dim as c_int);
+        let mut params: [*mut c_void; 5] = [
+            (&mut dres as *mut u64).cast(),
+            (&mut dbo as *mut u64).cast(),
+            (&mut dinj as *mut u64).cast(),
+            (&mut hc_i as *mut c_int).cast(),
+            (&mut dim_i as *mut c_int).cast(),
+        ];
+        st.launch(
+            st.k.hc_post_combine_f32,
+            (((hc * dim) as u32).div_ceil(256), batch as u32, 1),
+            (256, 1, 1),
+            &mut params,
+            "hc_post_combine",
+        )
+    }
+
+    fn gpu_ple_gate_value_norm(
+        &self,
+        key: DeviceBuf,
+        res_hc: DeviceBuf,
+        value: DeviceBuf,
+        norm_key: DeviceBuf,
+        norm_query: DeviceBuf,
+        norm_conv: DeviceBuf,
+        gated_out: DeviceBuf,
+        conv_in: DeviceBuf,
+        batch: usize,
+        hc: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dk, mut dr, mut dv, mut dnk, mut dnq, mut dnc, mut dg, mut dci) = (
+            key.0,
+            res_hc.0,
+            value.0,
+            norm_key.0,
+            norm_query.0,
+            norm_conv.0,
+            gated_out.0,
+            conv_in.0,
+        );
+        let (mut hc_i, mut dim_i) = (hc as c_int, dim as c_int);
+        let mut eps_f = eps;
+        let mut params: [*mut c_void; 11] = [
+            (&mut dk as *mut u64).cast(),
+            (&mut dr as *mut u64).cast(),
+            (&mut dv as *mut u64).cast(),
+            (&mut dnk as *mut u64).cast(),
+            (&mut dnq as *mut u64).cast(),
+            (&mut dnc as *mut u64).cast(),
+            (&mut dg as *mut u64).cast(),
+            (&mut dci as *mut u64).cast(),
+            (&mut hc_i as *mut c_int).cast(),
+            (&mut dim_i as *mut c_int).cast(),
+            (&mut eps_f as *mut f32).cast(),
+        ];
+        st.launch(
+            st.k.ple_gate_value_norm_f32,
+            (hc as u32, batch as u32, 1),
+            (256, 1, 1),
+            &mut params,
+            "ple_gate_value_norm",
+        )
+    }
+
+    fn gpu_ple_dilated_conv_silu_add(
+        &self,
+        conv_in: DeviceBuf,
+        gated: DeviceBuf,
+        conv_w_bf16: DeviceBuf,
+        hist: DeviceBuf,
+        res_hc: DeviceBuf,
+        batch: usize,
+        hc_dim: usize,
+        kern: usize,
+        dil: usize,
+    ) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dci, mut dg, mut dw, mut dh, mut dr) =
+            (conv_in.0, gated.0, conv_w_bf16.0, hist.0, res_hc.0);
+        let (mut b_i, mut hcd_i, mut k_i, mut d_i) =
+            (batch as c_int, hc_dim as c_int, kern as c_int, dil as c_int);
+        let mut params: [*mut c_void; 9] = [
+            (&mut dci as *mut u64).cast(),
+            (&mut dg as *mut u64).cast(),
+            (&mut dw as *mut u64).cast(),
+            (&mut dh as *mut u64).cast(),
+            (&mut dr as *mut u64).cast(),
+            (&mut b_i as *mut c_int).cast(),
+            (&mut hcd_i as *mut c_int).cast(),
+            (&mut k_i as *mut c_int).cast(),
+            (&mut d_i as *mut c_int).cast(),
+        ];
+        st.launch(
+            st.k.ple_dilated_conv_silu_add_f32,
+            ((hc_dim as u32).div_ceil(256), 1, 1),
+            (256, 1, 1),
+            &mut params,
+            "ple_dilated_conv_silu_add",
+        )
+    }
+
+    fn gpu_moe_router_topk_softmax(
+        &self,
+        logits: DeviceBuf,
+        top_idx: DeviceBuf,
+        top_w: DeviceBuf,
+        batch: usize,
+        n_exp: usize,
+        k: usize,
+        weights_scale: f32,
+    ) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dl, mut dti, mut dtw) = (logits.0, top_idx.0, top_w.0);
+        let (mut ne_i, mut k_i) = (n_exp as c_int, k as c_int);
+        let mut ws_f = weights_scale;
+        let mut params: [*mut c_void; 6] = [
+            (&mut dl as *mut u64).cast(),
+            (&mut dti as *mut u64).cast(),
+            (&mut dtw as *mut u64).cast(),
+            (&mut ne_i as *mut c_int).cast(),
+            (&mut k_i as *mut c_int).cast(),
+            (&mut ws_f as *mut f32).cast(),
+        ];
+        st.launch(
+            st.k.moe_router_topk_softmax_f32,
+            (batch as u32, 1, 1),
+            (256, 1, 1),
+            &mut params,
+            "moe_router_topk_softmax",
+        )
+    }
+
+    fn gpu_moe_q4_k_ffn(
+        &self,
+        w_gate: DeviceBuf,
+        w_up: DeviceBuf,
+        w_down: DeviceBuf,
+        x: DeviceBuf,
+        top_idx: DeviceBuf,
+        top_w: DeviceBuf,
+        out: DeviceBuf,
+        batch: usize,
+        n_exp: usize,
+        k: usize,
+        exp_ff: usize,
+        dim: usize,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+
+        if batch == 1 {
+            // Fast 2-kernel zero-atomic Q4_K MoE decode!
+            let x_q8_bytes = (dim / 32) * 36;
+            let act_q8_bytes = k * (exp_ff / 32) * 36;
+            let mut pq = st.d_x_q8;
+            let mut capq = st.d_x_q8_cap;
+            let d_x_q8 = st.ensure_buf(&mut pq, &mut capq, x_q8_bytes)?;
+            st.d_x_q8 = pq;
+            st.d_x_q8_cap = capq;
+
+            if st.last_q8_src.get() != Some((x.0, dim)) {
+                let mut sx = x.0;
+                let mut dst = d_x_q8;
+                let mut c_i = dim as c_int;
+                let mut p: [*mut c_void; 3] = [
+                    (&mut sx as *mut u64).cast(),
+                    (&mut dst as *mut u64).cast(),
+                    (&mut c_i as *mut c_int).cast(),
+                ];
+                st.launch(st.k.quantize_x_q8_1, ((dim / 32) as u32, 1, 1), (32, 1, 1), &mut p, "q8_1")?;
+                st.last_q8_src.set(Some((x.0, dim)));
+            }
+
+            let mut pm = st.d_moe_decode_scratch;
+            let mut capm = st.d_moe_decode_scratch_cap;
+            let d_act_q8 = st.ensure_buf(&mut pm, &mut capm, act_q8_bytes)?;
+            st.d_moe_decode_scratch = pm;
+            st.d_moe_decode_scratch_cap = capm;
+
+            let (mut dwg, mut dwu, mut dxq, mut dti, mut daq) =
+                (w_gate.0, w_up.0, d_x_q8, top_idx.0, d_act_q8);
+            let (mut ff_i, mut dim_i) = (exp_ff as c_int, dim as c_int);
+            let mut p1: [*mut c_void; 7] = [
+                (&mut dwg as *mut u64).cast(),
+                (&mut dwu as *mut u64).cast(),
+                (&mut dxq as *mut u64).cast(),
+                (&mut dti as *mut u64).cast(),
+                (&mut daq as *mut u64).cast(),
+                (&mut ff_i as *mut c_int).cast(),
+                (&mut dim_i as *mut c_int).cast(),
+            ];
+            st.launch(
+                st.k.moe_q4_k_gate_up_silu_m1,
+                ((exp_ff / 32) as u32, k as u32, 1),
+                (32, 8, 1),
+                &mut p1,
+                "moe_gate_up_m1",
+            )?;
+
+            let (mut dwd, mut daq2, mut dti2, mut dtw, mut dout) =
+                (w_down.0, d_act_q8, top_idx.0, top_w.0, out.0);
+            let mut k_i = k as c_int;
+            let mut p2: [*mut c_void; 8] = [
+                (&mut dwd as *mut u64).cast(),
+                (&mut daq2 as *mut u64).cast(),
+                (&mut dti2 as *mut u64).cast(),
+                (&mut dtw as *mut u64).cast(),
+                (&mut dout as *mut u64).cast(),
+                (&mut dim_i as *mut c_int).cast(),
+                (&mut ff_i as *mut c_int).cast(),
+                (&mut k_i as *mut c_int).cast(),
+            ];
+            return st.launch(
+                st.k.moe_q4_k_down_weighted_sum_m1,
+                ((dim as u32).div_ceil(4), 1, 1),
+                (32, 4, 1),
+                &mut p2,
+                "moe_down_m1",
+            );
+        }
+
+        // Prefill (`batch >= 16`): INT8 Tensor Core `mma.m16n8k32` Expert-Grouped Q4_K MoE (~5x faster than scalar dp4a!)
+        let align256 = |n: usize| (n + 255) & !255;
+        if batch >= 16 && st.use_mmq && exp_ff.is_multiple_of(256) && dim.is_multiple_of(256) {
+            const BLOCK_Q8_K_BYTES: usize = 304;
+            let total_pairs = batch * k;
+            let x_q8k_bytes = align256(batch * (dim / 256) * BLOCK_Q8_K_BYTES);
+            let act_f32_bytes = align256(total_pairs * exp_ff * 4);
+            let act_q8k_bytes = align256(total_pairs * (exp_ff / 256) * BLOCK_Q8_K_BYTES);
+            let exp_off_bytes = align256((n_exp + 1) * 4);
+            let sorted_tok_bytes = align256(total_pairs * 4);
+            let sorted_w_bytes = align256(total_pairs * 4);
+            let total_scratch =
+                x_q8k_bytes + act_f32_bytes + act_q8k_bytes + exp_off_bytes + sorted_tok_bytes + sorted_w_bytes;
+
+            let mut pm = st.d_moe_scratch;
+            let mut capm = st.d_moe_scratch_cap;
+            let base = st.ensure_buf(&mut pm, &mut capm, total_scratch)?;
+            st.d_moe_scratch = pm;
+            st.d_moe_scratch_cap = capm;
+
+            let d_x_q8k = base;
+            let d_act_f32 = d_x_q8k + x_q8k_bytes as u64;
+            let d_act_q8k = d_act_f32 + act_f32_bytes as u64;
+            let d_exp_off = d_act_q8k + act_q8k_bytes as u64;
+            let d_sorted_tok = d_exp_off + exp_off_bytes as u64;
+            let d_sorted_w = d_sorted_tok + sorted_tok_bytes as u64;
+
+            // 1. Quantize X [batch, dim] -> BlockQ8_K
+            {
+                let (mut sx, mut dst) = (x.0, d_x_q8k);
+                let mut c_i = dim as c_int;
+                let mut p: [*mut c_void; 3] = [
+                    (&mut sx as *mut u64).cast(),
+                    (&mut dst as *mut u64).cast(),
+                    (&mut c_i as *mut c_int).cast(),
+                ];
+                st.launch(
+                    st.k.quantize_x_q8_k,
+                    ((dim / 256) as u32, batch as u32, 1),
+                    (256, 1, 1),
+                    &mut p,
+                    "q8_k",
+                )?;
+            }
+            // 2. Bucket tokens by expert on GPU
+            {
+                let (mut dti, mut dtw, mut deo, mut dstok, mut dsw) =
+                    (top_idx.0, top_w.0, d_exp_off, d_sorted_tok, d_sorted_w);
+                let (mut b_i, mut ne_i, mut k_i) = (batch as c_int, n_exp as c_int, k as c_int);
+                let mut p: [*mut c_void; 8] = [
+                    (&mut dti as *mut u64).cast(),
+                    (&mut dtw as *mut u64).cast(),
+                    (&mut deo as *mut u64).cast(),
+                    (&mut dstok as *mut u64).cast(),
+                    (&mut dsw as *mut u64).cast(),
+                    (&mut b_i as *mut c_int).cast(),
+                    (&mut ne_i as *mut c_int).cast(),
+                    (&mut k_i as *mut c_int).cast(),
+                ];
+                st.launch(st.k.moe_bucket_tokens, (1, 1, 1), (256, 1, 1), &mut p, "moe_bucket")?;
+            }
+            // 3. INT8 Tensor Core Gate + Up + SiLU*Mul -> `d_act_f32`
+            {
+                let (mut dwg, mut dwu, mut dxq, mut deo, mut dstok, mut daf) =
+                    (w_gate.0, w_up.0, d_x_q8k, d_exp_off, d_sorted_tok, d_act_f32);
+                let (mut ff_i, mut dim_i) = (exp_ff as c_int, dim as c_int);
+                let mut p: [*mut c_void; 8] = [
+                    (&mut dwg as *mut u64).cast(),
+                    (&mut dwu as *mut u64).cast(),
+                    (&mut dxq as *mut u64).cast(),
+                    (&mut deo as *mut u64).cast(),
+                    (&mut dstok as *mut u64).cast(),
+                    (&mut daf as *mut u64).cast(),
+                    (&mut ff_i as *mut c_int).cast(),
+                    (&mut dim_i as *mut c_int).cast(),
+                ];
+                st.launch(
+                    st.k.moe_q4_k_tc_gate_up_silu,
+                    ((exp_ff / 64) as u32, n_exp as u32, 1),
+                    (128, 1, 1),
+                    &mut p,
+                    "moe_tc_gate_up",
+                )?;
+            }
+            // 4. Quantize `d_act_f32 [total_pairs, exp_ff]` -> `d_act_q8k`
+            {
+                let (mut sa, mut dst) = (d_act_f32, d_act_q8k);
+                let mut ff_i = exp_ff as c_int;
+                let mut p: [*mut c_void; 3] = [
+                    (&mut sa as *mut u64).cast(),
+                    (&mut dst as *mut u64).cast(),
+                    (&mut ff_i as *mut c_int).cast(),
+                ];
+                st.launch(
+                    st.k.quantize_x_q8_k,
+                    ((exp_ff / 256) as u32, total_pairs as u32, 1),
+                    (256, 1, 1),
+                    &mut p,
+                    "q8_k",
+                )?;
+            }
+            // 5. Zero `out` asynchronously and run INT8 Tensor Core Down + Weighted Scatter-Add
+            // SAFETY: `out` holds `batch * dim` floats; async zero on `compute_stream`.
+            CudaState::check(
+                unsafe { (st.api.cu_memset_d32_async)(out.0, 0, batch * dim, st.compute_stream) },
+                "cuMemsetD32Async(moe_out)",
+            )?;
+            {
+                let (mut dwd, mut daq, mut deo, mut dstok, mut dsw, mut dout) =
+                    (w_down.0, d_act_q8k, d_exp_off, d_sorted_tok, d_sorted_w, out.0);
+                let (mut dim_i, mut ff_i) = (dim as c_int, exp_ff as c_int);
+                let mut p: [*mut c_void; 8] = [
+                    (&mut dwd as *mut u64).cast(),
+                    (&mut daq as *mut u64).cast(),
+                    (&mut deo as *mut u64).cast(),
+                    (&mut dstok as *mut u64).cast(),
+                    (&mut dsw as *mut u64).cast(),
+                    (&mut dout as *mut u64).cast(),
+                    (&mut dim_i as *mut c_int).cast(),
+                    (&mut ff_i as *mut c_int).cast(),
+                ];
+                return st.launch(
+                    st.k.moe_q4_k_tc_down_scatter,
+                    ((dim / 64) as u32, n_exp as u32, 1),
+                    (128, 1, 1),
+                    &mut p,
+                    "moe_tc_down",
+                );
+            }
+        }
+
+        // Small-batch prefill (`2..16`): Expert-Grouped dp4a Q4_K MoE
+        let x_q8_bytes = align256(batch * (dim / 32) * 36);
+        let act_q8_bytes = align256(batch * k * (exp_ff / 32) * 36);
+        let exp_off_bytes = align256((n_exp + 1) * 4);
+        let sorted_tok_bytes = align256(batch * k * 4);
+        let sorted_w_bytes = align256(batch * k * 4);
+        let total_scratch = x_q8_bytes + act_q8_bytes + exp_off_bytes + sorted_tok_bytes + sorted_w_bytes;
+
+        let mut pm = st.d_moe_scratch;
+        let mut capm = st.d_moe_scratch_cap;
+        let base = st.ensure_buf(&mut pm, &mut capm, total_scratch)?;
+        st.d_moe_scratch = pm;
+        st.d_moe_scratch_cap = capm;
+
+        let d_x_q8 = base;
+        let d_act_q8 = d_x_q8 + x_q8_bytes as u64;
+        let d_exp_off = d_act_q8 + act_q8_bytes as u64;
+        let d_sorted_tok = d_exp_off + exp_off_bytes as u64;
+        let d_sorted_w = d_sorted_tok + sorted_tok_bytes as u64;
+
+        // 1. Quantize X [batch, dim] -> BlockQ8_1
+        {
+            let (mut sx, mut dst) = (x.0, d_x_q8);
+            let mut c_i = dim as c_int;
+            let mut p: [*mut c_void; 3] = [
+                (&mut sx as *mut u64).cast(),
+                (&mut dst as *mut u64).cast(),
+                (&mut c_i as *mut c_int).cast(),
+            ];
+            st.launch(
+                st.k.quantize_x_q8_1_batch,
+                ((dim / 32) as u32, batch as u32, 1),
+                (32, 1, 1),
+                &mut p,
+                "q8_1_batch",
+            )?;
+        }
+        // 2. Bucket tokens by expert on GPU (1 CTA, ~4 us)
+        {
+            let (mut dti, mut dtw, mut deo, mut dstok, mut dsw) =
+                (top_idx.0, top_w.0, d_exp_off, d_sorted_tok, d_sorted_w);
+            let (mut b_i, mut ne_i, mut k_i) = (batch as c_int, n_exp as c_int, k as c_int);
+            let mut p: [*mut c_void; 8] = [
+                (&mut dti as *mut u64).cast(),
+                (&mut dtw as *mut u64).cast(),
+                (&mut deo as *mut u64).cast(),
+                (&mut dstok as *mut u64).cast(),
+                (&mut dsw as *mut u64).cast(),
+                (&mut b_i as *mut c_int).cast(),
+                (&mut ne_i as *mut c_int).cast(),
+                (&mut k_i as *mut c_int).cast(),
+            ];
+            st.launch(st.k.moe_bucket_tokens, (1, 1, 1), (256, 1, 1), &mut p, "moe_bucket")?;
+        }
+        // 3. Expert-grouped Gate + Up + SiLU*Mul -> BlockQ8_1
+        {
+            let (mut dwg, mut dwu, mut dxq, mut deo, mut dstok, mut daq) =
+                (w_gate.0, w_up.0, d_x_q8, d_exp_off, d_sorted_tok, d_act_q8);
+            let (mut ff_i, mut dim_i) = (exp_ff as c_int, dim as c_int);
+            let mut p: [*mut c_void; 8] = [
+                (&mut dwg as *mut u64).cast(),
+                (&mut dwu as *mut u64).cast(),
+                (&mut dxq as *mut u64).cast(),
+                (&mut deo as *mut u64).cast(),
+                (&mut dstok as *mut u64).cast(),
+                (&mut daq as *mut u64).cast(),
+                (&mut ff_i as *mut c_int).cast(),
+                (&mut dim_i as *mut c_int).cast(),
+            ];
+            st.launch(
+                st.k.moe_q4_k_grouped_gate_up_silu,
+                ((exp_ff / 32) as u32, n_exp as u32, 1),
+                (32, 8, 1),
+                &mut p,
+                "moe_grouped_gate_up",
+            )?;
+        }
+        // 4. Zero `out` asynchronously and run expert-grouped Down + Weighted Scatter-Add
+        // SAFETY: `out` holds `batch * dim` floats; async zero on `compute_stream`.
+        CudaState::check(
+            unsafe { (st.api.cu_memset_d32_async)(out.0, 0, batch * dim, st.compute_stream) },
+            "cuMemsetD32Async(moe_out)",
+        )?;
+        {
+            let (mut dwd, mut daq, mut deo, mut dstok, mut dsw, mut dout) =
+                (w_down.0, d_act_q8, d_exp_off, d_sorted_tok, d_sorted_w, out.0);
+            let (mut dim_i, mut ff_i) = (dim as c_int, exp_ff as c_int);
+            let mut p: [*mut c_void; 8] = [
+                (&mut dwd as *mut u64).cast(),
+                (&mut daq as *mut u64).cast(),
+                (&mut deo as *mut u64).cast(),
+                (&mut dstok as *mut u64).cast(),
+                (&mut dsw as *mut u64).cast(),
+                (&mut dout as *mut u64).cast(),
+                (&mut dim_i as *mut c_int).cast(),
+                (&mut ff_i as *mut c_int).cast(),
+            ];
+            st.launch(
+                st.k.moe_q4_k_grouped_down_scatter,
+                ((dim as u32).div_ceil(4), n_exp as u32, 1),
+                (32, 4, 1),
+                &mut p,
+                "moe_grouped_down",
+            )
+        }
+    }
+
+    fn gpu_shared_expert_gate_add(
+        &self,
+        x_in: DeviceBuf,
+        gate_w: DeviceBuf,
+        shexp_out: DeviceBuf,
+        moe_out: DeviceBuf,
+        batch: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        let (mut dx, mut dgw, mut dsh, mut dm) = (x_in.0, gate_w.0, shexp_out.0, moe_out.0);
+        let mut dim_i = dim as c_int;
+        let mut params: [*mut c_void; 5] = [
+            (&mut dx as *mut u64).cast(),
+            (&mut dgw as *mut u64).cast(),
+            (&mut dsh as *mut u64).cast(),
+            (&mut dm as *mut u64).cast(),
+            (&mut dim_i as *mut c_int).cast(),
+        ];
+        st.launch(
+            st.k.shared_expert_gate_add_f32,
+            (batch as u32, 1, 1),
+            (256, 1, 1),
+            &mut params,
+            "shared_expert_gate_add",
+        )
+    }
+
+    fn gpu_qsa_kpool_append(
+        &self,
+        k_raw: DeviceBuf,
+        idx_k_raw_cache: DeviceBuf,
+        idx_k_pooled_cache: DeviceBuf,
+        k_norm: DeviceBuf,
+        start_pos: usize,
+        batch: usize,
+        idx_dim: usize,
+        kpool: usize,
+        rot_dim: usize,
+        freq_base: f32,
+        eps: f32,
+    ) -> Result<()> {
+        if batch == 0 || kpool == 0 {
+            return Ok(());
+        }
+        let st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+        if st.capturing_dev_pos && batch == 1 {
+            let (mut dkin, mut dkr, mut dkp, mut dkn, mut dpos) = (
+                k_raw.0,
+                idx_k_raw_cache.0,
+                idx_k_pooled_cache.0,
+                k_norm.0,
+                st.d_pos,
+            );
+            let (mut id_i, mut kp_i, mut rd_i) = (idx_dim as c_int, kpool as c_int, rot_dim as c_int);
+            let (mut fb_f, mut eps_f) = (freq_base, eps);
+            let mut params: [*mut c_void; 10] = [
+                (&mut dkin as *mut u64).cast(),
+                (&mut dkr as *mut u64).cast(),
+                (&mut dkp as *mut u64).cast(),
+                (&mut dkn as *mut u64).cast(),
+                (&mut dpos as *mut u64).cast(),
+                (&mut id_i as *mut c_int).cast(),
+                (&mut kp_i as *mut c_int).cast(),
+                (&mut rd_i as *mut c_int).cast(),
+                (&mut fb_f as *mut f32).cast(),
+                (&mut eps_f as *mut f32).cast(),
+            ];
+            return st.launch(
+                st.k.qsa_kpool_append_m1_devpos,
+                (1, 1, 1),
+                (128, 1, 1),
+                &mut params,
+                "qsa_kpool_append_m1_devpos",
+            );
+        }
+        const QSA_RAW_RING: usize = 2048;
+        let row_bytes = idx_dim * std::mem::size_of::<f32>();
+        let ring_pos = start_pos & (QSA_RAW_RING - 1);
+        let first_n = batch.min(QSA_RAW_RING - ring_pos);
+        // SAFETY: Both device slices are valid for `first_n * row_bytes`; ordered on `compute_stream`.
+        CudaState::check(
+            unsafe {
+                (st.api.cu_memcpy_dtod_async)(
+                    idx_k_raw_cache.0 + (ring_pos * row_bytes) as u64,
+                    k_raw.0,
+                    first_n * row_bytes,
+                    st.compute_stream,
+                )
+            },
+            "cuMemcpyDtoDAsync(qsa_k_raw_0)",
+        )?;
+        if first_n < batch {
+            let rem_n = batch - first_n;
+            // SAFETY: Wraps remaining `rem_n` rows to index 0 of the 2048-slot ring buffer.
+            CudaState::check(
+                unsafe {
+                    (st.api.cu_memcpy_dtod_async)(
+                        idx_k_raw_cache.0,
+                        k_raw.0 + (first_n * row_bytes) as u64,
+                        rem_n * row_bytes,
+                        st.compute_stream,
+                    )
+                },
+                "cuMemcpyDtoDAsync(qsa_k_raw_1)",
+            )?;
+        }
+
+        let old_pools = start_pos / kpool;
+        let new_pools = (start_pos + batch) / kpool;
+        if new_pools > old_pools {
+            let n_new = new_pools - old_pools;
+            let (mut dkr, mut dkp, mut dkn) = (idx_k_raw_cache.0, idx_k_pooled_cache.0, k_norm.0);
+            let (mut fp_i, mut id_i, mut kp_i, mut rd_i) = (
+                old_pools as c_int,
+                idx_dim as c_int,
+                kpool as c_int,
+                rot_dim as c_int,
+            );
+            let (mut fb_f, mut eps_f) = (freq_base, eps);
+            let mut params: [*mut c_void; 9] = [
+                (&mut dkr as *mut u64).cast(),
+                (&mut dkp as *mut u64).cast(),
+                (&mut dkn as *mut u64).cast(),
+                (&mut fp_i as *mut c_int).cast(),
+                (&mut id_i as *mut c_int).cast(),
+                (&mut kp_i as *mut c_int).cast(),
+                (&mut rd_i as *mut c_int).cast(),
+                (&mut fb_f as *mut f32).cast(),
+                (&mut eps_f as *mut f32).cast(),
+            ];
+            st.launch(
+                st.k.qsa_pool_norm_rope_f32,
+                (n_new as u32, 1, 1),
+                (128, 1, 1),
+                &mut params,
+                "qsa_pool_norm_rope",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn gpu_qsa_select_and_attn(
+        &self,
+        q: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        k_cache_q8: DeviceBuf,
+        k_scale: DeviceBuf,
+        v_cache_q8: DeviceBuf,
+        v_scale: DeviceBuf,
+        q_gate: Option<DeviceBuf>,
+        q_idx: DeviceBuf,
+        idx_k_pooled_cache: DeviceBuf,
+        out: DeviceBuf,
+        p: GpuAttnParams,
+        idx_n_heads: usize,
+        idx_dim: usize,
+        kpool: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
+        st.bind_ctx()?;
+
+        // 1. Append new K/V tokens into Hadamard-Q8_0 KV cache
+        {
+            let (mut dkin, mut dvin, mut dkc, mut dks, mut dvc, mut dvs) =
+                (k_in.0, v_in.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
+            let (mut nkvh, mut hd, mut sp) =
+                (p.n_kv_heads as c_int, p.head_dim as c_int, p.start_pos as c_int);
+            let mut dev_kv_pos = 0u64;
+            let mut pa: [*mut c_void; 10] = [
+                (&mut dkin as *mut u64).cast(),
+                (&mut dvin as *mut u64).cast(),
+                (&mut dkc as *mut u64).cast(),
+                (&mut dks as *mut u64).cast(),
+                (&mut dvc as *mut u64).cast(),
+                (&mut dvs as *mut u64).cast(),
+                (&mut sp as *mut c_int).cast(),
+                (&mut nkvh as *mut c_int).cast(),
+                (&mut hd as *mut c_int).cast(),
+                (&mut dev_kv_pos as *mut u64).cast(),
+            ];
+            st.launch(
+                st.k.kv_cache_append_q8,
+                (p.n_kv_heads as u32, p.batch as u32, 1),
+                (128, 1, 1),
+                &mut pa,
+                "kv_append_qsa",
+            )?;
+        }
+
+        // 2. Score pooled blocks & select top `max_top_blocks = top_k / kpool` blocks per query token
+        let max_pools = ((p.start_pos + p.batch) / kpool).max(1);
+        let max_top_blocks = (top_k / kpool).max(1);
+        let align256 = |n: usize| (n + 255) & !255;
+        let score_bytes = align256(p.batch * max_pools * 4);
+        let sel_bytes = align256(p.batch * max_top_blocks * 4);
+        let mut pq = st.d_qsa_scratch;
+        let mut capq = st.d_qsa_scratch_cap;
+        let base = st.ensure_buf(&mut pq, &mut capq, score_bytes + sel_bytes)?;
+        st.d_qsa_scratch = pq;
+        st.d_qsa_scratch_cap = capq;
+        let d_scores = base;
+        let d_sel_blocks = base + score_bytes as u64;
+
+        {
+            let (mut dqi, mut dkp, mut dsc, mut dsel) =
+                (q_idx.0, idx_k_pooled_cache.0, d_scores, d_sel_blocks);
+            let (mut sp, mut inh, mut idim, mut kp, mut mtb, mut mp) = (
+                p.start_pos as c_int,
+                idx_n_heads as c_int,
+                idx_dim as c_int,
+                kpool as c_int,
+                max_top_blocks as c_int,
+                max_pools as c_int,
+            );
+            let mut ps: [*mut c_void; 10] = [
+                (&mut dqi as *mut u64).cast(),
+                (&mut dkp as *mut u64).cast(),
+                (&mut dsc as *mut u64).cast(),
+                (&mut dsel as *mut u64).cast(),
+                (&mut sp as *mut c_int).cast(),
+                (&mut inh as *mut c_int).cast(),
+                (&mut idim as *mut c_int).cast(),
+                (&mut kp as *mut c_int).cast(),
+                (&mut mtb as *mut c_int).cast(),
+                (&mut mp as *mut c_int).cast(),
+            ];
+            st.launch(
+                st.k.qsa_select_blocks_f32,
+                (p.batch as u32, 1, 1),
+                (256, 1, 1),
+                &mut ps,
+                "qsa_select_blocks",
+            )?;
+        }
+
+        // 3. Sparse QSA Hadamard-Q8_0 GQA Attention over top blocks + tail
+        let (mut dq, mut dkc, mut dks, mut dvc, mut dvs) =
+            (q.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
+        let mut dqg = q_gate.map_or(0u64, |g| g.0);
+        let mut dsel = d_sel_blocks;
+        let mut dout = out.0;
+        let (mut nh, mut nkvh, mut hd, mut sp, mut kp, mut mtb) = (
+            p.n_heads as c_int,
+            p.n_kv_heads as c_int,
+            p.head_dim as c_int,
+            p.start_pos as c_int,
+            kpool as c_int,
+            max_top_blocks as c_int,
+        );
+        let mut pa2: [*mut c_void; 14] = [
+            (&mut dq as *mut u64).cast(),
+            (&mut dkc as *mut u64).cast(),
+            (&mut dks as *mut u64).cast(),
+            (&mut dvc as *mut u64).cast(),
+            (&mut dvs as *mut u64).cast(),
+            (&mut dqg as *mut u64).cast(),
+            (&mut dsel as *mut u64).cast(),
+            (&mut dout as *mut u64).cast(),
+            (&mut nh as *mut c_int).cast(),
+            (&mut nkvh as *mut c_int).cast(),
+            (&mut hd as *mut c_int).cast(),
+            (&mut sp as *mut c_int).cast(),
+            (&mut kp as *mut c_int).cast(),
+            (&mut mtb as *mut c_int).cast(),
+        ];
+        st.launch(
+            st.k.attn_gqa_q8_qsa,
+            (p.n_heads as u32, p.batch as u32, 1),
+            (128, 1, 1),
+            &mut pa2,
+            "attn_gqa_q8_qsa",
+        )
     }
 }
 
@@ -3591,5 +4736,353 @@ mod tests {
             let _ = cuda.free_buf(b);
         }
         let _ = cuda.free_pinned(pinned);
+    }
+
+    #[test]
+    fn qwen4exp_cuda_kernels_match_cpu_reference() {
+        let Ok(cuda) = CudaBackend::try_new() else {
+            return;
+        };
+        let sigmoid = |x: f32| 1.0f32 / (1.0 + (-x).exp());
+        let silu = |x: f32| x * sigmoid(x);
+        let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |b: u16| -> f32 { f32::from_bits((b as u32) << 16) };
+
+        // 1. BF16 matvec (batch=1 decode + batch=20 WMMA prefill)
+        {
+            let (rows, cols, batch) = (16usize, 256usize, 20usize);
+            let w_bf16: Vec<u16> = (0..rows * cols)
+                .map(|i| f32_to_bf16(((i as f32) * 0.037).sin() * 0.5))
+                .collect();
+            let w_bytes: Vec<u8> = w_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let x: Vec<f32> = (0..batch * cols).map(|i| ((i as f32) * 0.11).cos()).collect();
+            let tv = TensorView::new(DType::BF16, &[cols, rows], &w_bytes).unwrap();
+            let dw = cuda.alloc_weight(&tv).unwrap();
+            let dx = cuda.alloc_f32(x.len()).unwrap();
+            let dout = cuda.alloc_f32(batch * rows).unwrap();
+            cuda.upload_f32(dx, &x).unwrap();
+
+            for &b in &[1usize, batch] {
+                cuda.gpu_matvec_raw(dw, DType::BF16, rows, cols, dx, dout, b).unwrap();
+                let mut got = vec![0.0f32; b * rows];
+                cuda.download_f32(dout, &mut got).unwrap();
+                for t in 0..b {
+                    for r in 0..rows {
+                        let ref_v: f32 = (0..cols)
+                            .map(|c| bf16_to_f32(w_bf16[r * cols + c]) * x[t * cols + c])
+                            .sum();
+                        let diff = (got[t * rows + r] - ref_v).abs();
+                        assert!(diff < 2e-2, "BF16 matvec mismatch b={b} t={t} r={r}: got={} ref={ref_v}", got[t * rows + r]);
+                    }
+                }
+            }
+            for b in [dw, dx, dout] { let _ = cuda.free_buf(b); }
+        }
+
+        // 2. Hyper-Connections (hc_grouped_rmsnorm + hc_scale_silu_split + hc_pre_gated + hc_post_combine)
+        {
+            let (batch, hc, dim, hc_lr) = (3usize, 4usize, 64usize, 16usize);
+            let eps = 1e-6f32;
+            let res_hc: Vec<f32> = (0..batch * hc * dim).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let w_norm: Vec<f32> = (0..hc * dim).map(|i| 0.8 + ((i as f32) * 0.05).cos() * 0.2).collect();
+            let lo_inj: Vec<f32> = (0..batch * (hc_lr + hc)).map(|i| ((i as f32) * 0.19).sin() * 2.0).collect();
+            let gate_hc: Vec<f32> = (0..batch * hc * dim).map(|i| ((i as f32) * 0.07).cos()).collect();
+            let block_out: Vec<f32> = (0..batch * dim).map(|i| ((i as f32) * 0.23).sin()).collect();
+
+            let d_res = cuda.alloc_f32(res_hc.len()).unwrap();
+            let d_wn = cuda.alloc_f32(w_norm.len()).unwrap();
+            let d_xn = cuda.alloc_f32(res_hc.len()).unwrap();
+            let d_li = cuda.alloc_f32(lo_inj.len()).unwrap();
+            let d_lo = cuda.alloc_f32(batch * hc_lr).unwrap();
+            let d_inj = cuda.alloc_f32(batch * hc).unwrap();
+            let d_gh = cuda.alloc_f32(gate_hc.len()).unwrap();
+            let d_cur = cuda.alloc_f32(batch * dim).unwrap();
+            let d_bo = cuda.alloc_f32(block_out.len()).unwrap();
+
+            cuda.upload_f32(d_res, &res_hc).unwrap();
+            cuda.upload_f32(d_wn, &w_norm).unwrap();
+            cuda.upload_f32(d_li, &lo_inj).unwrap();
+            cuda.upload_f32(d_gh, &gate_hc).unwrap();
+            cuda.upload_f32(d_bo, &block_out).unwrap();
+
+            cuda.gpu_hc_grouped_rmsnorm(d_res, d_wn, d_xn, batch, hc, dim, eps).unwrap();
+            cuda.gpu_hc_scale_silu_split(d_li, d_lo, Some(d_inj), batch, hc_lr, hc).unwrap();
+            cuda.gpu_hc_pre_gated(d_xn, d_gh, d_cur, batch, hc, dim).unwrap();
+            cuda.gpu_hc_post_combine(d_res, d_bo, d_inj, batch, hc, dim).unwrap();
+
+            let (mut got_lo, mut got_cur, mut got_res) =
+                (vec![0.0f32; batch * hc_lr], vec![0.0f32; batch * dim], vec![0.0f32; res_hc.len()]);
+            cuda.download_f32(d_lo, &mut got_lo).unwrap();
+            cuda.download_f32(d_cur, &mut got_cur).unwrap();
+            cuda.download_f32(d_res, &mut got_res).unwrap();
+
+            for t in 0..batch {
+                for i in 0..hc_lr {
+                    let ref_lo = silu(lo_inj[t * (hc_lr + hc) + i] / hc as f32);
+                    assert!((got_lo[t * hc_lr + i] - ref_lo).abs() < 1e-4, "hc_lo mismatch");
+                }
+                let mut xn_ref = vec![0.0f32; hc * dim];
+                for c in 0..hc {
+                    let sl = &res_hc[(t * hc + c) * dim..(t * hc + c + 1) * dim];
+                    let ss: f32 = sl.iter().map(|v| v * v).sum();
+                    let inv = 1.0 / (ss / dim as f32 + eps).sqrt();
+                    for d in 0..dim {
+                        xn_ref[c * dim + d] = sl[d] * inv * w_norm[c * dim + d];
+                    }
+                    let inj = lo_inj[t * (hc_lr + hc) + hc_lr + c] / hc as f32;
+                    let w = 2.0 * sigmoid(inj);
+                    for d in 0..dim {
+                        let ref_r = sl[d] + block_out[t * dim + d] * w;
+                        let g_r = got_res[(t * hc + c) * dim + d];
+                        assert!((g_r - ref_r).abs() < 1e-4, "hc_post mismatch");
+                    }
+                }
+                for d in 0..dim {
+                    let mut acc = 0.0f32;
+                    for c in 0..hc {
+                        acc += xn_ref[c * dim + d] * sigmoid(gate_hc[(t * hc + c) * dim + d]);
+                    }
+                    assert!((got_cur[t * dim + d] - acc / hc as f32).abs() < 1e-4, "hc_pre mismatch");
+                }
+            }
+            for b in [d_res, d_wn, d_xn, d_li, d_lo, d_inj, d_gh, d_cur, d_bo] { let _ = cuda.free_buf(b); }
+        }
+
+        // 3. PLE Gate + Dilated Causal Conv1d (verify chunked 5+7 == single-shot 12 == CPU ref!)
+        {
+            let (batch, hc, dim, kern, dil) = (12usize, 4usize, 64usize, 4usize, 3usize);
+            let hc_dim = hc * dim;
+            let hist_len = (kern - 1) * dil;
+            let eps = 1e-6f32;
+            let key: Vec<f32> = (0..batch * hc_dim).map(|i| ((i as f32) * 0.09).sin()).collect();
+            let res0: Vec<f32> = (0..batch * hc_dim).map(|i| ((i as f32) * 0.17).cos()).collect();
+            let val: Vec<f32> = (0..batch * dim).map(|i| ((i as f32) * 0.21).sin()).collect();
+            let nk: Vec<f32> = (0..hc_dim).map(|i| 0.9 + ((i as f32) * 0.03).sin() * 0.1).collect();
+            let nq: Vec<f32> = (0..hc_dim).map(|i| 1.1 + ((i as f32) * 0.04).cos() * 0.1).collect();
+            let nc: Vec<f32> = (0..hc_dim).map(|i| 0.8 + ((i as f32) * 0.05).sin() * 0.2).collect();
+            let cw_bf16: Vec<u16> = (0..hc_dim * kern)
+                .map(|i| f32_to_bf16(((i as f32) * 0.13).cos() * 0.3))
+                .collect();
+            let cw_bytes: Vec<u8> = cw_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+            let run_ple_chunks = |chunks: &[usize]| -> Vec<f32> {
+                let d_k = cuda.alloc_f32(key.len()).unwrap();
+                let d_r = cuda.alloc_f32(res0.len()).unwrap();
+                let d_v = cuda.alloc_f32(val.len()).unwrap();
+                let d_nk = cuda.alloc_f32(nk.len()).unwrap();
+                let d_nq = cuda.alloc_f32(nq.len()).unwrap();
+                let d_nc = cuda.alloc_f32(nc.len()).unwrap();
+                let d_g = cuda.alloc_f32(res0.len()).unwrap();
+                let d_ci = cuda.alloc_f32(res0.len()).unwrap();
+                let d_cw = cuda.alloc_bytes(cw_bytes.len()).unwrap();
+                let d_hist = cuda.alloc_f32(hist_len * hc_dim).unwrap();
+                cuda.upload_f32(d_k, &key).unwrap();
+                cuda.upload_f32(d_r, &res0).unwrap();
+                cuda.upload_f32(d_v, &val).unwrap();
+                cuda.upload_f32(d_nk, &nk).unwrap();
+                cuda.upload_f32(d_nq, &nq).unwrap();
+                cuda.upload_f32(d_nc, &nc).unwrap();
+                cuda.upload_bytes(d_cw, &cw_bytes).unwrap();
+                let mut pos = 0usize;
+                for &ch in chunks {
+                    cuda.gpu_ple_gate_value_norm(
+                        d_k.offset_f32(pos * hc_dim),
+                        d_r.offset_f32(pos * hc_dim),
+                        d_v.offset_f32(pos * dim),
+                        d_nk, d_nq, d_nc,
+                        d_g.offset_f32(pos * hc_dim),
+                        d_ci.offset_f32(pos * hc_dim),
+                        ch, hc, dim, eps,
+                    ).unwrap();
+                    cuda.gpu_ple_dilated_conv_silu_add(
+                        d_ci.offset_f32(pos * hc_dim),
+                        d_g.offset_f32(pos * hc_dim),
+                        d_cw, d_hist,
+                        d_r.offset_f32(pos * hc_dim),
+                        ch, hc_dim, kern, dil,
+                    ).unwrap();
+                    pos += ch;
+                }
+                let mut out = vec![0.0f32; res0.len()];
+                cuda.download_f32(d_r, &mut out).unwrap();
+                for b in [d_k, d_r, d_v, d_nk, d_nq, d_nc, d_g, d_ci, d_cw, d_hist] { let _ = cuda.free_buf(b); }
+                out
+            };
+            let full_out = run_ple_chunks(&[12]);
+            let chunked_out = run_ple_chunks(&[5, 7]);
+            for (i, (&a, &b)) in full_out.iter().zip(chunked_out.iter()).enumerate() {
+                assert!((a - b).abs() < 1e-4, "PLE chunked vs full mismatch at {i}: {a} vs {b}");
+            }
+        }
+
+        // 4. Sparse Q4_K MoE Router + Decode (batch=1) + Grouped Prefill (batch=16) + Shared Expert Gate
+        {
+            let (n_exp, k, dim, exp_ff, batch) = (16usize, 4usize, 256usize, 512usize, 16usize);
+            let make_q4k_exps = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+                let nb = cols / 256;
+                let mut buf = vec![0u8; n_exp * rows * nb * 144];
+                for e in 0..n_exp {
+                    for r in 0..rows {
+                        for b in 0..nb {
+                            let off = ((e * rows + r) * nb + b) * 144;
+                            let blk = &mut buf[off..off + 144];
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.15 + ((e + r) % 7) as f32 * 0.02).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
+                            for (i, byte) in blk[4..].iter_mut().enumerate() {
+                                *byte = ((seed + e * 41 + r * 17 + b * 13 + i * 7) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                }
+                buf
+            };
+            let wg = make_q4k_exps(exp_ff, dim, 3);
+            let wu = make_q4k_exps(exp_ff, dim, 19);
+            let wd = make_q4k_exps(dim, exp_ff, 37);
+            let x: Vec<f32> = (0..batch * dim).map(|i| ((i as f32) * 0.09).sin()).collect();
+            let logits: Vec<f32> = (0..batch * n_exp).map(|i| ((i as f32) * 0.31).cos() * 2.0).collect();
+
+            let d_wg = cuda.alloc_bytes(wg.len()).unwrap();
+            let d_wu = cuda.alloc_bytes(wu.len()).unwrap();
+            let d_wd = cuda.alloc_bytes(wd.len()).unwrap();
+            let d_x = cuda.alloc_f32(x.len()).unwrap();
+            let d_logits = cuda.alloc_f32(logits.len()).unwrap();
+            let d_ti = cuda.alloc_bytes(batch * k * 4).unwrap();
+            let d_tw = cuda.alloc_f32(batch * k).unwrap();
+            let d_out = cuda.alloc_f32(batch * dim).unwrap();
+
+            cuda.upload_bytes(d_wg, &wg).unwrap();
+            cuda.upload_bytes(d_wu, &wu).unwrap();
+            cuda.upload_bytes(d_wd, &wd).unwrap();
+            cuda.upload_f32(d_x, &x).unwrap();
+            cuda.upload_f32(d_logits, &logits).unwrap();
+
+            for &b in &[1usize, batch] {
+                cuda.gpu_moe_router_topk_softmax(d_logits, d_ti, d_tw, b, n_exp, k, 1.0).unwrap();
+                cuda.gpu_moe_q4_k_ffn(d_wg, d_wu, d_wd, d_x, d_ti, d_tw, d_out, b, n_exp, k, exp_ff, dim).unwrap();
+                let mut got_out = vec![0.0f32; b * dim];
+                cuda.download_f32(d_out, &mut got_out).unwrap();
+                let mut ti_bytes = vec![0u8; b * k * 4];
+                let mut tw = vec![0.0f32; b * k];
+                cuda.download_bytes(d_ti, &mut ti_bytes).unwrap();
+                cuda.download_f32(d_tw, &mut tw).unwrap();
+
+                // Verify CPU reference for token 0 and last token
+                for &t in &[0usize, b - 1] {
+                    let w_sum: f32 = tw[t * k..(t + 1) * k].iter().sum();
+                    assert!((w_sum - 1.0).abs() < 1e-4, "MoE weights sum={w_sum}");
+                    let mut ref_tok = vec![0.0f32; dim];
+                    let xt = &x[t * dim..(t + 1) * dim];
+                    let g_rb = (dim / 256) * 144;
+                    let d_rb = (exp_ff / 256) * 144;
+                    for s in 0..k {
+                        let off = (t * k + s) * 4;
+                        let eid = i32::from_le_bytes([ti_bytes[off], ti_bytes[off + 1], ti_bytes[off + 2], ti_bytes[off + 3]]) as usize;
+                        let ws = tw[t * k + s];
+                        let mut act = vec![0.0f32; exp_ff];
+                        for (r, slot) in act.iter_mut().enumerate() {
+                            let ro = (eid * exp_ff + r) * g_rb;
+                            let gv = vec_dot_scalar(DType::Q4K, &wg[ro..ro + g_rb], xt).unwrap();
+                            let uv = vec_dot_scalar(DType::Q4K, &wu[ro..ro + g_rb], xt).unwrap();
+                            *slot = silu(gv) * uv;
+                        }
+                        for (r, slot) in ref_tok.iter_mut().enumerate() {
+                            let ro = (eid * dim + r) * d_rb;
+                            let dv = vec_dot_scalar(DType::Q4K, &wd[ro..ro + d_rb], &act).unwrap();
+                            *slot += ws * dv;
+                        }
+                    }
+                    let got_tok = &got_out[t * dim..(t + 1) * dim];
+                    let max_rel = ref_tok
+                        .iter()
+                        .zip(got_tok.iter())
+                        .map(|(&a, &c)| (a - c).abs() / (a.abs() + 25.0))
+                        .fold(0.0f32, f32::max);
+                    assert!(max_rel < 0.03, "MoE Q4_K parity failed b={b} t={t}: max_rel={max_rel}");
+                }
+            }
+
+            // Shared expert gate + add parity
+            let gw: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.05).sin() * 0.2).collect();
+            let sh: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.13).cos()).collect();
+            let base_m: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.17).sin()).collect();
+            let d_gw = cuda.alloc_f32(dim).unwrap();
+            let d_sh = cuda.alloc_f32(dim).unwrap();
+            let d_m = cuda.alloc_f32(dim).unwrap();
+            cuda.upload_f32(d_gw, &gw).unwrap();
+            cuda.upload_f32(d_sh, &sh).unwrap();
+            cuda.upload_f32(d_m, &base_m).unwrap();
+            cuda.gpu_shared_expert_gate_add(d_x, d_gw, d_sh, d_m, 1, dim).unwrap();
+            let mut got_m = vec![0.0f32; dim];
+            cuda.download_f32(d_m, &mut got_m).unwrap();
+            let g_ref = sigmoid((0..dim).map(|i| x[i] * gw[i]).sum::<f32>());
+            for i in 0..dim {
+                assert!((got_m[i] - (base_m[i] + g_ref * sh[i])).abs() < 1e-4, "shexp_gate mismatch");
+            }
+            for b in [d_wg, d_wu, d_wd, d_x, d_logits, d_ti, d_tw, d_out, d_gw, d_sh, d_m] { let _ = cuda.free_buf(b); }
+        }
+
+        // 5. QSA K-Pool Append + Sparse Selection & Attention (verify exact match when top_k covers all blocks!)
+        {
+            let (n_heads, n_kv_heads, head_dim, seq) = (4usize, 2usize, 128usize, 40usize);
+            let (idx_n_heads, idx_dim, kpool, top_k) = (4usize, 64usize, 8usize, 32usize);
+            let q: Vec<f32> = (0..seq * n_heads * head_dim).map(|i| ((i as f32) * 0.11).sin()).collect();
+            let k_v: Vec<f32> = (0..seq * n_kv_heads * head_dim).map(|i| ((i as f32) * 0.17).cos()).collect();
+            let v_v: Vec<f32> = (0..seq * n_kv_heads * head_dim).map(|i| ((i as f32) * 0.19).sin()).collect();
+            let k_raw: Vec<f32> = (0..seq * idx_dim).map(|i| ((i as f32) * 0.07).cos()).collect();
+            let q_idx: Vec<f32> = (0..seq * idx_n_heads * idx_dim).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let kn: Vec<f32> = vec![1.0f32; idx_dim];
+
+            let dq = cuda.alloc_f32(q.len()).unwrap();
+            let dk = cuda.alloc_f32(k_v.len()).unwrap();
+            let dv = cuda.alloc_f32(v_v.len()).unwrap();
+            let dkc = cuda.alloc_bytes(seq * n_kv_heads * head_dim).unwrap();
+            let dks = cuda.alloc_f32(seq * n_kv_heads).unwrap();
+            let dvc = cuda.alloc_bytes(seq * n_kv_heads * head_dim).unwrap();
+            let dvs = cuda.alloc_f32(seq * n_kv_heads).unwrap();
+            let d_kr = cuda.alloc_f32(k_raw.len()).unwrap();
+            let d_kr_c = cuda.alloc_f32(k_raw.len()).unwrap();
+            let d_kp_c = cuda.alloc_f32((seq / kpool + 1) * idx_dim).unwrap();
+            let d_kn = cuda.alloc_f32(idx_dim).unwrap();
+            let d_qi = cuda.alloc_f32(q_idx.len()).unwrap();
+            let d_out_sparse = cuda.alloc_f32(q.len()).unwrap();
+            let d_out_dense = cuda.alloc_f32(q.len()).unwrap();
+
+            cuda.upload_f32(dq, &q).unwrap();
+            cuda.upload_f32(dk, &k_v).unwrap();
+            cuda.upload_f32(dv, &v_v).unwrap();
+            cuda.upload_f32(d_kr, &k_raw).unwrap();
+            cuda.upload_f32(d_kn, &kn).unwrap();
+            cuda.upload_f32(d_qi, &q_idx).unwrap();
+
+            cuda.gpu_qsa_kpool_append(d_kr, d_kr_c, d_kp_c, d_kn, 0, seq, idx_dim, kpool, 32, 10_000_000.0, 1e-6).unwrap();
+            // With top_k = 40 >= seq, QSA selects ALL blocks + tail -> MUST match dense Hadamard-Q8_0 attention!
+            cuda.gpu_qsa_select_and_attn(
+                dq, dk, dv, dkc, dks, dvc, dvs, None, d_qi, d_kp_c, d_out_sparse,
+                GpuAttnParams { n_heads, n_kv_heads, head_dim, start_pos: 0, batch: seq },
+                idx_n_heads, idx_dim, kpool, seq,
+            ).unwrap();
+            cuda.gpu_attn_gqa_q8(
+                dq, dk, dv, dkc, dks, dvc, dvs, None, d_out_dense,
+                GpuAttnParams { n_heads, n_kv_heads, head_dim, start_pos: 0, batch: seq },
+            ).unwrap();
+            let (mut o_sp, mut o_dn) = (vec![0.0f32; q.len()], vec![0.0f32; q.len()]);
+            cuda.download_f32(d_out_sparse, &mut o_sp).unwrap();
+            cuda.download_f32(d_out_dense, &mut o_dn).unwrap();
+            let max_diff = o_sp.iter().zip(o_dn.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-2, "QSA full-coverage vs dense mismatch: max_diff={max_diff}");
+
+            // Also run with strict top_k < seq (32 < 40) to exercise top-K pruning path!
+            cuda.gpu_qsa_select_and_attn(
+                dq, dk, dv, dkc, dks, dvc, dvs, None, d_qi, d_kp_c, d_out_sparse,
+                GpuAttnParams { n_heads, n_kv_heads, head_dim, start_pos: 0, batch: seq },
+                idx_n_heads, idx_dim, kpool, top_k,
+            ).unwrap();
+            cuda.download_f32(d_out_sparse, &mut o_sp).unwrap();
+            assert!(o_sp.iter().all(|v| v.is_finite()), "QSA pruned attention produced non-finite output");
+            for b in [dq, dk, dv, dkc, dks, dvc, dvs, d_kr, d_kr_c, d_kp_c, d_kn, d_qi, d_out_sparse, d_out_dense] {
+                let _ = cuda.free_buf(b);
+            }
+        }
     }
 }

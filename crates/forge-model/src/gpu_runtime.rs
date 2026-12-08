@@ -1783,6 +1783,7 @@ fn run_deltanet_core(
             batch,
             eps: cfg.rms_eps,
             skip_out_f32,
+            sigmoid_gate: false,
         },
     )
 }

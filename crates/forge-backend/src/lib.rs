@@ -82,6 +82,8 @@ pub struct GpuDeltaNetParams {
     pub batch: usize,
     pub eps: f32,
     pub skip_out_f32: bool,
+    /// When `true` (Qwen4Exp), uses `sigmoid(z)` output gate instead of `silu(z)` (Qwen3.5).
+    pub sigmoid_gate: bool,
 }
 
 /// Optional GPU-resident execution extension implemented by CUDA (and future Vulkan) backends.
@@ -105,7 +107,14 @@ pub trait GpuBackend: Send + Sync {
         self.upload_f32(dst, src)
     }
     fn upload_bytes(&self, dst: DeviceBuf, src: &[u8]) -> Result<()>;
+    /// High-throughput pipelined pinned-staging upload for large host->VRAM weight transfers (`> 1 MiB`).
+    fn upload_bytes_fast(&self, dst: DeviceBuf, src: &[u8]) -> Result<()> {
+        self.upload_bytes(dst, src)
+    }
     fn download_f32(&self, src: DeviceBuf, dst: &mut [f32]) -> Result<()>;
+    fn download_bytes(&self, _src: DeviceBuf, _dst: &mut [u8]) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("download_bytes not supported".into()))
+    }
     fn copy_d2d_f32(
         &self,
         dst: DeviceBuf,
@@ -385,6 +394,211 @@ pub trait GpuBackend: Send + Sync {
     /// Read the single `u32` token ID written by `gpu_argmax_record` (4-byte DtoH + sync).
     fn gpu_argmax_read(&self) -> Result<u32> {
         Err(forge_core::ForgeError::Backend("GPU argmax not supported".into()))
+    }
+
+    // ------------------------------------------------------------------------
+    // Qwen4Exp (Hyper-Connections, PLE Engram, Sparse Q4_K MoE, QSA Indexer)
+    // ------------------------------------------------------------------------
+
+    /// Grouped RMSNorm over `hc` parallel residual streams: `x/out` `[batch, hc, dim]`, `w` `[hc, dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_hc_grouped_rmsnorm(
+        &self,
+        _x: DeviceBuf,
+        _w: DeviceBuf,
+        _out: DeviceBuf,
+        _batch: usize,
+        _hc: usize,
+        _dim: usize,
+        _eps: f32,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_hc_grouped_rmsnorm not supported".into()))
+    }
+
+    /// Scale by `1/hc`, split `lo_inject [batch, hc_lr (+ hc)]` into `lo = silu(lo_part * 1/hc)` and optional `inject = inj_part * 1/hc`.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_hc_scale_silu_split(
+        &self,
+        _lo_inject: DeviceBuf,
+        _lo_out: DeviceBuf,
+        _inject_out: Option<DeviceBuf>,
+        _batch: usize,
+        _hc_lr: usize,
+        _hc: usize,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_hc_scale_silu_split not supported".into()))
+    }
+
+    /// Fused HC pre-mix: `out[t, d] = (1/hc) * sum_c xn[t, c, d] * sigmoid(gate[t, c, d])`.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_hc_pre_gated(
+        &self,
+        _xn: DeviceBuf,
+        _gate: DeviceBuf,
+        _out: DeviceBuf,
+        _batch: usize,
+        _hc: usize,
+        _dim: usize,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_hc_pre_gated not supported".into()))
+    }
+
+    /// Fused decode (`batch == 1`) BF16 `hc_up` projection + `hc_pre_gated` collapse (eliminates `d_gate_hc` traffic!).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_hc_up_pre_gated_bf16_m1(
+        &self,
+        _w_up_bf16: DeviceBuf,
+        _lo: DeviceBuf,
+        _xn: DeviceBuf,
+        _out: DeviceBuf,
+        _hc: usize,
+        _dim: usize,
+        _hc_lr: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Fused HC post-combine: `res_hc[t, c, d] += block_out[t, d] * (2 * sigmoid(inject[t, c]))`.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_hc_post_combine(
+        &self,
+        _res_hc: DeviceBuf,
+        _block_out: DeviceBuf,
+        _inject: DeviceBuf,
+        _batch: usize,
+        _hc: usize,
+        _dim: usize,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_hc_post_combine not supported".into()))
+    }
+
+    /// Fused PLE key/query grouped RMSNorm + signed-sqrt gate + broadcast value + grouped `ple_norm_conv`.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_ple_gate_value_norm(
+        &self,
+        _key: DeviceBuf,
+        _res_hc: DeviceBuf,
+        _value: DeviceBuf,
+        _norm_key: DeviceBuf,
+        _norm_query: DeviceBuf,
+        _norm_conv: DeviceBuf,
+        _gated_out: DeviceBuf,
+        _conv_in: DeviceBuf,
+        _batch: usize,
+        _hc: usize,
+        _dim: usize,
+        _eps: f32,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_ple_gate_value_norm not supported".into()))
+    }
+
+    /// Fused PLE dilated causal depthwise BF16 conv1d + SiLU + `res_hc += gated + conv_out` + history update.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_ple_dilated_conv_silu_add(
+        &self,
+        _conv_in: DeviceBuf,
+        _gated: DeviceBuf,
+        _conv_w_bf16: DeviceBuf,
+        _hist: DeviceBuf,
+        _res_hc: DeviceBuf,
+        _batch: usize,
+        _hc_dim: usize,
+        _kern: usize,
+        _dil: usize,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_ple_dilated_conv_silu_add not supported".into()))
+    }
+
+    /// MoE router: softmax over `n_exp` logits -> deterministic top-`k` -> renormalize to 1.0 (* `weights_scale`).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_moe_router_topk_softmax(
+        &self,
+        _logits: DeviceBuf,
+        _top_idx: DeviceBuf,
+        _top_w: DeviceBuf,
+        _batch: usize,
+        _n_exp: usize,
+        _k: usize,
+        _weights_scale: f32,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_moe_router_topk_softmax not supported".into()))
+    }
+
+    /// GPU-resident Sparse Q4_K MoE FFN (`gate + up -> silu*mul -> down -> weighted sum`).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_moe_q4_k_ffn(
+        &self,
+        _w_gate: DeviceBuf,
+        _w_up: DeviceBuf,
+        _w_down: DeviceBuf,
+        _x: DeviceBuf,
+        _top_idx: DeviceBuf,
+        _top_w: DeviceBuf,
+        _out: DeviceBuf,
+        _batch: usize,
+        _n_exp: usize,
+        _k: usize,
+        _exp_ff: usize,
+        _dim: usize,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_moe_q4_k_ffn not supported".into()))
+    }
+
+    /// Shared expert scalar sigmoid gate + add: `moe_out[t, d] += sigmoid(dot(gate_w, x_in[t])) * shexp_out[t, d]`.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_shared_expert_gate_add(
+        &self,
+        _x_in: DeviceBuf,
+        _gate_w: DeviceBuf,
+        _shexp_out: DeviceBuf,
+        _moe_out: DeviceBuf,
+        _batch: usize,
+        _dim: usize,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_shared_expert_gate_add not supported".into()))
+    }
+
+    /// Append raw QSA indexer keys `[batch, idx_dim]` and update pooled+normed+RoPE'd keys for completed blocks.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_qsa_kpool_append(
+        &self,
+        _k_raw: DeviceBuf,
+        _idx_k_raw_cache: DeviceBuf,
+        _idx_k_pooled_cache: DeviceBuf,
+        _k_norm: DeviceBuf,
+        _start_pos: usize,
+        _batch: usize,
+        _idx_dim: usize,
+        _kpool: usize,
+        _rot_dim: usize,
+        _freq_base: f32,
+        _eps: f32,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_qsa_kpool_append not supported".into()))
+    }
+
+    /// Sparse QSA attention (`seq_len > top_k`): select top-`top_k/kpool` blocks + tail and run Hadamard-Q8_0 GQA!
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_qsa_select_and_attn(
+        &self,
+        _q: DeviceBuf,
+        _k_in: DeviceBuf,
+        _v_in: DeviceBuf,
+        _k_cache_q8: DeviceBuf,
+        _k_scale: DeviceBuf,
+        _v_cache_q8: DeviceBuf,
+        _v_scale: DeviceBuf,
+        _q_gate: Option<DeviceBuf>,
+        _q_idx: DeviceBuf,
+        _idx_k_pooled_cache: DeviceBuf,
+        _out: DeviceBuf,
+        _params: GpuAttnParams,
+        _idx_n_heads: usize,
+        _idx_dim: usize,
+        _kpool: usize,
+        _top_k: usize,
+    ) -> Result<()> {
+        Err(forge_core::ForgeError::Backend("gpu_qsa_select_and_attn not supported".into()))
     }
 }
 

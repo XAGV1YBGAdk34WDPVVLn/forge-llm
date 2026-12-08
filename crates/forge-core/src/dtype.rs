@@ -18,6 +18,7 @@ pub enum DType {
     Q5K = 13,
     Q6K = 14,
     Q8K = 15,
+    IQ4NL = 20,
     BF16 = 30,
 }
 
@@ -38,6 +39,7 @@ impl DType {
             13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
             15 => Ok(Self::Q8K),
+            20 => Ok(Self::IQ4NL),
             30 => Ok(Self::BF16),
             other => Err(ForgeError::UnsupportedDType(format!("ggml type id {other}"))),
         }
@@ -47,7 +49,7 @@ impl DType {
     pub const fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 | Self::IQ4NL => 32,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => 256,
         }
     }
@@ -57,7 +59,7 @@ impl DType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
-            Self::Q4_0 => 18,
+            Self::Q4_0 | Self::IQ4NL => 18,
             Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,

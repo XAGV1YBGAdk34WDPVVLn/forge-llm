@@ -2,6 +2,7 @@
 //! KV/SSM State Cache, and Sampler. Zero heap allocations inside `forward_token()` via `ScratchArena`.
 
 mod gpu_runtime;
+mod qwen4_runtime;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ pub enum ModelArch {
     Qwen2,
     Qwen3,
     Qwen35,
+    Qwen4Exp,
     Gemma,
     Phi3,
 }
@@ -65,6 +67,7 @@ impl ModelConfig {
             "qwen2" | "qwen2moe" => ModelArch::Qwen2,
             "qwen3" => ModelArch::Qwen3,
             "qwen35" => ModelArch::Qwen35,
+            "qwen4exp" => ModelArch::Qwen4Exp,
             "gemma" | "gemma2" => ModelArch::Gemma,
             "phi3" => ModelArch::Phi3,
             other => return Err(ForgeError::UnsupportedArch(other.to_owned())),
@@ -82,12 +85,19 @@ impl ModelConfig {
             .unwrap_or(0);
         // Skip trailing MTP next-token-prediction blocks if their weights aren't standard layers
         let mut n_layers = total_blocks.saturating_sub(nextn_layers).max(1);
-        while n_layers > 1 && !gguf.has_tensor(&format!("blk.{}.attn_norm.weight", n_layers - 1)) {
+        while n_layers > 1
+            && !gguf.has_tensor(&format!("blk.{}.attn_norm.weight", n_layers - 1))
+            && !gguf.has_tensor(&format!("blk.{}.hc_attn_norm.weight", n_layers - 1))
+        {
             n_layers -= 1;
         }
 
         let dim = get_u("embedding_length")?;
-        let hidden_dim = get_u("feed_forward_length")?;
+        let hidden_dim = get_u("feed_forward_length").unwrap_or_else(|_| {
+            gguf.get_u32(&format!("{arch_name}.expert_feed_forward_length"))
+                .map(|v| v as usize)
+                .unwrap_or(dim * 4)
+        });
         let n_heads = get_u("attention.head_count")?;
         let n_kv_heads = gguf
             .get_u32(&format!("{arch_name}.attention.head_count_kv"))
@@ -144,7 +154,12 @@ impl ModelConfig {
         let tie_embeddings = !gguf.has_tensor("output.weight");
         let neox_rope = matches!(
             arch,
-            ModelArch::Qwen2 | ModelArch::Qwen3 | ModelArch::Qwen35 | ModelArch::Gemma | ModelArch::Phi3
+            ModelArch::Qwen2
+                | ModelArch::Qwen3
+                | ModelArch::Qwen35
+                | ModelArch::Qwen4Exp
+                | ModelArch::Gemma
+                | ModelArch::Phi3
         );
         let name = gguf.get_str("general.name").unwrap_or("unknown").to_owned();
 
@@ -458,6 +473,7 @@ pub struct ModelSessionCache {
     pub cached_tokens: Vec<u32>,
     system_checkpoint: Option<PrefixSnapshot>,
     gpu: Option<gpu_runtime::GpuSessionState>,
+    qwen4: Option<qwen4_runtime::Qwen4SessionState>,
     has_ssm_flag: bool,
     compacted: bool,
     pub cache_hits: u64,
@@ -468,12 +484,14 @@ pub struct ModelSessionCache {
 
 impl ModelSessionCache {
     pub fn new(model: &TransformerModel) -> Self {
-        let has_ssm_flag = model
-            .layers
-            .iter()
-            .any(|l| matches!(l.mixer, LayerMixer::DeltaNet(_)));
+        let has_ssm_flag = model.config.arch == ModelArch::Qwen4Exp
+            || model
+                .layers
+                .iter()
+                .any(|l| matches!(l.mixer, LayerMixer::DeltaNet(_)));
         let gpu = gpu_runtime::GpuSessionState::try_new(model);
-        let (kv, arena) = if gpu.is_some() {
+        let qwen4 = qwen4_runtime::Qwen4SessionState::try_new(model);
+        let (kv, arena) = if gpu.is_some() || qwen4.is_some() {
             // Avoid wasting ~300 MB of host RAM when KV/SSM state lives 100% in GPU VRAM.
             (
                 KvCache {
@@ -495,6 +513,7 @@ impl ModelSessionCache {
             cached_tokens: Vec::new(),
             system_checkpoint: None,
             gpu,
+            qwen4,
             has_ssm_flag,
             compacted: false,
             cache_hits: 0,
@@ -513,6 +532,9 @@ impl ModelSessionCache {
         if let Some(ref mut g) = self.gpu {
             let _ = g.clear();
             g.system_checkpoint = None;
+        }
+        if let Some(ref mut q4) = self.qwen4 {
+            let _ = q4.clear();
         }
         self.cached_tokens.clear();
         self.system_checkpoint = None;
@@ -748,6 +770,7 @@ pub struct TransformerModel {
     pub(crate) embd_handle: TensorHandle,
     pub(crate) out_handle: TensorHandle,
     pub(crate) gpu_weights: Option<gpu_runtime::GpuModelWeights>,
+    pub(crate) qwen4_weights: Option<qwen4_runtime::Qwen4ModelWeights>,
 }
 
 fn read_tensor_f32(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
@@ -817,6 +840,30 @@ impl TransformerModel {
             add_bos,
             chat_template,
         )?;
+
+        let embd_handle = gguf.tensor_handle("token_embd.weight")?;
+        let out_handle = if config.tie_embeddings {
+            embd_handle
+        } else {
+            gguf.tensor_handle("output.weight")?
+        };
+
+        if config.arch == ModelArch::Qwen4Exp {
+            let mut model = Self {
+                gguf,
+                config,
+                tokenizer,
+                backend,
+                layers: Vec::new(),
+                output_norm: Vec::new(),
+                embd_handle,
+                out_handle,
+                gpu_weights: None,
+                qwen4_weights: None,
+            };
+            model.qwen4_weights = Some(qwen4_runtime::Qwen4ModelWeights::try_build(&model)?);
+            return Ok(model);
+        }
 
         let q_dim = config.n_heads * config.head_dim;
 
@@ -907,12 +954,6 @@ impl TransformerModel {
         if config.arch == ModelArch::Gemma {
             for v in &mut output_norm { *v += 1.0; }
         }
-        let embd_handle = gguf.tensor_handle("token_embd.weight")?;
-        let out_handle = if config.tie_embeddings {
-            embd_handle
-        } else {
-            gguf.tensor_handle("output.weight")?
-        };
 
         let mut model = Self {
             gguf,
@@ -924,6 +965,7 @@ impl TransformerModel {
             embd_handle,
             out_handle,
             gpu_weights: None,
+            qwen4_weights: None,
         };
         model.gpu_weights = gpu_runtime::GpuModelWeights::try_build(&model);
         Ok(model)
@@ -934,7 +976,10 @@ impl TransformerModel {
     }
 
     pub fn gpu_tier_stats(&self) -> Option<&GpuTierStats> {
-        self.gpu_weights.as_ref().map(|gw| &gw.stats)
+        self.gpu_weights
+            .as_ref()
+            .map(|gw| &gw.stats)
+            .or_else(|| self.qwen4_weights.as_ref().map(|qw| &qw.stats))
     }
 
     pub fn new_scratch_arena(&self) -> ScratchArena {
@@ -1719,6 +1764,20 @@ impl TransformerModel {
             return Err(ForgeError::Tokenizer("prompt encoded to 0 tokens".into()));
         }
         let total_prompt = prompt_tokens.len();
+
+        // Fast-path: Qwen4Exp GPU + Hybrid-CPU MoE runtime.
+        if cache.qwen4.is_some() {
+            return qwen4_runtime::generate_qwen4_with_cache(
+                self,
+                &prompt_tokens,
+                checkpoint_prefix,
+                max_tokens,
+                sampler_cfg,
+                cache,
+                on_prefill,
+                on_token,
+            );
+        }
 
         // Fast-path: 100% GPU-resident execution (VRAM KV/SSM cache, zero intermediate PCIe syncs).
         if cache.gpu.is_some() {
