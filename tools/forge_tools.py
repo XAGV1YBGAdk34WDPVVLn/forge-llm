@@ -5,10 +5,17 @@ from __future__ import annotations
 
 import difflib
 import html as html_lib
+import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 IS_TTY = sys.stdout.isatty()
@@ -121,6 +128,21 @@ AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "web_fetch",
+            "description": "Fetch an HTTP/HTTPS URL or JSON API directly (no curl/jq needed); supports optional json_path extraction.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Full http:// or https:// URL"},
+                    "json_path": {"type": "string", "description": "Optional dot/index path for JSON responses, e.g. 'market_data.market_cap.usd' or 'items[0].name'"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "search_history",
             "description": "Search earlier or compacted turns from this session's lossless SQLite FTS5 log.",
             "parameters": {
@@ -149,6 +171,108 @@ AGENT_TOOLS = [
         },
     },
 ]
+
+
+def extract_json_path(data, path: str):
+    """Evaluate dot/bracket JSON path (e.g. 'market_data.market_cap.usd' or 'items[0].name')."""
+    cur = data
+    expr = path.strip().lstrip(".")
+    if not expr:
+        return cur
+    tokens = re.findall(r"[^.\[\]]+|\[\d+\]|\[\]", expr)
+    for tok in tokens:
+        if tok == "[]":
+            if isinstance(cur, list):
+                continue
+            if isinstance(cur, dict):
+                cur = list(cur.values())
+                continue
+            raise KeyError("cannot iterate non-container with []")
+        if tok.startswith("[") and tok.endswith("]"):
+            idx = int(tok[1:-1])
+            cur = cur[idx]
+        elif isinstance(cur, list):
+            cur = [item[tok] for item in cur if isinstance(item, dict) and tok in item]
+        elif isinstance(cur, dict):
+            cur = cur[tok]
+        else:
+            raise KeyError(f"cannot traverse '{tok}' on {type(cur).__name__}")
+    return cur
+
+
+def _strip_html(raw: str) -> str:
+    txt = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
+    txt = re.sub(r"(?s)<[^>]+>", " ", txt)
+    txt = html_lib.unescape(txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+_JQ_SHIM_CODE = r'''#!/usr/bin/env python3
+"""Zero-dependency Python fallback shim when host `jq` is not installed."""
+import json, re, sys
+
+raw_out = False
+compact = False
+expr = "."
+files = []
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("-r", "--raw-output"):
+        raw_out = True
+    elif a in ("-c", "--compact-output"):
+        compact = True
+    elif a in ("-e", "-M", "-S", "--monochrome-output"):
+        pass
+    elif expr == "." and not a.startswith("-"):
+        expr = a
+    elif not a.startswith("-"):
+        files.append(a)
+    i += 1
+
+def eval_one(data, part):
+    p = part.strip()
+    if p in ("", "."):
+        return data
+    if p == "length":
+        return len(data)
+    if p == "keys":
+        return sorted(data.keys()) if isinstance(data, dict) else list(range(len(data)))
+    cur = data
+    for tok in re.findall(r"[^.\[\]]+|\[\d+\]|\[\]", p.lstrip(".")):
+        if tok == "[]":
+            if isinstance(cur, dict):
+                cur = list(cur.values())
+        elif tok.startswith("[") and tok.endswith("]"):
+            cur = cur[int(tok[1:-1])]
+        elif isinstance(cur, list):
+            cur = [x[tok] for x in cur if isinstance(x, dict) and tok in x]
+        elif isinstance(cur, dict):
+            cur = cur[tok]
+        else:
+            raise KeyError(tok)
+    return cur
+
+src = open(files[0], encoding="utf-8").read() if files else sys.stdin.read()
+val = json.loads(src)
+for stage in expr.split("|"):
+    val = eval_one(val, stage)
+if raw_out and isinstance(val, str):
+    print(val)
+else:
+    print(json.dumps(val, indent=None if compact else 2))
+'''
+
+
+def _build_jq_shim_dir() -> str:
+    shim_dir = Path(tempfile.gettempdir()) / "forge_llm_shims"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    jq_path = shim_dir / "jq"
+    if not jq_path.exists() or jq_path.read_text(encoding="utf-8", errors="ignore") != _JQ_SHIM_CODE:
+        jq_path.write_text(_JQ_SHIM_CODE, encoding="utf-8")
+        jq_path.chmod(jq_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(shim_dir)
 
 
 def safe_workspace_path(workspace: Path, rel: str) -> Path:
@@ -184,6 +308,7 @@ class WorkspaceTools:
     def __init__(self, workspace: Path, auto_approve_shell: bool = False, context_manager=None) -> None:
         self.workspace = workspace.resolve()
         self.auto_approve_shell = auto_approve_shell
+        self.auto_approve_web = auto_approve_shell
         self.context_manager = context_manager
         self.undo_stack: list[tuple[Path, str | None]] = []
         self.files_touched: list[str] = []
@@ -297,6 +422,47 @@ class WorkspaceTools:
                 p.write_text(doc, encoding="utf-8")
                 return f"Created {fmt.upper()} document at {args['path']} ({len(doc)} bytes)."
 
+            if name == "web_fetch":
+                url = str(args["url"]).strip()
+                parsed = urllib.parse.urlparse(url)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    return f"Error: web_fetch only allows http:// or https:// URLs (got {url!r})"
+                if not self.auto_approve_web:
+                    if sys.stdin.isatty():
+                        ans = input(f"{C_YELLOW}Allow web fetch `{url}`? [y]es / [n]o / [a]lways: {C_RESET}").strip().lower()
+                        if ans == "a":
+                            self.auto_approve_web = True
+                        elif ans != "y":
+                            return "Web fetch cancelled by user."
+                    else:
+                        return "Web fetch requires interactive approval."
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "ForgeLLM-Agent/1.0 (Python-stdlib)", "Accept": "application/json, text/plain, text/html"},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        ctype = r.headers.get("Content-Type", "")
+                        raw_bytes = r.read(262144)
+                        body = raw_bytes.decode("utf-8", errors="replace")
+                except urllib.error.HTTPError as e:
+                    return f"HTTP {e.code} fetching {url}: {e.read().decode('utf-8', errors='replace')[:400]}"
+
+                jpath = args.get("json_path")
+                if "json" in ctype.lower() or body.lstrip().startswith(("{", "[")):
+                    try:
+                        parsed_json = json.loads(body)
+                        if jpath:
+                            extracted = extract_json_path(parsed_json, str(jpath))
+                            return f"URL: {url}\njson_path({jpath}):\n{json.dumps(extracted, indent=2)[:3500]}"
+                        return f"URL: {url}\n{json.dumps(parsed_json, indent=2)[:3500]}"
+                    except Exception as je:
+                        if jpath:
+                            return f"JSON path error ({jpath}) on {url}: {je}"
+                if "<html" in body.lower() or "text/html" in ctype.lower():
+                    body = _strip_html(body)
+                return f"URL: {url}\n{body[:3500]}"
+
             if name == "run_command":
                 cmd = args["command"]
                 if not self.auto_approve_shell:
@@ -308,7 +474,11 @@ class WorkspaceTools:
                             return "Command cancelled by user."
                     else:
                         return "Command requires interactive approval."
-                res = subprocess.run(cmd, shell=True, cwd=self.workspace, capture_output=True, text=True, timeout=60)
+                env = os.environ.copy()
+                if re.search(r"\bjq\b", cmd) and shutil.which("jq") is None:
+                    # Transparent Python fallback when host `jq` is not installed!
+                    env["PATH"] = _build_jq_shim_dir() + os.pathsep + env.get("PATH", "")
+                res = subprocess.run(cmd, shell=True, cwd=self.workspace, env=env, capture_output=True, text=True, timeout=60)
                 out = (res.stdout + ("\nSTDERR:\n" + res.stderr if res.stderr else "")).strip()
                 return f"Exit code: {res.returncode}\n{out[:4000]}"
 

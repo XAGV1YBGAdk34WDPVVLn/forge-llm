@@ -125,9 +125,55 @@ def test_layer4_cli_and_workspace_tools() -> str:
         ws = Path(td)
         wt = forge_tools.WorkspaceTools(ws, auto_approve_shell=True)
 
-        # Security: path traversal MUST be blocked
+        # Security: path traversal & non-HTTP web_fetch schemes MUST be blocked
         esc = wt.execute("read_file", {"path": "../../etc/passwd"})
         assert "escapes workspace" in esc, f"Path escape not blocked: {esc}"
+        bad_url = wt.execute("web_fetch", {"url": "file:///etc/passwd"})
+        assert "only allows http://" in bad_url, f"file:// scheme not blocked: {bad_url}"
+
+        # Built-in `web_fetch` (JSON + json_path + HTML strip) & Python `jq` fallback shim
+        import http.server
+        import threading
+
+        class _MockHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/eth":
+                    body = json.dumps({"market_data": {"market_cap": {"usd": 176001226239}}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = b"<html><style>x{}</style><body><h1>Hello</h1><p>World</p></body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(body)
+            def log_message(self, *_):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _MockHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            wf_json = wt.execute("web_fetch", {"url": f"http://127.0.0.1:{port}/eth", "json_path": "market_data.market_cap.usd"})
+            assert "176001226239" in wf_json, wf_json
+            wf_html = wt.execute("web_fetch", {"url": f"http://127.0.0.1:{port}/page"})
+            assert "Hello World" in wf_html and "<style>" not in wf_html, wf_html
+            # Verify jq fallback shim directly (works identically even if host lacks `jq`)
+            shim_dir = forge_tools._build_jq_shim_dir()
+            shim_res = subprocess.run(
+                [f"{shim_dir}/jq", "-r", ".market_data.market_cap.usd"],
+                input=json.dumps({"market_data": {"market_cap": {"usd": 176001226239}}}),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            assert shim_res.returncode == 0 and shim_res.stdout.strip() == "176001226239", shim_res
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
         # Coding + Document + Shell + Undo
         wt.execute("write_file", {"path": "src/app.py", "content": "def compute():\n    x = 1\n    return x\nprint(compute())\n"})
