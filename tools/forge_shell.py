@@ -451,7 +451,7 @@ def print_help() -> None:
   {C_CYAN}/list{C_RESET} | {C_CYAN}/model <#|name>{C_RESET} List or switch active model
   {C_CYAN}/pull <spec>{C_RESET} | {C_CYAN}/rm <#>{C_RESET} Pull from Ollama/HF or remove model
   {C_CYAN}/diag{C_RESET} | {C_CYAN}/bench [N]{C_RESET}    Live server/backend diagnostics & speed benchmark
-  {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} Tune max_tokens (default 4096) and temperature (default 0.3)
+  {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} | {C_CYAN}/steps <N>{C_RESET} Tune max_tokens (4096), temp (0.6), tool steps (30)
   {C_CYAN}/opencode{C_RESET}             Print `opencode.json` config to connect OpenCode to ForgeLLM
   {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit""")
 
@@ -495,7 +495,8 @@ def run_repl() -> int:
     active_model: str | None = pick_default_model(models)
     mode = "code"
     max_tokens = 4096
-    temperature = 0.3
+    max_code_steps = 30
+    temperature = 0.6
     custom_system: str | None = None
 
     print(f"{C_BOLD}ForgeLLM Agent{C_RESET} {C_DIM}({workspace} | session {ctx.session_id} | ctx={ctx.context_window}){C_RESET}")
@@ -511,7 +512,11 @@ def run_repl() -> int:
             f"You are Forge, a concise local coding and document agent working directly in `{workspace}`. "
             "When asked to inspect, audit, explain, edit, or create code/files in this workspace, "
             "immediately use your tools (list_dir, read_file, grep_search, write_file, edit_file, run_command) "
-            "instead of asking the user to paste files."
+            "instead of asking the user to paste files. "
+            "Work efficiently: use grep_search and targeted read_file ranges instead of paginating entire 1000-line files; "
+            "run existing tests early via run_command (e.g. unittest/pytest/cargo test); "
+            "keep internal reasoning brief and action-oriented; "
+            "when asked to fix issues, apply concrete edit_file changes and re-run tests to verify before concluding."
             if mode == "code"
             else "You are Forge, a helpful, concise local AI assistant."
         )
@@ -674,6 +679,10 @@ def run_repl() -> int:
                 if arg.isdigit() and int(arg) > 0:
                     max_tokens = int(arg)
                     print(f"max_tokens = {max_tokens}")
+            elif cmd == "/steps":
+                if arg.isdigit() and int(arg) > 0:
+                    max_code_steps = int(arg)
+                    print(f"max_steps = {max_code_steps}")
             elif cmd == "/temp":
                 try:
                     temperature = float(arg)
@@ -704,7 +713,8 @@ def run_repl() -> int:
         sys_prompt = make_system_prompt()
         tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
 
-        max_steps = 12 if mode == "code" else 1
+        max_steps = max_code_steps if mode == "code" else 1
+        seen_reads: set[tuple[str, int, int]] = set()
         for _step in range(max_steps):
             # Hard pre-send budget gate runs before EVERY step (including after parallel multi-file reads!)
             b = ctx.enforce_budget(
@@ -737,6 +747,14 @@ def run_repl() -> int:
                         "Provide your complete, structured final answer now based on everything you inspected."
                     ),
                 })
+            elif mode == "code" and max_steps >= 6 and _step == max_steps - 3:
+                req_messages.append({
+                    "role": "user",
+                    "content": (
+                        "Tool-call budget notice: 2 tool rounds remaining in this turn. "
+                        "Finish any pending edits and run tests to verify now."
+                    ),
+                })
             tools_param = AGENT_TOOLS if mode == "code" else None
             text, tool_calls, perf, usage = stream_chat_completion(
                 active_model, req_messages, tools_param, max_tokens, temperature
@@ -765,9 +783,22 @@ def run_repl() -> int:
                 except json.JSONDecodeError:
                     targs = {}
                 print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
-                result = tools_exec.execute(tname, targs)
-                print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
                 tpath = targs.get("path") if isinstance(targs, dict) else None
+                if tname in ("edit_file", "write_file", "create_document") and tpath:
+                    seen_reads = {r for r in seen_reads if r[0] != str(tpath)}
+                if tname == "read_file" and isinstance(targs, dict) and tpath:
+                    rk = (str(tpath), int(targs.get("start_line", 1)), int(targs.get("end_line", 0)))
+                    if rk in seen_reads:
+                        result = (
+                            f"Note: you already read {tpath} (start_line={rk[1]}) in this turn and the file has not changed. "
+                            "Do not re-read the same lines; proceed to apply edits with edit_file or verify with run_command."
+                        )
+                    else:
+                        seen_reads.add(rk)
+                        result = tools_exec.execute(tname, targs)
+                else:
+                    result = tools_exec.execute(tname, targs)
+                print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
                 ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)
 
     try:

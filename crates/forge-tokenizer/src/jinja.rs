@@ -119,6 +119,64 @@ fn enable_thinking_default() -> bool {
     }
 }
 
+fn reasoning_effort_default(enable_thinking: bool) -> Option<String> {
+    if !enable_thinking {
+        return None;
+    }
+    match std::env::var("FORGE_REASONING_EFFORT") {
+        Ok(v) => {
+            let norm = v.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "xhigh" | "high" | "low" | "off" => Some(norm),
+                _ => None,
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// Split leading `<think>...</think>` reasoning block from visible assistant content
+/// so native Jinja templates (like Qwen4's `reasoning_content`) render intra-turn
+/// reasoning faithfully and drop cross-turn reasoning via `preserve_thinking=false`.
+fn split_think_content(raw: &str) -> (Option<&str>, &str) {
+    let trimmed = raw.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix("<think>")
+        && let Some(close_idx) = after_open.find("</think>")
+    {
+        let reasoning = after_open[..close_idx].trim();
+        let rest = after_open[close_idx + "</think>".len()..].trim();
+        return (Some(reasoning), rest);
+    }
+    (None, raw)
+}
+
+/// Strip Hugging Face TRL training-only `{% generation %}` / `{% endgeneration %}` loss-mask tags
+/// (used in Qwen4 and newer HF chat templates) that are no-ops at inference time.
+fn strip_hf_generation_tags(tmpl_src: &str) -> String {
+    if !tmpl_src.contains("generation") {
+        return tmpl_src.to_owned();
+    }
+    let mut out = String::with_capacity(tmpl_src.len());
+    let mut rest = tmpl_src;
+    while let Some(start) = rest.find("{%") {
+        let Some(rel_end) = rest[start..].find("%}") else {
+            out.push_str(rest);
+            return out;
+        };
+        let end = start + rel_end + 2;
+        let inner = rest[start + 2..start + rel_end]
+            .trim_matches(|c: char| c.is_ascii_whitespace() || c == '-' || c == '+');
+        if inner == "generation" || inner == "endgeneration" {
+            out.push_str(&rest[..start]);
+        } else {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn normalize_messages_for_jinja(messages: &[ChatTurn]) -> Vec<JsonValue> {
     let mut out: Vec<JsonValue> = Vec::with_capacity(messages.len());
     let mut call_counter = 0usize;
@@ -133,7 +191,17 @@ fn normalize_messages_for_jinja(messages: &[ChatTurn]) -> Vec<JsonValue> {
 
         let mut obj = Map::new();
         obj.insert("role".into(), JsonValue::String(role.to_owned()));
-        obj.insert("content".into(), JsonValue::String(m.content.clone()));
+        if role == "assistant" {
+            let (reasoning, visible) = split_think_content(&m.content);
+            obj.insert("content".into(), JsonValue::String(visible.to_owned()));
+            if let Some(r) = reasoning
+                && !r.is_empty()
+            {
+                obj.insert("reasoning_content".into(), JsonValue::String(r.to_owned()));
+            }
+        } else {
+            obj.insert("content".into(), JsonValue::String(m.content.clone()));
+        }
 
         if role == "assistant" && !m.tool_calls.is_empty() {
             let mut tcs = Vec::with_capacity(m.tool_calls.len());
@@ -160,13 +228,14 @@ fn normalize_messages_for_jinja(messages: &[ChatTurn]) -> Vec<JsonValue> {
     out
 }
 
-fn build_jinja_env<'a>(tmpl_src: &'a str) -> Result<Environment<'a>, String> {
+fn build_jinja_env(tmpl_src: &str) -> Result<Environment<'static>, String> {
+    let cleaned = strip_hf_generation_tags(tmpl_src);
     let mut env = Environment::new();
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     env.add_function("strftime_now", strftime_now);
     env.add_function("raise_exception", raise_exception);
     env.add_filter("tojson", tojson_filter);
-    env.add_template("chat", tmpl_src)
+    env.add_template_owned("chat", cleaned)
         .map_err(|e| format!("jinja compile error: {e}"))?;
     Ok(env)
 }
@@ -216,6 +285,7 @@ impl Tokenizer {
             .cloned()
             .unwrap_or_default();
         let enable_thinking = enable_thinking_default();
+        let reasoning_effort = reasoning_effort_default(enable_thinking);
 
         let rendered = if let Some(t_list) = tools.filter(|t| !t.is_empty()) {
             tmpl.render(context! {
@@ -225,6 +295,8 @@ impl Tokenizer {
                 bos_token => bos_token,
                 eos_token => eos_token,
                 enable_thinking => enable_thinking,
+                reasoning_effort => reasoning_effort,
+                preserve_thinking => false,
             })
         } else {
             tmpl.render(context! {
@@ -233,6 +305,8 @@ impl Tokenizer {
                 bos_token => bos_token,
                 eos_token => eos_token,
                 enable_thinking => enable_thinking,
+                reasoning_effort => reasoning_effort,
+                preserve_thinking => false,
             })
         }
         .map_err(|e| format!("jinja render error: {e}"))?;
@@ -424,6 +498,71 @@ mod tests {
         let ckpt = tok.try_jinja_checkpoint_prefix(&turns, Some(&tools)).expect("ckpt");
         assert!(prompt.starts_with(&ckpt));
         assert!(ckpt.contains("<tools>"));
+    }
+
+    #[test]
+    fn renders_qwen4_native_jinja_with_generation_tags_and_tool_role() {
+        let tmpl = r#"
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- if enable_thinking is not none and enable_thinking is not boolean -%}
+    {{- raise_exception('bad enable_thinking') -}}
+{%- endif -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.' -}}
+{%- if tools -%}
+    {{- '\n\n<tools>\n' -}}
+    {%- for tool in tools -%}{{- tool | tojson -}}{{- '\n' -}}{%- endfor -%}
+    {{- '</tools>' -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- for message in messages -%}
+    {%- set role = message.get('role') -%}
+    {%- if role in ('system', 'user') -%}
+        {{- '<|im_start|>' + role + '\n' + message.get('content') + '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {{- '<|im_start|>assistant\n<think></think>' -}}
+        {%- generation -%}
+        {{- message.get('content') -}}
+        {%- if message.get('tool_calls') -%}
+            {%- for tc in message['tool_calls'] -%}
+                {{- '<tool_call>\n<function=' ~ tc.function.get('name', '') ~ '>\n' -}}
+                {%- for k, v in tc.function.get('arguments') | items -%}
+                    {{- '<parameter=' ~ k ~ '>\n' ~ v ~ '\n</parameter>\n' -}}
+                {%- endfor -%}
+                {{- '</function>\n</tool_call>' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '<|im_end|>' -}}
+        {%- endgeneration -%}
+        {{- '\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' + message.get('content') + '\n<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+{%- endif -%}
+"#;
+        let tok = mk_tok(&["<|endoftext|>", "<|im_end|>", "<|im_start|>"], tmpl, false);
+        assert!(tok.has_valid_jinja_template());
+        let tools = vec![serde_json::json!({"type":"function","function":{"name":"read_file"}})];
+        let turns = vec![
+            ChatTurn::new("system", "You are Forge."),
+            ChatTurn::new("user", "Inspect app.py"),
+            ChatTurn::with_tool_calls(
+                "assistant",
+                "<think>Check app.py first.</think>",
+                vec![ToolCall { name: "read_file".into(), arguments: r#"{"path":"app.py"}"#.into() }],
+            ),
+            ChatTurn::new("tool", "1: print(1)"),
+        ];
+        let prompt = tok.try_render_jinja(&turns, Some(&tools)).expect("qwen4 jinja");
+        assert!(prompt.contains("Reasoning effort is set to high."));
+        assert!(prompt.contains("<|im_start|>tool\n1: print(1)\n<|im_end|>\n"));
+        assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+        let ckpt = tok.try_jinja_checkpoint_prefix(&turns, Some(&tools)).expect("ckpt");
+        assert!(prompt.starts_with(&ckpt));
     }
 
     #[test]

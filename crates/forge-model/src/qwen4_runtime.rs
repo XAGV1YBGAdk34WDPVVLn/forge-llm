@@ -1334,6 +1334,7 @@ pub(crate) struct Qwen4SessionState {
     prev_tokens: Vec<u32>,
     max_seq: usize,
     system_checkpoint: Option<Qwen4Checkpoint>,
+    turn_checkpoint: Option<Qwen4Checkpoint>,
     // Reusable activation buffers sized for `MAX_GPU_TILE` tokens
     d_res_hc: DeviceBuf,       // [T, hc * dim]
     d_xn: DeviceBuf,           // [T, hc * dim]
@@ -1574,6 +1575,7 @@ impl Qwen4SessionState {
             prev_tokens: Vec::with_capacity(max_seq),
             max_seq,
             system_checkpoint: None,
+            turn_checkpoint: None,
             d_res_hc: gpu.alloc_f32(t * hc_dim).ok()?,
             d_xn,
             d_lo_inj: gpu.alloc_f32(t * (qcfg.hc_lr + qcfg.hc)).ok()?,
@@ -1656,10 +1658,10 @@ impl Qwen4SessionState {
         Ok(())
     }
 
-    /// Snapshot KV + QSA + DeltaNet SSM + PLE state into host RAM (zero extra VRAM!) for instant Turn-2+ prefix reuse.
-    fn save_checkpoint(&mut self, tokens: &[u32]) -> Result<()> {
+    /// Snapshot KV + QSA + DeltaNet SSM + PLE state into host RAM (zero extra VRAM!).
+    fn capture_checkpoint(&self, tokens: &[u32]) -> Result<Option<Qwen4Checkpoint>> {
         let Some(gpu) = self.backend.as_gpu() else {
-            return Ok(());
+            return Ok(None);
         };
         let kv_len = tokens.len();
         let n_pools = kv_len.checked_div(self.idx_kpool).unwrap_or(0);
@@ -1707,26 +1709,41 @@ impl Qwen4SessionState {
         if self.ple_conv_hist != DeviceBuf::NULL && self.ple_conv_hist_len > 0 {
             gpu.download_f32(self.ple_conv_hist, &mut ple_conv_hist)?;
         }
-        self.system_checkpoint = Some(Qwen4Checkpoint {
+        Ok(Some(Qwen4Checkpoint {
             tokens: tokens.to_vec(),
             qsa_layers,
             gdn_layers,
             ple_conv_hist,
-        });
+        }))
+    }
+
+    fn save_checkpoint(&mut self, tokens: &[u32]) -> Result<()> {
+        if let Some(ckpt) = self.capture_checkpoint(tokens)? {
+            self.system_checkpoint = Some(ckpt);
+        }
         Ok(())
     }
 
-    /// Restore host-RAM system checkpoint back into GPU VRAM (returns restored token count).
-    fn restore_checkpoint(&mut self) -> Result<usize> {
-        let Some(snap) = self.system_checkpoint.as_ref() else {
-            return Ok(0);
-        };
-        let Some(gpu) = self.backend.as_gpu() else {
+    fn save_turn_checkpoint(&mut self, tokens: &[u32]) -> Result<()> {
+        if let Some(ckpt) = self.capture_checkpoint(tokens)? {
+            self.turn_checkpoint = Some(ckpt);
+        }
+        Ok(())
+    }
+
+    fn restore_from_snapshot(
+        backend: &dyn forge_backend::ComputeBackend,
+        layer_states: &[Qwen4LayerState],
+        ple_conv_hist: DeviceBuf,
+        prev_tokens: &mut Vec<u32>,
+        snap: &Qwen4Checkpoint,
+    ) -> Result<usize> {
+        let Some(gpu) = backend.as_gpu() else {
             return Ok(0);
         };
         let mut qi = 0usize;
         let mut gi = 0usize;
-        for st in &self.layer_states {
+        for st in layer_states {
             match st {
                 Qwen4LayerState::Qsa(q) => {
                     let s = &snap.qsa_layers[qi];
@@ -1750,11 +1767,39 @@ impl Qwen4SessionState {
                 }
             }
         }
-        if self.ple_conv_hist != DeviceBuf::NULL && !snap.ple_conv_hist.is_empty() {
-            gpu.upload_f32(self.ple_conv_hist, &snap.ple_conv_hist)?;
+        if ple_conv_hist != DeviceBuf::NULL && !snap.ple_conv_hist.is_empty() {
+            gpu.upload_f32(ple_conv_hist, &snap.ple_conv_hist)?;
         }
-        self.prev_tokens = snap.tokens.clone();
+        *prev_tokens = snap.tokens.clone();
         Ok(snap.tokens.len())
+    }
+
+    /// Restore host-RAM system checkpoint back into GPU VRAM (returns restored token count).
+    fn restore_checkpoint(&mut self) -> Result<usize> {
+        let Some(snap) = self.system_checkpoint.as_ref() else {
+            return Ok(0);
+        };
+        Self::restore_from_snapshot(
+            self.backend.as_ref(),
+            &self.layer_states,
+            self.ple_conv_hist,
+            &mut self.prev_tokens,
+            snap,
+        )
+    }
+
+    /// Restore host-RAM pre-decode turn checkpoint back into GPU VRAM (returns restored token count).
+    fn restore_turn_checkpoint(&mut self) -> Result<usize> {
+        let Some(snap) = self.turn_checkpoint.as_ref() else {
+            return Ok(0);
+        };
+        Self::restore_from_snapshot(
+            self.backend.as_ref(),
+            &self.layer_states,
+            self.ple_conv_hist,
+            &mut self.prev_tokens,
+            snap,
+        )
     }
 }
 
@@ -3315,19 +3360,37 @@ where
         .as_mut()
         .ok_or_else(|| ForgeError::Backend("missing Qwen4 session state".into()))?;
 
+    let turn_match_len = q4_st
+        .turn_checkpoint
+        .as_ref()
+        .filter(|s| {
+            !s.tokens.is_empty()
+                && s.tokens.len() <= max_reusable
+                && prompt_tokens[..s.tokens.len()] == s.tokens[..]
+        })
+        .map_or(0, |s| s.tokens.len());
+    let sys_match_len = q4_st
+        .system_checkpoint
+        .as_ref()
+        .filter(|s| {
+            !s.tokens.is_empty()
+                && s.tokens.len() <= max_reusable
+                && prompt_tokens[..s.tokens.len()] == s.tokens[..]
+        })
+        .map_or(0, |s| s.tokens.len());
+
     let reuse = if !cache.cached_tokens.is_empty()
         && lcp == cache.cached_tokens.len()
         && lcp <= max_reusable
     {
         lcp
-    } else if let Some(ref snap) = q4_st.system_checkpoint
-        && !snap.tokens.is_empty()
-        && snap.tokens.len() <= max_reusable
-        && prompt_tokens[..snap.tokens.len()] == snap.tokens[..]
-    {
+    } else if turn_match_len > 0 && turn_match_len >= sys_match_len {
+        q4_st.restore_turn_checkpoint()?
+    } else if sys_match_len > 0 {
         q4_st.restore_checkpoint()?
     } else {
         q4_st.clear()?;
+        q4_st.turn_checkpoint = None;
         0
     };
     if reuse > 0 {
@@ -3412,6 +3475,9 @@ where
         let computed = cursor - reuse;
         let elapsed = t_prefill.elapsed().as_secs_f64().max(0.001);
         on_prefill(cursor, total_prompt, (computed as f64) / elapsed);
+    }
+    if !cancelled && total_prompt >= 16 {
+        q4_st.save_turn_checkpoint(prompt_tokens)?;
     }
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 

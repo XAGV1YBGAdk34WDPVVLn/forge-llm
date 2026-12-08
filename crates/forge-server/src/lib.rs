@@ -155,6 +155,8 @@ struct OpenAiChatReq {
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
     min_p: Option<f32>,
     #[serde(default)]
     seed: Option<u64>,
@@ -842,9 +844,10 @@ async fn jobs_pull(State(state): State<Arc<AppState>>, Json(req): Json<PullReq>)
 async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiChatReq>) -> impl IntoResponse {
     let model_name = req.model.clone();
     let max_tokens = req.max_tokens.unwrap_or(512);
-    let temp = req.temperature.unwrap_or(0.7);
-    let top_p = req.top_p.unwrap_or(0.9);
-    let min_p = req.min_p.unwrap_or(0.05);
+    let temp = req.temperature.unwrap_or(0.6);
+    let req_top_p = req.top_p;
+    let req_top_k = req.top_k;
+    let req_min_p = req.min_p;
     let seed = req.seed.unwrap_or(42);
     let stop = req.stop.map(StopSeq::into_vec).unwrap_or_default();
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
@@ -890,9 +893,14 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 .tokenizer
                 .system_checkpoint_prefix(&turns, tools_owned.as_deref())
                 .filter(|ckpt| prompt.starts_with(ckpt));
+            let is_qwen4 = matches!(model.config.arch, forge_model::ModelArch::Qwen4Exp);
+            let top_p = req_top_p.unwrap_or(if is_qwen4 { 0.95 } else { 0.9 });
+            let top_k = req_top_k.unwrap_or(if is_qwen4 { 20 } else { 40 });
+            let min_p = req_min_p.unwrap_or(if is_qwen4 { 0.0 } else { 0.05 });
             let cancel = Arc::new(AtomicBool::new(false));
             let cfg = SamplerConfig {
                 temperature: temp,
+                top_k,
                 top_p,
                 min_p,
                 seed,
@@ -900,10 +908,16 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 cancel: Some(Arc::clone(&cancel)),
                 ..Default::default()
             };
-            let mut full_out = String::new();
+            let prefilled_think = prompt.ends_with("<think>");
+            let mut full_out = if prefilled_think {
+                "<think>".to_owned()
+            } else {
+                String::new()
+            };
             let mut suppress_tool_markup = false;
             let mut tool_markup_tokens: usize = 0;
-            let mut in_think = false;
+            let mut in_think = prefilled_think;
+            let mut emitted_prefilled_think = !prefilled_think;
             let tx_pf = tx.clone();
             let cancel_pf = Arc::clone(&cancel);
             let cancel_tok = Arc::clone(&cancel);
@@ -945,6 +959,25 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                         if tx.is_closed() {
                             cancel_tok.store(true, Ordering::Relaxed);
                             return;
+                        }
+                        if !emitted_prefilled_think {
+                            emitted_prefilled_think = true;
+                            if !piece.starts_with("<think>") {
+                                let open_chunk = serde_json::json!({
+                                    "id": "chatcmpl-forge",
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_name,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {"content": "<think>"},
+                                        "finish_reason": null
+                                    }]
+                                });
+                                let _ = tx.blocking_send(Ok(Event::default().data(open_chunk.to_string())));
+                            } else {
+                                full_out.clear();
+                            }
                         }
                         full_out.push_str(piece);
                         if piece.contains("<think>") || piece.contains("[THINK]") {
@@ -1143,27 +1176,39 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             .tokenizer
             .system_checkpoint_prefix(&turns, tools_owned.as_deref())
             .filter(|ckpt| prompt.starts_with(ckpt));
+        let is_qwen4 = matches!(model.config.arch, forge_model::ModelArch::Qwen4Exp);
+        let top_p = req_top_p.unwrap_or(if is_qwen4 { 0.95 } else { 0.9 });
+        let top_k = req_top_k.unwrap_or(if is_qwen4 { 20 } else { 40 });
+        let min_p = req_min_p.unwrap_or(if is_qwen4 { 0.0 } else { 0.05 });
         let cfg = SamplerConfig {
             temperature: temp,
+            top_k,
             top_p,
             min_p,
             seed,
             stop,
             ..Default::default()
         };
+        let prefilled_think = prompt.ends_with("<think>");
         let mut cache = cache_arc.lock().map_err(|e| e.to_string())?;
-        model
+        let stats = model
             .generate_with_cache(&prompt, checkpoint.as_deref(), max_tokens, cfg, &mut cache, |_, _, _| {}, |_| {})
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((stats, prefilled_think))
     })
     .await;
 
     match res {
-        Ok(Ok(stats)) => {
-            let (content, tool_calls) = if has_tools {
-                extract_openai_tool_calls(&stats.text, &allowed_tools)
+        Ok(Ok((stats, prefilled_think))) => {
+            let full_text = if prefilled_think && !stats.text.starts_with("<think>") {
+                format!("<think>{}", stats.text)
             } else {
-                (stats.text.clone(), Vec::new())
+                stats.text.clone()
+            };
+            let (content, tool_calls) = if has_tools {
+                extract_openai_tool_calls(&full_text, &allowed_tools)
+            } else {
+                (full_text, Vec::new())
             };
             let finish_reason = if tool_calls.is_empty() { "stop" } else { "tool_calls" };
             let mut msg = serde_json::json!({

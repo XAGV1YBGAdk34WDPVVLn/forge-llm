@@ -72,13 +72,14 @@ AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Exact search-and-replace edit in an existing workspace file.",
+            "description": "Exact search-and-replace edit in an existing workspace file. Include enough surrounding lines so `target` matches uniquely, or set `replace_all: true`.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "target": {"type": "string"},
                     "replacement": {"type": "string"},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence of target (default false)"},
                 },
                 "required": ["path", "target", "replacement"],
             },
@@ -399,31 +400,67 @@ class WorkspaceTools:
                     return f"Error: file not found: {args['path']}"
                 old = p.read_text(encoding="utf-8")
                 target_txt = args["target"]
+                replace_all = bool(args.get("replace_all", False))
+                if not target_txt:
+                    return f"Error: empty target text for {args['path']}"
                 if target_txt not in old:
-                    return f"Error: target text not found in {args['path']}"
-                new = old.replace(target_txt, args["replacement"], 1)
+                    hint = ""
+                    first_nonempty = next((ln.strip() for ln in target_txt.splitlines() if ln.strip()), "")
+                    if first_nonempty:
+                        for idx, ln in enumerate(old.splitlines(), 1):
+                            if first_nonempty in ln:
+                                hint = (
+                                    f" Hint: similar text appears around line {idx}: `{ln.strip()[:100]}`. "
+                                    f"Call read_file(path=\"{args['path']}\", start_line={max(1, idx - 3)}, end_line={idx + 12}) "
+                                    "and match exact indentation/newlines."
+                                )
+                                break
+                    return f"Error: target text not found in {args['path']}.{hint}"
+                count = old.count(target_txt)
+                if count > 1 and not replace_all:
+                    match_lines: list[int] = []
+                    pos = 0
+                    while len(match_lines) < 5:
+                        found = old.find(target_txt, pos)
+                        if found == -1:
+                            break
+                        match_lines.append(old.count("\n", 0, found) + 1)
+                        pos = found + max(1, len(target_txt))
+                    return (
+                        f"Error: target text matched {count} times in {args['path']} (lines {match_lines}). "
+                        "Include more surrounding lines so target is unique, or pass replace_all=true."
+                    )
+                new = old.replace(target_txt, args["replacement"]) if replace_all else old.replace(target_txt, args["replacement"], 1)
                 self.undo_stack.append((p, old))
                 self._track_file(args["path"])
                 p.write_text(new, encoding="utf-8")
                 show_colored_diff(args["path"], old, new)
-                return f"Edited {args['path']} successfully."
+                return f"Edited {args['path']} successfully ({count if replace_all else 1} replacement(s))."
 
             if name == "grep_search":
                 base = safe_workspace_path(self.workspace, args.get("path", "."))
+                if not base.exists():
+                    return f"Error: path not found: {args.get('path', '.')}"
                 rx = re.compile(args["pattern"], re.IGNORECASE)
                 hits = []
-                for root, dirs, files in os.walk(base):
-                    dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-                    for fn in sorted(files):
-                        fp = Path(root) / fn
-                        try:
-                            for idx, ln in enumerate(fp.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-                                if rx.search(ln):
-                                    hits.append(f"{fp.relative_to(self.workspace)}:{idx}: {ln.strip()[:120]}")
-                                    if len(hits) >= 40:
-                                        return "\n".join(hits)
-                        except Exception:
-                            continue
+                if base.is_file():
+                    files_to_scan = [base]
+                else:
+                    files_to_scan = []
+                    for root, dirs, files in os.walk(base):
+                        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                        for fn in sorted(files):
+                            files_to_scan.append(Path(root) / fn)
+                for fp in files_to_scan:
+                    try:
+                        for idx, ln in enumerate(fp.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                            if rx.search(ln):
+                                hits.append(f"{fp.relative_to(self.workspace)}:{idx}: {ln.strip()[:140]}")
+                                if len(hits) >= 40:
+                                    hits.append("... [truncated at 40 matches; narrow pattern or path]")
+                                    return "\n".join(hits)
+                    except Exception:
+                        continue
                 return "\n".join(hits) or "No matches found."
 
             if name == "create_document":

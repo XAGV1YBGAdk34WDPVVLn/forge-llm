@@ -315,6 +315,34 @@ def test_layer4_cli_and_workspace_tools() -> str:
         raw_turn = cm_burst.read_turn(giant_tid, max_chars=40000)
         assert raw_turn and "GIANT_RAW_MARKER_881" in raw_turn["content"] and raw_turn["total_chars"] > 33000, raw_turn
 
+        # Regression: single-file grep_search, edit_file hints/ambiguity, disjoint read_file dedup, <think> stripping
+        single_grep = wt.execute("grep_search", {"path": "src/app.py", "pattern": "compute"})
+        assert "src/app.py:1:" in single_grep and "compute" in single_grep, f"Single-file grep failed: {single_grep}"
+        (ws / "dup.py").write_text("val = 1\nval = 1\n", encoding="utf-8")
+        amb_err = wt.execute("edit_file", {"path": "dup.py", "target": "val = 1", "replacement": "val = 2"})
+        assert "matched 2 times" in amb_err, f"Expected ambiguity error: {amb_err}"
+        rep_ok = wt.execute("edit_file", {"path": "dup.py", "target": "val = 1", "replacement": "val = 2", "replace_all": True})
+        assert "2 replacement(s)" in rep_ok and (ws / "dup.py").read_text(encoding="utf-8") == "val = 2\nval = 2\n", rep_ok
+        hint_err = wt.execute("edit_file", {"path": "src/app.py", "target": "def compute():\n    wrong = 99", "replacement": "x"})
+        assert "Hint: similar text appears around line 1" in hint_err, f"Missing edit_file hint: {hint_err}"
+
+        cm_page = forge_context.ContextManager(ws, db_path=ws / "page.db", context_window=4096, keep_recent_msgs=2)
+        cm_page.append("tool", "File: app.py (lines 1-149 of 896)\n1: first_chunk_marker", tool_name="read_file", tool_path="app.py")
+        cm_page.append("tool", "File: app.py (lines 150-278 of 896)\n150: second_chunk_marker", tool_name="read_file", tool_path="app.py")
+        assert "first_chunk_marker" in cm_page.active_messages[0]["content"], "Disjoint paginated read was erroneously superseded!"
+        assert "second_chunk_marker" in cm_page.active_messages[1]["content"]
+        # <think> stripping in active_messages, read_turn, and compaction Last Findings preservation
+        t_rep = cm_page.append("assistant", "<think>" + ("secret_thought " * 200) + "</think>\n### Audit Findings\n1. Dead code bug in scanner.py:185\n" + ("details " * 30))
+        assert "<think>" not in cm_page.active_messages[-1]["content"] and "Audit Findings" in cm_page.active_messages[-1]["content"]
+        rt_rep = cm_page.read_turn(t_rep)
+        assert rt_rep and rt_rep["content"].startswith("### Audit Findings"), f"read_turn returned <think> first: {rt_rep}"
+        for k in range(3):
+            cm_page.append("user", f"follow up {k}")
+            cm_page.append("assistant", f"ok {k}")
+        cm_page.compact()
+        assert "## 2b. Latest Findings / Plan" in (cm_page.compaction_summary or "")
+        assert "Dead code bug in scanner.py:185" in (cm_page.compaction_summary or "")
+
     # CLI direct commands
     for cmd in [["forge", "status"], ["forge", "diag"], ["forge", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)

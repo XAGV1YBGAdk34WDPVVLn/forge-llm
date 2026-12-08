@@ -39,6 +39,28 @@ ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 PASS_RE = re.compile(r"(Exit code:\s*0|\bPASS\b|\bpassed\b|0 failed|ok\.)", re.IGNORECASE)
+THINK_BLOCK_RE = re.compile(r"(?is)<think>.*?</think>|\[THINK\].*?\[/THINK\]")
+READ_RANGE_RE = re.compile(r"^File: .*\(lines (\d+)-(\d+) of \d+\)")
+
+
+def strip_think_blocks(text: str) -> str:
+    """Strip closed `<think>...</think>` / `[THINK]...[/THINK]` blocks from assistant turns.
+
+    Matches Qwen3/Qwen4's chat template contract: keeping verbatim thinking traces from
+    earlier turns bloats context by 2x-4x and triggers premature compaction.
+    """
+    if not text or ("<think>" not in text.lower() and "[think]" not in text.lower()):
+        return text
+    cleaned = THINK_BLOCK_RE.sub("", text).strip()
+    return cleaned
+
+
+def _parse_read_file_range(content: str) -> tuple[int, int] | None:
+    first = content.splitlines()[0] if content else ""
+    m = READ_RANGE_RE.match(first)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
 
 
 def build_repo_map(workspace: Path, max_chars: int = 1400) -> str:
@@ -167,6 +189,7 @@ class ContextManager:
             "verified_progress": [],
             "errors_and_fixes": [],
             "constraints": [],
+            "last_report": [],
         }
         self.last_prompt_tokens: int | None = None
         self.working_set: dict[str, dict] = {}
@@ -266,6 +289,7 @@ class ContextManager:
             "verified_progress": [],
             "errors_and_fixes": [],
             "constraints": [],
+            "last_report": [],
         }
         self.last_prompt_tokens = None
         self.working_set = {}
@@ -324,6 +348,7 @@ class ContextManager:
             "verified_progress": [],
             "errors_and_fixes": [],
             "constraints": [],
+            "last_report": [],
         }
         if cmp_row and cmp_row[1]:
             try:
@@ -336,7 +361,12 @@ class ContextManager:
         self.working_set = {}
         msgs = []
         for mid, role, content, tc_json, tname, tpath in msg_rows:
-            m: dict = {"role": role, "content": content, "_turn_id": mid}
+            active_content = content
+            if role == "assistant":
+                stripped = strip_think_blocks(content)
+                if stripped or tc_json:
+                    active_content = stripped
+            m: dict = {"role": role, "content": active_content, "_turn_id": mid}
             if tc_json:
                 m["tool_calls"] = json.loads(tc_json)
             if tname:
@@ -344,14 +374,29 @@ class ContextManager:
             if tpath:
                 m["_tool_path"] = tpath
                 self.working_set[tpath] = {"turn_id": mid, "action": tname or role}
+            if role == "tool" and tname == "read_file":
+                rng = _parse_read_file_range(content)
+                if rng:
+                    m["_tool_range"] = rng
             msgs.append(m)
         self.active_messages = msgs[-self.keep_recent_msgs:] if self.compaction_summary else msgs
         self.last_prompt_tokens = None
         return True
 
-    def _dedup_working_set(self, new_turn_id: int, tool_name: str, tool_path: str) -> int:
-        """Supersede stale `read_file` outputs for the same path when re-read or mutated."""
+    def _dedup_working_set(
+        self,
+        new_turn_id: int,
+        tool_name: str,
+        tool_path: str,
+        new_range: tuple[int, int] | None = None,
+    ) -> int:
+        """Supersede stale `read_file` outputs for the same path when mutated or re-read over overlapping lines.
+
+        Disjoint paginated `read_file` chunks (e.g. lines 1-149 followed by 150-278) are preserved intact
+        so reading a large file never erases earlier chunks or invalidates the KV/SSM prefix cache.
+        """
         saved = 0
+        is_mutation = tool_name in ("write_file", "edit_file", "create_document")
         for m in self.active_messages[:-1]:
             if (
                 m.get("role") == "tool"
@@ -359,6 +404,12 @@ class ContextManager:
                 and m.get("_tool_path") == tool_path
                 and not str(m.get("content", "")).startswith(("[elided", "[superseded"))
             ):
+                if not is_mutation:
+                    old_range = m.get("_tool_range")
+                    if old_range is not None and new_range is not None:
+                        # Preserve disjoint paginated slices of the same file!
+                        if new_range[0] > old_range[1] or old_range[0] > new_range[1]:
+                            continue
                 old_len = estimate_tokens(m["content"])
                 old_id = m.get("_turn_id", "?")
                 m["content"] = (
@@ -398,9 +449,12 @@ class ContextManager:
             )
             turn_id = int(cur.lastrowid)
             if self._fts_enabled:
+                fts_content = strip_think_blocks(content) if role == "assistant" else content
+                if not fts_content:
+                    fts_content = content
                 conn.execute(
                     "INSERT INTO messages_fts (rowid, session_id, role, content, tool_name, tool_path) VALUES (?, ?, ?, ?, ?, ?)",
-                    (turn_id, self.session_id, role, content, tool_name or "", tool_path or ""),
+                    (turn_id, self.session_id, role, fts_content, tool_name or "", tool_path or ""),
                 )
             if role == "user":
                 title = content.strip().splitlines()[0][:60] if content.strip() else "(empty)"
@@ -411,19 +465,38 @@ class ContextManager:
             else:
                 conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, self.session_id))
 
-        msg: dict = {"role": role, "content": content, "_turn_id": turn_id}
+        # When a new user turn begins, strip `<think>` blocks from all prior assistant turns
+        # (matches Qwen4 `preserve_thinking=false` and prevents cross-turn thinking bloat).
+        if role == "user":
+            for prev in self.active_messages:
+                if prev.get("role") == "assistant" and isinstance(prev.get("content"), str):
+                    stripped_prev = strip_think_blocks(prev["content"])
+                    if stripped_prev or prev.get("tool_calls"):
+                        prev["content"] = stripped_prev
+
+        active_content = content
+        if role == "assistant" and not tool_calls:
+            # Final assistant turn (no tool calls): strip `<think>` immediately so Turn N+1 stays lean.
+            stripped = strip_think_blocks(content)
+            if stripped:
+                active_content = stripped
+
+        msg: dict = {"role": role, "content": active_content, "_turn_id": turn_id}
         if tool_calls:
             msg["tool_calls"] = tool_calls
         if tool_name:
             msg["_tool_name"] = tool_name
         if tool_path:
             msg["_tool_path"] = tool_path
+        read_range = _parse_read_file_range(content) if (role == "tool" and tool_name == "read_file") else None
+        if read_range:
+            msg["_tool_range"] = read_range
         self.active_messages.append(msg)
 
-        # WorkingSet live deduplication on file reads/writes/edits
+        # WorkingSet live deduplication on file mutations and overlapping re-reads
         if role == "tool" and tool_path and tool_name in ("read_file", "write_file", "edit_file", "create_document"):
             self.working_set[tool_path] = {"turn_id": turn_id, "action": tool_name}
-            self._dedup_working_set(turn_id, tool_name, tool_path)
+            self._dedup_working_set(turn_id, tool_name, tool_path, new_range=read_range)
         return turn_id
 
     def search_history(self, query: str, limit: int = 6) -> list[dict]:
@@ -487,6 +560,10 @@ class ContextManager:
         if not row:
             return None
         content = row[2]
+        if row[1] == "assistant":
+            visible = strip_think_blocks(content)
+            if visible:
+                content = visible
         start = max(0, min(len(content), int(offset)))
         end = min(len(content), start + max(100, int(max_chars)))
         chunk = content[start:end]
@@ -640,10 +717,13 @@ class ContextManager:
         compacted = False
         trimmed = 0
 
-        if self.current_tokens(base_system, tool_overhead) >= threshold and len(self.active_messages) > self.keep_recent_msgs:
+        # If shaking alone still leaves context near the ceiling (e.g. dozens of elided stubs),
+        # compact older turns right away so we don't sawtooth-thrash and bust KV cache every step.
+        compact_trigger = int(threshold * 0.72) if shook > 0 else threshold
+        if self.current_tokens(base_system, tool_overhead) >= compact_trigger and len(self.active_messages) > self.keep_recent_msgs:
             # Only compact older slice if it holds meaningful tokens (avoid net-positive handoff bloat)
             older_tok = estimate_messages_tokens(self.active_messages[:-self.keep_recent_msgs])
-            if older_tok >= 250:
+            if older_tok >= 350:
                 self.compact(files_touched=files_touched)
                 compacted = True
 
@@ -716,11 +796,13 @@ class ContextManager:
         new_progress: list[str] = []
         new_errors: list[str] = []
         new_constraints: list[str] = []
+        latest_report: str | None = None
 
         pending_error: str | None = None
         for m in older:
             role = m.get("role", "")
-            content = str(m.get("content", "")).strip()
+            raw_content = str(m.get("content", "")).strip()
+            content = strip_think_blocks(raw_content) if role == "assistant" else raw_content
             tid = m.get("_turn_id", "?")
             tname = m.get("_tool_name") or ""
             tpath = m.get("_tool_path") or ""
@@ -751,6 +833,8 @@ class ContextManager:
                         pending_error = None
             elif role == "assistant" and first_line and not m.get("tool_calls"):
                 new_progress.append(f"[#{tid}] {first_line}")
+                if len(content) >= 160:
+                    latest_report = f"[turn #{tid}]\n{content[:1800]}" + ("..." if len(content) > 1800 else "")
 
         if pending_error:
             new_errors.append(f"UNRESOLVED: {pending_error}")
@@ -766,11 +850,13 @@ class ContextManager:
                 for e in prior_errors
             ]
 
+        last_reports = [latest_report] if latest_report else list(self.structured_state.get("last_report", []))
         merged_state = {
             "user_requests": self._merge_bounded(self.structured_state["user_requests"], new_requests, 8),
             "verified_progress": self._merge_bounded(self.structured_state["verified_progress"], new_progress, 10),
             "errors_and_fixes": self._merge_bounded(prior_errors, new_errors, 8),
             "constraints": self._merge_bounded(self.structured_state["constraints"], new_constraints, 8),
+            "last_report": last_reports[-1:],
         }
 
         ws_files: list[str] = []
@@ -793,6 +879,8 @@ class ContextManager:
             sections.append("## 1. User Requests\n" + "\n".join(f"- {u}" for u in merged_state["user_requests"]))
         if merged_state["verified_progress"]:
             sections.append("## 2. Verified Progress\n" + "\n".join(f"- {v}" for v in merged_state["verified_progress"]))
+        if merged_state["last_report"]:
+            sections.append("## 2b. Latest Findings / Plan\n" + merged_state["last_report"][-1])
         if merged_state["errors_and_fixes"]:
             sections.append("## 3. Errors & Fixes\n" + "\n".join(f"- {e}" for e in merged_state["errors_and_fixes"]))
         if ws_files:
