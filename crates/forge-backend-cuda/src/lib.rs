@@ -372,6 +372,7 @@ struct CudaKernels {
     qsa_kpool_append_m1_devpos: *mut c_void,
     qsa_select_blocks_f32: *mut c_void,
     attn_gqa_q8_qsa: *mut c_void,
+    attn_gqa_q8_qsa_splitk: *mut c_void,
 }
 
 #[cfg(target_os = "linux")]
@@ -423,6 +424,9 @@ struct CudaState {
     /// Reusable scratch for Qwen4Exp QSA Indexer selection (scores + sel_blocks).
     d_qsa_scratch: u64,
     d_qsa_scratch_cap: usize,
+    /// Dedicated decode-only (`batch == 1`) QSA scratch so prefill reallocs never invalidate captured sparse CUDA Graphs!
+    d_qsa_decode_scratch: u64,
+    d_qsa_decode_scratch_cap: usize,
     /// 8-byte device position buffer `[kv_pos: i32, rope_pos: i32]` for zero-recapture CUDA Graph decode.
     d_pos: u64,
     /// 2052-byte device scratch for 2-stage GPU argmax (`256*f32` vals + `256*u32` idxs + `1*u32` out).
@@ -1074,7 +1078,7 @@ impl Drop for CudaState {
                 // SAFETY: Each `dptr` was allocated via `cuMemAlloc_v2` in this context.
                 let _ = unsafe { (self.api.cu_mem_free)(dptr) };
             }
-            for dptr in [self.d_x, self.d_out1, self.d_out2, self.d_x_f16, self.d_w_f16, self.d_x_q8, self.d_x_q8k, self.d_sk_partials, self.d_sk_ready, self.d_splitk, self.d_moe_scratch, self.d_moe_decode_scratch, self.d_qsa_scratch, self.d_pos, self.d_argmax] {
+            for dptr in [self.d_x, self.d_out1, self.d_out2, self.d_x_f16, self.d_w_f16, self.d_x_q8, self.d_x_q8k, self.d_sk_partials, self.d_sk_ready, self.d_splitk, self.d_moe_scratch, self.d_moe_decode_scratch, self.d_qsa_scratch, self.d_qsa_decode_scratch, self.d_pos, self.d_argmax] {
                 if dptr != 0 {
                     // SAFETY: Buffer allocated via `cuMemAlloc_v2`.
                     let _ = unsafe { (self.api.cu_mem_free)(dptr) };
@@ -1329,6 +1333,7 @@ impl CudaBackend {
             qsa_kpool_append_m1_devpos: get_fn("qsa_kpool_append_m1_devpos")?,
             qsa_select_blocks_f32: get_fn("qsa_select_blocks_f32")?,
             attn_gqa_q8_qsa: get_fn("attn_gqa_q8_qsa")?,
+            attn_gqa_q8_qsa_splitk: get_fn("attn_gqa_q8_qsa_splitk")?,
         };
 
         let use_tc_gemm = std::env::var("FORGE_DISABLE_TC_GEMM")
@@ -1399,6 +1404,8 @@ impl CudaBackend {
             d_moe_decode_scratch_cap: 0,
             d_qsa_scratch: 0,
             d_qsa_scratch_cap: 0,
+            d_qsa_decode_scratch: 0,
+            d_qsa_decode_scratch_cap: 0,
             d_pos,
             d_argmax,
             h_pos_pinned: h_pos_raw.cast(),
@@ -2953,6 +2960,13 @@ impl GpuBackend for CudaBackend {
         st.ensure_buf(&mut p_moe, &mut cap_moe, 64 * 1024)?;
         st.d_moe_decode_scratch = p_moe;
         st.d_moe_decode_scratch_cap = cap_moe;
+
+        // Pre-allocate dedicated decode-only QSA scratch (`d_qsa_decode_scratch`) for sparse >2K CUDA Graphs!
+        let mut p_qsa = st.d_qsa_decode_scratch;
+        let mut cap_qsa = st.d_qsa_decode_scratch_cap;
+        st.ensure_buf(&mut p_qsa, &mut cap_qsa, 64 * 1024)?;
+        st.d_qsa_decode_scratch = p_qsa;
+        st.d_qsa_decode_scratch_cap = cap_qsa;
         Ok(())
     }
 
@@ -4100,13 +4114,19 @@ impl GpuBackend for CudaBackend {
         let mut st = self.state.lock().map_err(|_| ForgeError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
 
+        let dev_kv_pos_val = if st.capturing_dev_pos && p.batch == 1 {
+            st.d_pos
+        } else {
+            0u64
+        };
+
         // 1. Append new K/V tokens into Hadamard-Q8_0 KV cache
         {
             let (mut dkin, mut dvin, mut dkc, mut dks, mut dvc, mut dvs) =
                 (k_in.0, v_in.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
             let (mut nkvh, mut hd, mut sp) =
                 (p.n_kv_heads as c_int, p.head_dim as c_int, p.start_pos as c_int);
-            let mut dev_kv_pos = 0u64;
+            let mut dev_kv_pos = dev_kv_pos_val;
             let mut pa: [*mut c_void; 10] = [
                 (&mut dkin as *mut u64).cast(),
                 (&mut dvin as *mut u64).cast(),
@@ -4129,16 +4149,30 @@ impl GpuBackend for CudaBackend {
         }
 
         // 2. Score pooled blocks & select top `max_top_blocks = top_k / kpool` blocks per query token
-        let max_pools = ((p.start_pos + p.batch) / kpool).max(1);
+        let max_pools = if p.batch == 1 && dev_kv_pos_val != 0 {
+            4096usize // Covers up to 131K ctx inside a single captured CUDA Graph!
+        } else {
+            ((p.start_pos + p.batch) / kpool).max(1)
+        };
         let max_top_blocks = (top_k / kpool).max(1);
         let align256 = |n: usize| (n + 255) & !255;
         let score_bytes = align256(p.batch * max_pools * 4);
         let sel_bytes = align256(p.batch * max_top_blocks * 4);
-        let mut pq = st.d_qsa_scratch;
-        let mut capq = st.d_qsa_scratch_cap;
-        let base = st.ensure_buf(&mut pq, &mut capq, score_bytes + sel_bytes)?;
-        st.d_qsa_scratch = pq;
-        st.d_qsa_scratch_cap = capq;
+        let base = if p.batch == 1 {
+            let mut pq = st.d_qsa_decode_scratch;
+            let mut capq = st.d_qsa_decode_scratch_cap;
+            let b = st.ensure_buf(&mut pq, &mut capq, score_bytes + sel_bytes)?;
+            st.d_qsa_decode_scratch = pq;
+            st.d_qsa_decode_scratch_cap = capq;
+            b
+        } else {
+            let mut pq = st.d_qsa_scratch;
+            let mut capq = st.d_qsa_scratch_cap;
+            let b = st.ensure_buf(&mut pq, &mut capq, score_bytes + sel_bytes)?;
+            st.d_qsa_scratch = pq;
+            st.d_qsa_scratch_cap = capq;
+            b
+        };
         let d_scores = base;
         let d_sel_blocks = base + score_bytes as u64;
 
@@ -4153,7 +4187,8 @@ impl GpuBackend for CudaBackend {
                 max_top_blocks as c_int,
                 max_pools as c_int,
             );
-            let mut ps: [*mut c_void; 10] = [
+            let mut dev_kv_pos2 = dev_kv_pos_val;
+            let mut ps: [*mut c_void; 11] = [
                 (&mut dqi as *mut u64).cast(),
                 (&mut dkp as *mut u64).cast(),
                 (&mut dsc as *mut u64).cast(),
@@ -4164,6 +4199,7 @@ impl GpuBackend for CudaBackend {
                 (&mut kp as *mut c_int).cast(),
                 (&mut mtb as *mut c_int).cast(),
                 (&mut mp as *mut c_int).cast(),
+                (&mut dev_kv_pos2 as *mut u64).cast(),
             ];
             st.launch(
                 st.k.qsa_select_blocks_f32,
@@ -4175,6 +4211,97 @@ impl GpuBackend for CudaBackend {
         }
 
         // 3. Sparse QSA Hadamard-Q8_0 GQA Attention over top blocks + tail
+        if p.batch == 1 {
+            // FlashDecoding Split-K (8 splits x 16 heads = 128 CTAs!) + existing `attn_gqa_q8_reduce` (+ fused Q8_1!)
+            const NUM_SPLITS: usize = 8;
+            let slots = p.n_heads * NUM_SPLITS;
+            let m_bytes = slots * 4;
+            let l_bytes = slots * 4;
+            let o_bytes = slots * p.head_dim * 4;
+            let need_bytes = m_bytes + l_bytes + o_bytes;
+            let mut p_sk = st.d_splitk;
+            let mut cap_sk = st.d_splitk_cap;
+            let sk_base = st.ensure_buf(&mut p_sk, &mut cap_sk, need_bytes)?;
+            st.d_splitk = p_sk;
+            st.d_splitk_cap = cap_sk;
+            let mut pm = sk_base;
+            let mut pl = sk_base + m_bytes as u64;
+            let mut po = pl + l_bytes as u64;
+
+            let (mut dq, mut dkc, mut dks, mut dvc, mut dvs, mut dsel) =
+                (q.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0, d_sel_blocks);
+            let (mut nh, mut nkvh, mut hd, mut sp, mut kp, mut mtb, mut ns) = (
+                p.n_heads as c_int,
+                p.n_kv_heads as c_int,
+                p.head_dim as c_int,
+                p.start_pos as c_int,
+                kpool as c_int,
+                max_top_blocks as c_int,
+                NUM_SPLITS as c_int,
+            );
+            let mut dev_kv_pos3 = dev_kv_pos_val;
+            let mut p_qsa_sk: [*mut c_void; 17] = [
+                (&mut dq as *mut u64).cast(),
+                (&mut dkc as *mut u64).cast(),
+                (&mut dks as *mut u64).cast(),
+                (&mut dvc as *mut u64).cast(),
+                (&mut dvs as *mut u64).cast(),
+                (&mut dsel as *mut u64).cast(),
+                (&mut pm as *mut u64).cast(),
+                (&mut pl as *mut u64).cast(),
+                (&mut po as *mut u64).cast(),
+                (&mut nh as *mut c_int).cast(),
+                (&mut nkvh as *mut c_int).cast(),
+                (&mut hd as *mut c_int).cast(),
+                (&mut sp as *mut c_int).cast(),
+                (&mut kp as *mut c_int).cast(),
+                (&mut mtb as *mut c_int).cast(),
+                (&mut ns as *mut c_int).cast(),
+                (&mut dev_kv_pos3 as *mut u64).cast(),
+            ];
+            st.launch(
+                st.k.attn_gqa_q8_qsa_splitk,
+                (p.n_heads as u32, NUM_SPLITS as u32, 1),
+                (128, 1, 1),
+                &mut p_qsa_sk,
+                "attn_qsa_splitk",
+            )?;
+
+            let mut dout_q8 = 0u64;
+            let q_dim = p.n_heads * p.head_dim;
+            if st.use_dp4a && p.head_dim.is_multiple_of(32) {
+                let q8_bytes = (q_dim / 32) * 36;
+                let mut pq = st.d_x_q8;
+                let mut capq = st.d_x_q8_cap;
+                dout_q8 = st.ensure_buf(&mut pq, &mut capq, q8_bytes)?;
+                st.d_x_q8 = pq;
+                st.d_x_q8_cap = capq;
+            }
+            let mut dqg = q_gate.map_or(0u64, |g| g.0);
+            let mut dout = out.0;
+            let mut p_red: [*mut c_void; 8] = [
+                (&mut pm as *mut u64).cast(),
+                (&mut pl as *mut u64).cast(),
+                (&mut po as *mut u64).cast(),
+                (&mut dqg as *mut u64).cast(),
+                (&mut dout as *mut u64).cast(),
+                (&mut dout_q8 as *mut u64).cast(),
+                (&mut hd as *mut c_int).cast(),
+                (&mut ns as *mut c_int).cast(),
+            ];
+            st.launch(
+                st.k.attn_gqa_q8_reduce,
+                (p.n_heads as u32, 1, 1),
+                (128, 1, 1),
+                &mut p_red,
+                "attn_reduce",
+            )?;
+            if dout_q8 != 0 {
+                st.last_q8_src.set(Some((out.0, q_dim)));
+            }
+            return Ok(());
+        }
+
         let (mut dq, mut dkc, mut dks, mut dvc, mut dvs) =
             (q.0, k_cache_q8.0, k_scale.0, v_cache_q8.0, v_scale.0);
         let mut dqg = q_gate.map_or(0u64, |g| g.0);
@@ -4188,7 +4315,8 @@ impl GpuBackend for CudaBackend {
             kpool as c_int,
             max_top_blocks as c_int,
         );
-        let mut pa2: [*mut c_void; 14] = [
+        let mut dev_kv_pos3 = dev_kv_pos_val;
+        let mut pa2: [*mut c_void; 15] = [
             (&mut dq as *mut u64).cast(),
             (&mut dkc as *mut u64).cast(),
             (&mut dks as *mut u64).cast(),
@@ -4203,6 +4331,7 @@ impl GpuBackend for CudaBackend {
             (&mut sp as *mut c_int).cast(),
             (&mut kp as *mut c_int).cast(),
             (&mut mtb as *mut c_int).cast(),
+            (&mut dev_kv_pos3 as *mut u64).cast(),
         ];
         st.launch(
             st.k.attn_gqa_q8_qsa,

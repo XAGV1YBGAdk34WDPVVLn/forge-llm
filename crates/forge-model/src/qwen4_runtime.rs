@@ -1386,6 +1386,7 @@ pub(crate) struct Qwen4SessionState {
     // Captured CUDA Graphs for single-token decode (33 cuGraphLaunch calls instead of ~560 kernel launches!)
     graph_captured: bool,
     graph_is_greedy: bool,
+    graph_is_sparse: bool,
     graph_first_t1: Option<usize>,
     head_prefix_graph: Option<GpuGraph>,
     t1_shexp_graphs: Vec<GpuGraph>,
@@ -1625,6 +1626,7 @@ impl Qwen4SessionState {
             },
             graph_captured: false,
             graph_is_greedy: false,
+            graph_is_sparse: false,
             graph_first_t1: None,
             head_prefix_graph: None,
             t1_shexp_graphs: Vec::new(),
@@ -1904,6 +1906,7 @@ fn run_layer_pre_moe_m1(
     l_state: &Qwen4LayerState,
     st: &Qwen4SessionState,
     start_pos: usize,
+    use_sparse_qsa: bool,
     pack_t1_handoff: bool,
 ) -> Result<()> {
     let dim = mcfg.dim;
@@ -1999,6 +2002,35 @@ fn run_layer_pre_moe_m1(
                 mcfg.rope_freq_base,
                 mcfg.rms_eps,
             )?;
+            if use_sparse_qsa {
+                gpu.gpu_matvec_raw(
+                    att.idx_q_proj.buf,
+                    att.idx_q_proj.dtype,
+                    att.idx_q_proj.rows,
+                    att.idx_q_proj.cols,
+                    st.d_cur,
+                    st.d_idx_q,
+                    1,
+                )?;
+                gpu.gpu_qk_norm(st.d_idx_q, att.idx_q_norm, qcfg.idx_n_head, qcfg.idx_head_dim, mcfg.rms_eps)?;
+                gpu.gpu_rope(
+                    st.d_idx_q,
+                    1,
+                    RopeParams {
+                        n_heads: qcfg.idx_n_head,
+                        head_dim: qcfg.idx_head_dim,
+                        rot_dim: mcfg.rot_dim,
+                        pos: start_pos,
+                        freq_base: mcfg.rope_freq_base,
+                        neox: true,
+                        yarn_factor: mcfg.rope_yarn_factor,
+                        yarn_orig_ctx: mcfg.rope_yarn_orig_ctx,
+                        yarn_beta_fast: mcfg.rope_yarn_beta_fast,
+                        yarn_beta_slow: mcfg.rope_yarn_beta_slow,
+                        attn_temp_scale: 0.0,
+                    },
+                )?;
+            }
             gpu.gpu_matvec_raw(
                 att.wq.buf,
                 att.wq.dtype,
@@ -2028,24 +2060,46 @@ fn run_layer_pre_moe_m1(
                 gpu.gpu_rope(st.d_q, 1, q_rope)?;
                 gpu.gpu_rope(st.d_k, 1, mcfg.rope_params(mcfg.n_kv_heads, start_pos, false))?;
             }
-            gpu.gpu_attn_gqa_q8(
-                st.d_q,
-                st.d_k,
-                st.d_v,
-                kv_st.k_q8,
-                kv_st.k_scale,
-                kv_st.v_q8,
-                kv_st.v_scale,
-                Some(st.d_q_gate),
-                st.d_attn_out,
-                GpuAttnParams {
-                    n_heads: mcfg.n_heads,
-                    n_kv_heads: mcfg.n_kv_heads,
-                    head_dim: mcfg.head_dim,
-                    start_pos,
-                    batch: 1,
-                },
-            )?;
+            let attn_p = GpuAttnParams {
+                n_heads: mcfg.n_heads,
+                n_kv_heads: mcfg.n_kv_heads,
+                head_dim: mcfg.head_dim,
+                start_pos,
+                batch: 1,
+            };
+            if use_sparse_qsa {
+                gpu.gpu_qsa_select_and_attn(
+                    st.d_q,
+                    st.d_k,
+                    st.d_v,
+                    kv_st.k_q8,
+                    kv_st.k_scale,
+                    kv_st.v_q8,
+                    kv_st.v_scale,
+                    Some(st.d_q_gate),
+                    st.d_idx_q,
+                    kv_st.idx_k_pooled,
+                    st.d_attn_out,
+                    attn_p,
+                    qcfg.idx_n_head,
+                    qcfg.idx_head_dim,
+                    qcfg.idx_kpool,
+                    qcfg.idx_top_k,
+                )?;
+            } else {
+                gpu.gpu_attn_gqa_q8(
+                    st.d_q,
+                    st.d_k,
+                    st.d_v,
+                    kv_st.k_q8,
+                    kv_st.k_scale,
+                    kv_st.v_q8,
+                    kv_st.v_scale,
+                    Some(st.d_q_gate),
+                    st.d_attn_out,
+                    attn_p,
+                )?;
+            }
             gpu.gpu_matvec_raw(
                 att.wo.buf,
                 att.wo.dtype,
@@ -2271,6 +2325,7 @@ fn run_output_head_m1(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_decode_graphs(
     gpu: &dyn GpuBackend,
     qw: &Qwen4ModelWeights,
@@ -2278,6 +2333,7 @@ fn capture_decode_graphs(
     st: &mut Qwen4SessionState,
     first_t1: Option<usize>,
     start_pos: usize,
+    use_sparse_qsa: bool,
     gpu_greedy: bool,
 ) -> Result<()> {
     st.destroy_graphs();
@@ -2299,7 +2355,7 @@ fn capture_decode_graphs(
             gpu.graph_begin_capture()?;
             for l in 0..n_layers {
                 let layer = &qw.layers[l];
-                run_layer_pre_moe_m1(gpu, mcfg, qcfg, layer, &st.layer_states[l], st, start_pos, false)?;
+                run_layer_pre_moe_m1(gpu, mcfg, qcfg, layer, &st.layer_states[l], st, start_pos, use_sparse_qsa, false)?;
                 if let MoeStorage::Tier0 { w_gate, w_up, w_down } = layer.moe {
                     gpu.gpu_moe_q4_k_ffn(
                         w_gate,
@@ -2328,7 +2384,7 @@ fn capture_decode_graphs(
             gpu.graph_begin_capture()?;
             for l in 0..f_t1 {
                 let layer = &qw.layers[l];
-                run_layer_pre_moe_m1(gpu, mcfg, qcfg, layer, &st.layer_states[l], st, start_pos, false)?;
+                run_layer_pre_moe_m1(gpu, mcfg, qcfg, layer, &st.layer_states[l], st, start_pos, use_sparse_qsa, false)?;
                 if let MoeStorage::Tier0 { w_gate, w_up, w_down } = layer.moe {
                     gpu.gpu_moe_q4_k_ffn(
                         w_gate,
@@ -2349,7 +2405,17 @@ fn capture_decode_graphs(
                 gpu.gpu_shared_expert_gate_add(st.d_cur, layer.shexp_gate_inp, st.d_shexp_out, st.d_block_out, 1, dim)?;
                 gpu.gpu_hc_post_combine(st.d_res_hc, st.d_block_out, st.d_inj_ffn, 1, hc, dim)?;
             }
-            run_layer_pre_moe_m1(gpu, mcfg, qcfg, &qw.layers[f_t1], &st.layer_states[f_t1], st, start_pos, true)?;
+            run_layer_pre_moe_m1(
+                gpu,
+                mcfg,
+                qcfg,
+                &qw.layers[f_t1],
+                &st.layer_states[f_t1],
+                st,
+                start_pos,
+                use_sparse_qsa,
+                true,
+            )?;
             st.head_prefix_graph = Some(gpu.graph_end_capture()?);
 
             // 2. For each Tier-1 layer: shared-expert micro-graph + bridge graph `post(l) + pre(l+1)` (or tail!)
@@ -2374,6 +2440,7 @@ fn capture_decode_graphs(
                         &st.layer_states[l + 1],
                         st,
                         start_pos,
+                        use_sparse_qsa,
                         true,
                     )?;
                     st.t1_bridge_graphs.push(gpu.graph_end_capture()?);
@@ -2386,6 +2453,7 @@ fn capture_decode_graphs(
     }
     st.graph_captured = true;
     st.graph_is_greedy = gpu_greedy;
+    st.graph_is_sparse = use_sparse_qsa;
     st.graph_first_t1 = first_t1;
     Ok(())
 }
@@ -2472,15 +2540,13 @@ fn forward_qwen4_batch(
             .iter()
             .all(|l| matches!(l.moe, MoeStorage::Tier1Host { .. }))
     });
-    if batch == 1
-        && !prof
-        && compute_logits
-        && gpu.supports_cuda_graphs()
-        && !need_any_sparse_qsa
-        && all_t1_after
-    {
-        if !st.graph_captured || st.graph_is_greedy != gpu_greedy || st.graph_first_t1 != first_t1 {
-            capture_decode_graphs(gpu, qw, mcfg, st, first_t1, start_pos, gpu_greedy)?;
+    if batch == 1 && !prof && compute_logits && gpu.supports_cuda_graphs() && all_t1_after {
+        if !st.graph_captured
+            || st.graph_is_greedy != gpu_greedy
+            || st.graph_is_sparse != need_any_sparse_qsa
+            || st.graph_first_t1 != first_t1
+        {
+            capture_decode_graphs(gpu, qw, mcfg, st, first_t1, start_pos, need_any_sparse_qsa, gpu_greedy)?;
         }
         gpu.graph_set_dev_pos(start_pos, start_pos)?;
         let prefix_g = st

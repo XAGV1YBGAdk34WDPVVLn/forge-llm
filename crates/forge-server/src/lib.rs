@@ -902,6 +902,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             };
             let mut full_out = String::new();
             let mut suppress_tool_markup = false;
+            let mut tool_markup_tokens: usize = 0;
             let mut in_think = false;
             let tx_pf = tx.clone();
             let cancel_pf = Arc::clone(&cancel);
@@ -956,6 +957,18 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                         if has_tools && !in_think {
                             if suppress_tool_markup {
                                 emit = "";
+                                tool_markup_tokens += 1;
+                                if tool_markup_tokens == 1 || tool_markup_tokens.is_multiple_of(8) {
+                                    let st_evt = serde_json::json!({
+                                        "id": "chatcmpl-forge",
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model_name,
+                                        "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+                                        "forge_status": {"phase": "tool_call", "tokens": tool_markup_tokens}
+                                    });
+                                    let _ = tx.blocking_send(Ok(Event::default().data(st_evt.to_string())));
+                                }
                             } else {
                                 for marker in [
                                     "[TOOL_CALLS]",
@@ -966,7 +979,17 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                                 ] {
                                     if let Some(pos) = piece.find(marker) {
                                         suppress_tool_markup = true;
+                                        tool_markup_tokens = 1;
                                         emit = &piece[..pos];
+                                        let st_evt = serde_json::json!({
+                                            "id": "chatcmpl-forge",
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model_name,
+                                            "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+                                            "forge_status": {"phase": "tool_call", "tokens": 1}
+                                        });
+                                        let _ = tx.blocking_send(Ok(Event::default().data(st_evt.to_string())));
                                         break;
                                     }
                                 }
@@ -1060,6 +1083,11 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                         });
                         let _ = tx.blocking_send(Ok(Event::default().data(tc_done.to_string())));
                     } else {
+                        let finish_reason = if stats.generated_tokens >= max_tokens {
+                            "length"
+                        } else {
+                            "stop"
+                        };
                         let done_chunk = serde_json::json!({
                             "id": "chatcmpl-forge",
                             "object": "chat.completion.chunk",
@@ -1068,7 +1096,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                             "choices": [{
                                 "index": 0,
                                 "delta": {},
-                                "finish_reason": "stop"
+                                "finish_reason": finish_reason
                             }],
                             "usage": {
                                 "prompt_tokens": stats.prompt_tokens,

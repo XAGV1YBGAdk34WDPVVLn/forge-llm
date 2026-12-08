@@ -8538,14 +8538,16 @@ extern "C" __global__ void qsa_select_blocks_f32(
     int idx_dim,
     int kpool,
     int max_top_blocks,
-    int max_pools
+    int max_pools,
+    const int* __restrict__ dev_pos
 ) {
     int t = blockIdx.x;
     int tid = threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
 
-    int pos_t = start_pos + t;
+    int eff_sp = (dev_pos != nullptr) ? dev_pos[0] : start_pos;
+    int pos_t = eff_sp + t;
     int n_vis = (pos_t + 1) / kpool;
     int n_top = min(n_vis, max_top_blocks);
     float inv_sqrt = rsqrtf(static_cast<float>(idx_dim));
@@ -8640,7 +8642,8 @@ extern "C" __global__ void attn_gqa_q8_qsa(
     int head_dim,
     int start_pos,
     int kpool,
-    int max_top_blocks
+    int max_top_blocks,
+    const int* __restrict__ dev_pos
 ) {
     int h = blockIdx.x;
     int t = blockIdx.y;
@@ -8690,7 +8693,8 @@ extern "C" __global__ void attn_gqa_q8_qsa(
     }
     __syncthreads();
 
-    int pos_t = start_pos + t;
+    int eff_sp = (dev_pos != nullptr) ? dev_pos[0] : start_pos;
+    int pos_t = eff_sp + t;
     int n_vis = (pos_t + 1) / kpool;
     int n_top = min(n_vis, max_top_blocks);
     int tail_start = n_vis * kpool;
@@ -8767,6 +8771,156 @@ extern "C" __global__ void attn_gqa_q8_qsa(
         float y = smem_q[i];
         if (g_head != nullptr) y *= d_sigmoid(g_head[i]);
         out_head[i] = y;
+    }
+}
+
+// FlashDecoding Split-K Sparse QSA Hadamard-Q8_0 Decode (`batch == 1`, `head_dim <= 256`):
+// Saturates all SMs (`16 heads x 8 splits = 128 CTAs`), pairs with existing `attn_gqa_q8_reduce`
+// (which applies inverse Hadamard + sigmoid gate + fused BlockQ8_1 output quantize for `att.wo`!).
+// grid = (n_heads, num_splits, 1), block = (128, 1, 1)
+extern "C" __global__ void attn_gqa_q8_qsa_splitk(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const int8_t* __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    const int32_t* __restrict__ sel_blocks,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int start_pos,
+    int kpool,
+    int max_top_blocks,
+    int num_splits,
+    const int* __restrict__ dev_pos
+) {
+    int h = blockIdx.x;
+    int sp = blockIdx.y;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int kv_h = h / (n_heads / n_kv_heads);
+    int kv_dim = n_kv_heads * head_dim;
+    int hd_div4 = head_dim >> 2;
+    int hd_div32 = head_dim >> 5;
+
+    int eff_sp = (dev_pos != nullptr) ? dev_pos[0] : start_pos;
+    int n_vis = (eff_sp + 1) / kpool;
+    int n_top = min(n_vis, max_top_blocks);
+    int tail_start = n_vis * kpool;
+    int tail_len = (eff_sp + 1) - tail_start;
+    int total_sel = n_top * kpool + tail_len;
+
+    int per_split = (total_sel + num_splits - 1) / num_splits;
+    int idx_beg = sp * per_split;
+    int idx_end = min(total_sel, idx_beg + per_split);
+    int slot = h * num_splits + sp;
+    if (idx_beg >= idx_end) {
+        if (tid == 0) {
+            part_m[slot] = -INFINITY;
+            part_l[slot] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ float smem_q[256];
+    __shared__ int32_t smem_q4[64];
+    __shared__ float smem_o_w[4][256];
+    __shared__ float smem_m[4];
+    __shared__ float smem_l[4];
+    __shared__ float smem_qscale;
+
+    const float* q_head = q + static_cast<size_t>(h) * head_dim;
+    for (int i = tid; i < head_dim; i += 128) smem_q[i] = q_head[i];
+    __syncthreads();
+    if (wid == 0) hadamard_warp(smem_q, head_dim, lane);
+    __syncthreads();
+
+    float qmax = 0.0f;
+    for (int i = tid; i < head_dim; i += 128) qmax = fmaxf(qmax, fabsf(smem_q[i]));
+    qmax = warp_reduce_max(qmax);
+    if (lane == 0) smem_m[wid] = qmax;
+    __syncthreads();
+    if (wid == 0) {
+        float m = warp_reduce_max((lane < 4) ? smem_m[lane] : 0.0f);
+        if (lane == 0) smem_qscale = (m > 0.0f) ? (m / 127.0f) : 1.0f;
+    }
+    __syncthreads();
+    float q_scale = smem_qscale;
+    float inv_q_scale = 1.0f / q_scale;
+    for (int j = tid; j < hd_div4; j += 128) {
+        int b0 = max(-127, min(127, __float2int_rn(smem_q[j * 4 + 0] * inv_q_scale))) & 0xFF;
+        int b1 = max(-127, min(127, __float2int_rn(smem_q[j * 4 + 1] * inv_q_scale))) & 0xFF;
+        int b2 = max(-127, min(127, __float2int_rn(smem_q[j * 4 + 2] * inv_q_scale))) & 0xFF;
+        int b3 = max(-127, min(127, __float2int_rn(smem_q[j * 4 + 3] * inv_q_scale))) & 0xFF;
+        smem_q4[j] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    __syncthreads();
+
+    float qk_scale = q_scale * rsqrtf(static_cast<float>(head_dim));
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+    float o_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    int top_cells = n_top * kpool;
+
+    for (int idx = idx_beg + wid; idx < idx_end; idx += 4) {
+        int tp;
+        if (idx < top_cells) {
+            int b = idx / kpool;
+            tp = __ldg(sel_blocks + b) * kpool + (idx - b * kpool);
+        } else {
+            tp = tail_start + (idx - top_cells);
+        }
+        size_t kv_off = static_cast<size_t>(tp) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
+        float ks = __ldg(k_scale + static_cast<size_t>(tp) * n_kv_heads + kv_h);
+        float vs = __ldg(v_scale + static_cast<size_t>(tp) * n_kv_heads + kv_h);
+
+        const int32_t* k4 = reinterpret_cast<const int32_t*>(k_cache + kv_off);
+        int dot_i = 0;
+        for (int j = lane; j < hd_div4; j += 32) {
+            dot_i = __dp4a(smem_q4[j], __ldg(k4 + j), dot_i);
+        }
+        float score = warp_reduce_sum(static_cast<float>(dot_i)) * ks * qk_scale;
+        score = __shfl_sync(0xFFFFFFFFu, score, 0);
+
+        float m_new = fmaxf(m_w, score);
+        float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
+        float p = expf(score - m_new);
+        l_w = l_w * alpha + p;
+        m_w = m_new;
+        float pv = p * vs;
+        const int8_t* vp = v_cache + kv_off;
+        for (int u = 0; u < hd_div32; ++u) {
+            int d = u * 32 + lane;
+            o_reg[u] = fmaf(pv, static_cast<float>(__ldg(vp + d)), o_reg[u] * alpha);
+        }
+    }
+
+    if (lane == 0) {
+        smem_m[wid] = m_w;
+        smem_l[wid] = l_w;
+    }
+    for (int u = 0; u < hd_div32; ++u) {
+        smem_o_w[wid][u * 32 + lane] = o_reg[u];
+    }
+    __syncthreads();
+
+    float m_all = fmaxf(fmaxf(smem_m[0], smem_m[1]), fmaxf(smem_m[2], smem_m[3]));
+    float w0 = (smem_l[0] > 0.0f) ? expf(smem_m[0] - m_all) : 0.0f;
+    float w1 = (smem_l[1] > 0.0f) ? expf(smem_m[1] - m_all) : 0.0f;
+    float w2 = (smem_l[2] > 0.0f) ? expf(smem_m[2] - m_all) : 0.0f;
+    float w3 = (smem_l[3] > 0.0f) ? expf(smem_m[3] - m_all) : 0.0f;
+    float l_all = smem_l[0] * w0 + smem_l[1] * w1 + smem_l[2] * w2 + smem_l[3] * w3;
+    if (tid == 0) {
+        part_m[slot] = m_all;
+        part_l[slot] = l_all;
+    }
+    float* po_dst = part_o + static_cast<size_t>(slot) * head_dim;
+    for (int i = tid; i < head_dim; i += 128) {
+        po_dst[i] = smem_o_w[0][i] * w0 + smem_o_w[1][i] * w1 + smem_o_w[2][i] * w2 + smem_o_w[3][i] * w3;
     }
 }
 

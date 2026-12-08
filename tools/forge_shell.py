@@ -223,6 +223,7 @@ def stream_chat_completion(
     tool_calls: list[dict] = []
     perf: dict = {}
     usage: dict = {}
+    finish_reason: str | None = None
     in_think = False
 
     sys.stdout.write(f"{C_DIM}⏳ Sending request to {model}...{C_RESET}")
@@ -255,6 +256,11 @@ def stream_chat_completion(
                     sys.stdout.write(
                         f"\r{C_DIM}⏳ Prefilling prompt: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{' ' * 12}{C_RESET}"
                     )
+                elif phase == "tool_call":
+                    tc_toks = st.get("tokens", 0)
+                    sys.stdout.write(
+                        f"\r{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{' ' * 20}{C_RESET}"
+                    )
                 sys.stdout.flush()
                 status_shown = True
                 continue
@@ -271,6 +277,8 @@ def stream_chat_completion(
             choices = obj.get("choices") or []
             if not choices:
                 continue
+            if choices[0].get("finish_reason"):
+                finish_reason = choices[0]["finish_reason"]
             delta = choices[0].get("delta") or {}
             if delta.get("tool_calls"):
                 tool_calls.extend(delta["tool_calls"])
@@ -294,6 +302,10 @@ def stream_chat_completion(
     if in_think:
         sys.stdout.write(C_RESET)
     print()
+    if finish_reason == "length" and not tool_calls:
+        print(
+            f"{C_YELLOW}[truncated: hit max_tokens={max_tokens} — run /tokens {max_tokens * 2} or say 'continue']{C_RESET}"
+        )
     return full_text, tool_calls, perf, usage
 
 
@@ -439,7 +451,7 @@ def print_help() -> None:
   {C_CYAN}/list{C_RESET} | {C_CYAN}/model <#|name>{C_RESET} List or switch active model
   {C_CYAN}/pull <spec>{C_RESET} | {C_CYAN}/rm <#>{C_RESET} Pull from Ollama/HF or remove model
   {C_CYAN}/diag{C_RESET} | {C_CYAN}/bench [N]{C_RESET}    Live server/backend diagnostics & speed benchmark
-  {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} Tune max_tokens (default 1024) and temperature (default 0.3)
+  {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} Tune max_tokens (default 4096) and temperature (default 0.3)
   {C_CYAN}/opencode{C_RESET}             Print `opencode.json` config to connect OpenCode to ForgeLLM
   {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit""")
 
@@ -482,7 +494,7 @@ def run_repl() -> int:
     models = fetch_installed_models()
     active_model: str | None = pick_default_model(models)
     mode = "code"
-    max_tokens = 1024
+    max_tokens = 4096
     temperature = 0.3
     custom_system: str | None = None
 
