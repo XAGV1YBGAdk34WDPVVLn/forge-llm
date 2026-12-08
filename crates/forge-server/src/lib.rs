@@ -64,6 +64,8 @@ pub struct AppState {
     pub backend: Arc<dyn ComputeBackend>,
     pub web_dir: PathBuf,
     pub loaded: Mutex<Option<LoadedModel>>,
+    /// Serializes model loading/unloading so concurrent requests never double-allocate VRAM.
+    pub load_lock: Mutex<()>,
     pub jobs: Mutex<Vec<PullJob>>,
     pub next_job_id: AtomicU64,
     pub last_perf: Mutex<Option<LastPerf>>,
@@ -209,6 +211,18 @@ fn get_or_load_model(
     state: &Arc<AppState>,
     model_name: &str,
 ) -> Result<(Arc<TransformerModel>, Arc<Mutex<ModelSessionCache>>), String> {
+    // Fast path: already loaded (microsecond lock, never blocks `/api/diagnostics`).
+    {
+        let guard = state.loaded.lock().map_err(|e| e.to_string())?;
+        if let Some(ref loaded) = *guard
+            && loaded.name == model_name
+        {
+            return Ok((Arc::clone(&loaded.model), Arc::clone(&loaded.cache)));
+        }
+    }
+    // Slow path: serialize model swaps with `load_lock` so two concurrent requests never
+    // load two copies of a 14 GiB model into VRAM at the same time (which causes WDDM thrash!).
+    let _load_guard = state.load_lock.lock().map_err(|e| e.to_string())?;
     {
         let mut guard = state.loaded.lock().map_err(|e| e.to_string())?;
         if let Some(ref loaded) = *guard
@@ -341,16 +355,21 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     "vocab": m.config.vocab_size,
                     "max_seq": m.config.max_seq_len
                 });
-                let pc = loaded.cache.lock().ok().map(|c| {
-                    serde_json::json!({
+                // Non-blocking `try_lock` so `/api/diagnostics` always returns in <1ms even during active generation!
+                let pc = match loaded.cache.try_lock() {
+                    Ok(c) => Some(serde_json::json!({
                         "cached_tokens": c.cached_tokens.len(),
                         "cache_hits": c.cache_hits,
                         "tokens_reused": c.tokens_reused,
                         "has_ssm": c.has_ssm(),
                         "kv_compactions": c.kv_compactions,
-                        "kv_tokens_evicted": c.kv_tokens_evicted
-                    })
-                });
+                        "kv_tokens_evicted": c.kv_tokens_evicted,
+                        "busy": false
+                    })),
+                    Err(_) => Some(serde_json::json!({
+                        "busy": true
+                    })),
+                };
                 let fs = m.gpu_tier_stats().map(|s| {
                     serde_json::json!({
                         "kv_format": s.kv_format,
@@ -1134,6 +1153,7 @@ pub async fn serve(
         backend,
         web_dir,
         loaded: Mutex::new(None),
+        load_lock: Mutex::new(()),
         jobs: Mutex::new(Vec::new()),
         next_job_id: AtomicU64::new(1),
         last_perf: Mutex::new(None),

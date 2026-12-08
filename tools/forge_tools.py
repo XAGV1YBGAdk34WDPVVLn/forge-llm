@@ -349,10 +349,38 @@ class WorkspaceTools:
                     return f"Error: file not found: {args['path']}"
                 self._track_file(args["path"])
                 lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                total_lines = len(lines)
                 s = max(1, int(args.get("start_line", 1)))
-                e = min(len(lines), int(args.get("end_line", s + 199)))
-                out = [f"{i}: {lines[i - 1]}" for i in range(s, e + 1)]
-                return f"File: {args['path']} (lines {s}-{e} of {len(lines)})\n" + "\n".join(out)
+                e = min(total_lines, int(args.get("end_line", s + 199)))
+                max_chars = max(500, min(20000, int(args.get("max_chars", 6000))))
+                out: list[str] = []
+                used_chars = 0
+                actual_end = s - 1
+                truncated = False
+                for i in range(s, e + 1):
+                    row = f"{i}: {lines[i - 1]}"
+                    if len(row) > max_chars and not out:
+                        # Single giant line (e.g. minified JS/JSON): slice safely so we never blow context
+                        out.append(row[:max_chars] + f" ... [line {i} truncated at {max_chars} chars]")
+                        actual_end = i
+                        truncated = True
+                        break
+                    if out and used_chars + len(row) + 1 > max_chars:
+                        truncated = True
+                        break
+                    out.append(row)
+                    used_chars += len(row) + 1
+                    actual_end = i
+                header = f"File: {args['path']} (lines {s}-{max(s, actual_end)} of {total_lines})"
+                body = "\n".join(out)
+                if truncated or actual_end < total_lines:
+                    next_line = actual_end + 1
+                    if next_line <= total_lines:
+                        body += (
+                            f"\n... [capped at {max_chars} chars; showing lines {s}-{actual_end} of {total_lines}. "
+                            f"Call read_file(path=\"{args['path']}\", start_line={next_line}) to continue]"
+                        )
+                return f"{header}\n{body}"
 
             if name == "write_file":
                 p = safe_workspace_path(self.workspace, args["path"])

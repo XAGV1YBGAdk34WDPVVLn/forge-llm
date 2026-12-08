@@ -84,10 +84,10 @@ def load_project_rules(workspace: Path, max_chars: int = 1200) -> str | None:
 
 
 def estimate_tokens(text: str) -> int:
-    """Fast, conservative token estimator (~3.6 chars/token + message framing overhead)."""
+    """Conservative token estimator (~3.0 chars/token for code/Markdown/JSON + framing overhead)."""
     if not text:
         return 4
-    return max(1, int(len(text) / 3.6)) + 4
+    return max(1, int(len(text) / 3.0)) + 4
 
 
 def estimate_messages_tokens(messages: list[dict]) -> int:
@@ -531,18 +531,136 @@ class ContextManager:
         msgs.extend(self._clean_message(m) for m in self.active_messages)
         return msgs
 
-    def current_tokens(self, base_system: str = "") -> int:
-        est = estimate_messages_tokens(self.build_request_messages(base_system))
+    def current_tokens(self, base_system: str = "", tool_overhead: int = 0) -> int:
+        est = estimate_messages_tokens(self.build_request_messages(base_system)) + max(0, int(tool_overhead))
         return max(est, self.last_prompt_tokens or 0)
 
-    def usage_pct(self, base_system: str = "") -> float:
+    def usage_pct(self, base_system: str = "", tool_overhead: int = 0) -> float:
         if self.context_window <= 0:
             return 0.0
-        return min(100.0, (self.current_tokens(base_system) / self.context_window) * 100.0)
+        return min(100.0, (self.current_tokens(base_system, tool_overhead) / self.context_window) * 100.0)
 
-    def needs_auto_compact(self, base_system: str = "") -> bool:
+    def needs_auto_compact(self, base_system: str = "", tool_overhead: int = 0) -> bool:
         threshold = max(256, self.context_window - self.reserve_tokens)
-        return self.current_tokens(base_system) >= threshold and len(self.active_messages) > self.keep_recent_msgs
+        return self.current_tokens(base_system, tool_overhead) >= threshold
+
+    def trim_oversized_recent(
+        self,
+        base_system: str = "",
+        target_tokens: int | None = None,
+        tool_overhead: int = 0,
+    ) -> tuple[int, int]:
+        """Stage 3 hard guardrail: trim oversized recent tool outputs (e.g. parallel multi-file reads)
+        to fit strictly under `target_tokens`. Full verbatim text stays lossless in SQLite FTS5.
+        """
+        threshold = max(256, self.context_window - self.reserve_tokens)
+        target = target_tokens if target_tokens is not None else max(256, int(threshold * 0.85))
+        before = estimate_messages_tokens(self.build_request_messages(base_system)) + max(0, int(tool_overhead))
+        if before <= target:
+            return 0, 0
+
+        trimmed_count = 0
+        # Pass 1: proportionally cap oversized tool outputs (largest first), keeping head + lossless pointer
+        tool_indices = [
+            i for i, m in enumerate(self.active_messages)
+            if m.get("role") == "tool" and len(str(m.get("content", ""))) > 420
+        ]
+        if tool_indices:
+            excess_tok = before - target
+            tool_sizes = [(i, len(str(self.active_messages[i]["content"]))) for i in tool_indices]
+            tool_sizes.sort(key=lambda pair: pair[1], reverse=True)
+            total_reducible_chars = sum(max(0, sz - 360) for _, sz in tool_sizes)
+            need_chars = int(excess_tok * 3.1) + 400
+            if total_reducible_chars > 0:
+                ratio = min(1.0, need_chars / total_reducible_chars)
+                for idx, orig_len in tool_sizes:
+                    reducible = max(0, orig_len - 360)
+                    cut = int(reducible * ratio)
+                    if cut < 120:
+                        continue
+                    keep_chars = max(320, orig_len - cut)
+                    m = self.active_messages[idx]
+                    raw = str(m["content"])
+                    tid = m.get("_turn_id", "?")
+                    tpath = m.get("_tool_path") or ""
+                    path_hint = f' or read_file(path="{tpath}", start_line=...)' if tpath else ""
+                    snippet = raw[:keep_chars].rstrip()
+                    m["content"] = (
+                        f"{snippet}\n... [trimmed from {orig_len} chars to fit {self.context_window}-tok context; "
+                        f"full verbatim output saved in SQLite turn #{tid} — call read_turn({tid}){path_hint}]"
+                    )
+                    trimmed_count += 1
+
+        # Pass 2: if still over target, greedily shrink the single largest tool/non-last message until under target
+        for _ in range(len(self.active_messages) * 2):
+            cur = estimate_messages_tokens(self.build_request_messages(base_system)) + max(0, int(tool_overhead))
+            if cur <= target:
+                break
+            candidates = [
+                (i, len(str(m.get("content", ""))))
+                for i, m in enumerate(self.active_messages)
+                if len(str(m.get("content", ""))) > 360
+                and (m.get("role") == "tool" or i < len(self.active_messages) - 1)
+            ]
+            if not candidates:
+                break
+            idx, orig_len = max(candidates, key=lambda pair: pair[1])
+            m = self.active_messages[idx]
+            tid = m.get("_turn_id", "?")
+            new_len = max(240, orig_len // 2)
+            m["content"] = (
+                f"{str(m['content'])[:new_len].rstrip()}\n"
+                f"... [trimmed to fit context; call read_turn({tid}) for full verbatim text]"
+            )
+            trimmed_count += 1
+
+        after = estimate_messages_tokens(self.build_request_messages(base_system)) + max(0, int(tool_overhead))
+        if trimmed_count > 0:
+            self.last_prompt_tokens = None
+        return trimmed_count, max(0, before - after)
+
+    def enforce_budget(
+        self,
+        base_system: str = "",
+        files_touched: list[str] | None = None,
+        tool_overhead: int = 0,
+    ) -> dict:
+        """Hard pre-send context budget gate (Stage 1 /shake -> Stage 2 /compact -> Stage 3 tail trim).
+
+        Guarantees requests stay strictly under `context_window - reserve_tokens` even when a model
+        issues multiple large parallel tool calls in a single turn.
+        """
+        threshold = max(256, self.context_window - self.reserve_tokens)
+        target = max(256, int(threshold * 0.85))
+        before = self.current_tokens(base_system, tool_overhead)
+        if before < threshold:
+            return {"action": "none", "tokens_before": before, "tokens_after": before}
+
+        shook, shook_saved = self.shake()
+        compacted = False
+        trimmed = 0
+
+        if self.current_tokens(base_system, tool_overhead) >= threshold and len(self.active_messages) > self.keep_recent_msgs:
+            # Only compact older slice if it holds meaningful tokens (avoid net-positive handoff bloat)
+            older_tok = estimate_messages_tokens(self.active_messages[:-self.keep_recent_msgs])
+            if older_tok >= 250:
+                self.compact(files_touched=files_touched)
+                compacted = True
+
+        if self.current_tokens(base_system, tool_overhead) >= threshold:
+            trimmed, _ = self.trim_oversized_recent(base_system, target_tokens=target, tool_overhead=tool_overhead)
+
+        after = self.current_tokens(base_system, tool_overhead)
+        action = "trim" if trimmed else ("compact" if compacted else ("shake" if shook else "none"))
+        return {
+            "action": action,
+            "tokens_before": before,
+            "tokens_after": after,
+            "shook": shook,
+            "shook_saved": shook_saved,
+            "compacted": compacted,
+            "trimmed": trimmed,
+        }
 
     def shake(self, keep_last_n: int = 4) -> tuple[int, int]:
         """Stage 1 (`/shake`): Salience-aware zero-LLM elision with lossless `turn_id` pointers."""

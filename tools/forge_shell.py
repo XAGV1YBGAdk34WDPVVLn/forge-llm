@@ -24,8 +24,10 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from forge_context import ContextManager, build_repo_map, load_project_rules  # noqa: E402
+from forge_context import ContextManager, build_repo_map, estimate_tokens, load_project_rules  # noqa: E402
 from forge_tools import AGENT_TOOLS, WorkspaceTools  # noqa: E402
+
+CODE_TOOL_OVERHEAD_TOKENS = estimate_tokens(json.dumps(AGENT_TOOLS, separators=(",", ":"))) + 160
 
 PROJECT_DIR = TOOLS_DIR.parent
 CONTAINER_NAME = "forge-llm-ui"
@@ -485,7 +487,8 @@ def run_repl() -> int:
 
     while True:
         label = short_model_label(active_model)
-        pct = ctx.usage_pct(make_system_prompt())
+        tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
+        pct = ctx.usage_pct(make_system_prompt(), tool_overhead=tool_overhead)
         pct_color = C_RED if pct >= 80 else (C_YELLOW if pct >= 60 else C_DIM)
         prompt_str = (
             f"\n{C_BOLD}forge{C_RESET} [{C_GREEN}{mode}{C_RESET} {C_CYAN}{label}{C_RESET} "
@@ -663,20 +666,28 @@ def run_repl() -> int:
 
         ctx.append("user", line)
         sys_prompt = make_system_prompt()
+        tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
 
         max_steps = 6 if mode == "code" else 1
         for _step in range(max_steps):
-            # Auto-compaction gate runs before EVERY step (including mid-loop after verbose tool outputs!)
-            if ctx.needs_auto_compact(sys_prompt):
-                pruned, saved = ctx.shake()
-                if ctx.needs_auto_compact(sys_prompt):
-                    res = ctx.compact(files_touched=tools_exec.files_touched)
-                    print(
-                        f"{C_YELLOW}[auto-compact] {res['tokens_before']} → {res['tokens_after']} est tok "
-                        f"(prefix-pinned; full FTS5 history in SQLite){C_RESET}"
-                    )
-                elif pruned > 0:
-                    print(f"{C_DIM}[auto-shake] elided {pruned} stale tool outputs (~{saved} tok saved){C_RESET}")
+            # Hard pre-send budget gate runs before EVERY step (including after parallel multi-file reads!)
+            b = ctx.enforce_budget(
+                sys_prompt,
+                files_touched=tools_exec.files_touched,
+                tool_overhead=tool_overhead,
+            )
+            if b["action"] != "none":
+                details = []
+                if b.get("shook"):
+                    details.append(f"shook {b['shook']}")
+                if b.get("compacted"):
+                    details.append("compacted older")
+                if b.get("trimmed"):
+                    details.append(f"trimmed {b['trimmed']} oversized tool output(s)")
+                print(
+                    f"{C_YELLOW}[auto-budget] {b['tokens_before']} → {b['tokens_after']} est tok "
+                    f"({', '.join(details)}; full FTS5 history in SQLite){C_RESET}"
+                )
 
             req_messages = ctx.build_request_messages(sys_prompt)
             tools_param = AGENT_TOOLS if mode == "code" else None
@@ -690,7 +701,7 @@ def run_repl() -> int:
                 cache_tag = f" | cached: {cached} tok" if cached else ""
                 print(
                     f"{C_DIM}[prefill: {perf.get('prefill_tok_s', 0):.1f} tok/s{cache_tag} | "
-                    f"decode: {perf.get('decode_tok_s', 0):.1f} tok/s | ctx: {ctx.usage_pct(sys_prompt):.0f}%]{C_RESET}"
+                    f"decode: {perf.get('decode_tok_s', 0):.1f} tok/s | ctx: {ctx.usage_pct(sys_prompt, tool_overhead=tool_overhead):.0f}%]{C_RESET}"
                 )
 
             if not tool_calls:

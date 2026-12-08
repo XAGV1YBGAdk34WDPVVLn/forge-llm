@@ -375,7 +375,7 @@ impl GpuModelWeights {
         // On WSL2 (`/dev/dxg`), Windows WDDM silently spills CUDA allocations into Shared System RAM
         // (collapsing bandwidth 10x+) if VRAM nears capacity, so reserve 2048 MiB automatically!
         let default_reserve_mb = if std::path::Path::new("/dev/dxg").exists() {
-            2048
+            2560
         } else {
             640
         };

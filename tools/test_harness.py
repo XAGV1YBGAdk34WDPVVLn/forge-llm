@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -278,11 +279,47 @@ def test_layer4_cli_and_workspace_tools() -> str:
         exported = cm2.export_markdown(ws / "export.md")
         assert exported == 31, f"Expected all 31 raw messages preserved, got {exported}"
 
+        # Adversarial Tool & Context Stress Tests (minified 50KB line, 33KB markdown, 5-file 73KB burst)
+        (ws / "minified.js").write_text("var a=" + ("1," * 25000) + "0;\n", encoding="utf-8")
+        min_out = wt.execute("read_file", {"path": "minified.js"})
+        assert len(min_out) < 6600 and "truncated" in min_out, f"Minified file not capped: {len(min_out)}"
+
+        big_md_lines = [f"| row_{i:03d} | " + ("payload_token " * 12) + " |" for i in range(190)]
+        (ws / "BIG_DOC.md").write_text("\n".join(big_md_lines), encoding="utf-8")
+        md_p1 = wt.execute("read_file", {"path": "BIG_DOC.md"})
+        assert len(md_p1) < 6600 and "start_line=" in md_p1, f"Big markdown not capped: {len(md_p1)}"
+        m_next = re.search(r"start_line=(\d+)", md_p1)
+        assert m_next, f"Missing start_line hint: {md_p1[-200:]}"
+        md_p2 = wt.execute("read_file", {"path": "BIG_DOC.md", "start_line": int(m_next.group(1))})
+        assert f"{m_next.group(1)}:" in md_p2, f"Pagination failed: {md_p2[:120]}"
+
+        # 5-file parallel burst (~73KB inside keep_recent_msgs=6) MUST stay strictly under 16K budget!
+        cm_burst = forge_context.ContextManager(
+            ws, db_path=ws / "burst.db", context_window=16384, reserve_tokens=2048, keep_recent_msgs=6
+        )
+        cm_burst.append("user", "audit the code in this folder")
+        cm_burst.append("assistant", "", tool_calls=[{"function": {"name": "list_dir", "arguments": "{}"}}])
+        cm_burst.append("tool", "[dir] src\nBIG_DOC.md\napp.py", tool_name="list_dir", tool_path=".")
+        cm_burst.append("assistant", "Reading key files now.", tool_calls=[{"function": {"name": "read_file", "arguments": "{}"}}])
+        giant_tid = cm_burst.append("tool", "GIANT_RAW_MARKER_881\n" + ("X" * 33000), tool_name="read_file", tool_path="SKILLPACK.md")
+        for fn, sz in [("ARCHITECTURE.md", 12500), ("app.py", 9000), ("db.py", 10200), ("scanner.py", 7500)]:
+            cm_burst.append("tool", f"File: {fn}\n" + ("Y" * sz), tool_name="read_file", tool_path=fn)
+
+        b_res = cm_burst.enforce_budget(sys_prompt, files_touched=["SKILLPACK.md"], tool_overhead=1200)
+        assert b_res["tokens_after"] < b_res["tokens_before"], f"Budget gate grew tokens: {b_res}"
+        assert b_res["tokens_after"] <= (16384 - 2048), f"Budget gate exceeded max_seq threshold: {b_res}"
+        req_burst = cm_burst.build_request_messages(sys_prompt)
+        assert req_burst[0]["role"] == "system" and req_burst[0]["content"] == sys_prompt
+        assert all(m["role"] != "system" for m in req_burst[1:]), "System role leaked past index 0!"
+        # Lossless check: full 33KB raw text is STILL verbatim in SQLite!
+        raw_turn = cm_burst.read_turn(giant_tid, max_chars=40000)
+        assert raw_turn and "GIANT_RAW_MARKER_881" in raw_turn["content"] and raw_turn["total_chars"] > 33000, raw_turn
+
     # CLI direct commands
     for cmd in [["forge", "status"], ["forge", "diag"], ["forge", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         assert r.returncode == 0, f"{cmd} failed: {r.stderr}"
-    return "WorkspaceTools, path-escape, repo-map, /shake, /compact, SQLite WAL sessions & CLI PASS"
+    return "WorkspaceTools, char-cap pagination, 73KB parallel-burst budget, /shake, /compact, FTS5 & CLI PASS"
 
 
 def test_layer5_bench() -> str:
@@ -302,10 +339,93 @@ def test_layer5_bench() -> str:
     return f"prefill={b['prefill_tok_s']} tok/s | decode={b['decode_tok_s']} tok/s | bw={b['eff_bw_gbs']} GB/s"
 
 
+def test_layer6_live_agent_e2e(all_models: bool = False) -> str:
+    """Live E2E 2-turn tool-calling + Jinja + prefix-cache + budget-cap test against installed models."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import forge_context
+    import forge_tools
+
+    with urllib.request.urlopen(f"{SERVER_URL}/v1/models", timeout=5) as r:
+        models = [m["id"] for m in json.loads(r.read().decode()).get("data", [])]
+    if not models:
+        return "Skipped (no model installed)"
+    targets = models if all_models else models[:1]
+    summaries = []
+
+    with tempfile.TemporaryDirectory() as td:
+        ws = Path(td)
+        (ws / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (ws / "HUGE.md").write_text("\n".join(f"line {i}: " + ("doc " * 60) for i in range(180)), encoding="utf-8")
+        wt = forge_tools.WorkspaceTools(ws, auto_approve_shell=True)
+        sys_p = (
+            f"You are Forge, a concise coding agent in `{ws}`. "
+            "When asked to inspect code in this workspace, immediately use your tools (list_dir, read_file)."
+        )
+        tool_oh = forge_context.estimate_tokens(json.dumps(forge_tools.AGENT_TOOLS, separators=(",", ":"))) + 160
+
+        for model_id in targets:
+            cm = forge_context.ContextManager(ws, db_path=ws / "e2e.db", context_window=16384)
+            cm.append("user", "Inspect the files in this directory and tell me what app.py does.")
+            req1 = urllib.request.Request(
+                f"{SERVER_URL}/v1/chat/completions",
+                data=json.dumps({
+                    "model": model_id,
+                    "messages": cm.build_request_messages(sys_p),
+                    "tools": forge_tools.AGENT_TOOLS,
+                    "max_tokens": 256,
+                    "temperature": 0.1,
+                    "stream": False,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req1, timeout=180) as r:
+                r1 = json.loads(r.read().decode())
+            with urllib.request.urlopen(f"{SERVER_URL}/api/diagnostics", timeout=5) as dr:
+                lm = json.loads(dr.read().decode()).get("loaded_model") or {}
+            m1 = r1["choices"][0]["message"]
+            tcs = m1.get("tool_calls") or []
+            assert len(tcs) >= 1, f"{model_id} failed to emit tool_calls on Turn 1: {m1}"
+            cm.append("assistant", m1.get("content", ""), tool_calls=tcs)
+            for tc in tcs:
+                fn = tc["function"]["name"]
+                args = json.loads(tc["function"]["arguments"]) if isinstance(tc["function"]["arguments"], str) else tc["function"]["arguments"]
+                res = wt.execute(fn, args)
+                cm.append("tool", res, tool_name=fn, tool_path=str(args.get("path", "")))
+            cm.enforce_budget(sys_p, files_touched=wt.files_touched, tool_overhead=tool_oh)
+
+            req2 = urllib.request.Request(
+                f"{SERVER_URL}/v1/chat/completions",
+                data=json.dumps({
+                    "model": model_id,
+                    "messages": cm.build_request_messages(sys_p),
+                    "tools": forge_tools.AGENT_TOOLS,
+                    "max_tokens": 192,
+                    "temperature": 0.1,
+                    "stream": False,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req2, timeout=180) as r:
+                r2 = json.loads(r.read().decode())
+            perf2 = r2.get("forge_perf") or {}
+            usage2 = r2.get("usage") or {}
+            max_seq = lm.get("max_seq", 16384)
+            assert perf2.get("cached_prompt_tokens", 0) > 0, f"{model_id} missed prefix cache on Turn 2: {perf2}"
+            assert usage2.get("prompt_tokens", 0) < max_seq, f"{model_id} overflowed max_seq: {usage2}"
+            short = model_id.split(":")[-1]
+            summaries.append(
+                f"{short} ({lm.get('chat_dialect')}/{lm.get('template_engine')}, "
+                f"calls={len(tcs)}, cached={perf2.get('cached_prompt_tokens')})"
+            )
+    return " | ".join(summaries)
+
+
 def main() -> int:
-    p = argparse.ArgumentParser(description="ForgeLLM 5-Layer Automated Test Harness")
+    p = argparse.ArgumentParser(description="ForgeLLM 6-Layer Automated Test Harness")
     p.add_argument("--skip-rust", action="store_true", help="Skip Docker cargo test/clippy layer")
     p.add_argument("--with-bench", action="store_true", help="Include live /api/bench speed gate")
+    p.add_argument("--with-agent", action="store_true", help="Include live 2-turn Jinja tool-calling E2E agent gate")
+    p.add_argument("--all-models", action="store_true", help="Run live agent E2E gate across every installed model")
     args = p.parse_args()
 
     layers = [("Layer 1: Architecture & QA Gate", test_layer1_arch_qa)]
@@ -313,10 +433,15 @@ def main() -> int:
         layers.append(("Layer 2: Rust Unit, SIMD Parity & Clippy", test_layer2_rust_tests))
     layers.extend([
         ("Layer 3: Live HTTP, SSE & Anti-Hang Prefill Gate", test_layer3_http_and_sse),
-        ("Layer 4: CLI, Workspace Tools & Security Gate", test_layer4_cli_and_workspace_tools),
+        ("Layer 4: CLI, Workspace Tools & Adversarial Budget Gate", test_layer4_cli_and_workspace_tools),
     ])
     if args.with_bench:
         layers.append(("Layer 5: Live Inference Speed Benchmark", test_layer5_bench))
+    if args.with_agent or args.all_models:
+        layers.append((
+            "Layer 6: Live Multi-Turn Jinja Agent & Tool-Calling E2E Gate",
+            lambda: test_layer6_live_agent_e2e(all_models=args.all_models),
+        ))
 
     failures = 0
     for title, fn in layers:
