@@ -1146,10 +1146,17 @@ impl Qwen4ModelWeights {
 
         // 3. Auto-budget remaining free VRAM for Tier-0 MoE layers!
         let (free_vram, total_vram) = gpu.vram_info()?;
+        let default_reserve_mb = if std::path::Path::new("/dev/dxg").exists()
+            && total_vram <= 13usize * 1024 * 1024 * 1024
+        {
+            1600
+        } else {
+            960
+        };
         let reserve_mb = std::env::var("NULKAST_VRAM_RESERVE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(960);
+            .unwrap_or(default_reserve_mb);
         // Session KV + SSM + QSA + activations scratch estimate (~410 MiB at 16K ctx)
         let n_attn = dense_parts
             .iter()
