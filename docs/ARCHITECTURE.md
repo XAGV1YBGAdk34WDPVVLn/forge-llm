@@ -59,18 +59,18 @@ flowchart TD
 ### Crate Responsibilities
 | Crate | Responsibility | Key Types / Traits |
 | :--- | :--- | :--- |
-| `nk-core` | Fundamental tensor metadata, GGML quantized block layouts (`Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`, `F16`, `BF16`, `F32`), aligned `ScratchArena`, error types | `DType`, `Shape`, `TensorView`, `BlockQ4_0`, `BlockQ4K`, `ScratchArena` |
+| `nk-core` | Fundamental tensor metadata, GGML quantized block layouts (`Q3_K`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`, `F32`), aligned `ScratchArena`, error types | `DType`, `Shape`, `TensorView`, `BlockQ4_0`, `BlockQ4K`, `ScratchArena` |
 | `nk-gguf` | Zero-copy `mmap` GGUF v2/v3 parser, writer, metadata schema extractor, strict bounds/alignment validator | `GgufFile`, `GgufHeader`, `TensorInfo`, `GgufWriter` |
 | `nk-safetensors` | Zero-copy Safetensors parser + HF `config.json`/`tokenizer.json` to GGUF converter & block quantizer | `SafetensorsFile`, `ConvertConfig`, `Quantizer` |
 | `nk-tokenizer` | Fast BPE (Tiktoken/GPT-2/Llama3/Qwen2) & Unigram/SentencePiece tokenizer + embedded `minijinja` Jinja2 GGUF `chat_template` renderer (`pycompat`, `strftime_now`, template-agnostic LCP prefix caching) with automatic fallback to `ChatDialect` & multi-dialect tool-call parser | `Tokenizer`, `ChatDialect`, `ChatTurn`, `ToolCall`, `extract_tool_calls` |
 | `nk-backend` | Hardware abstraction layer: `ComputeBackend` trait + optional `GpuBackend` GPU-resident extension trait | `ComputeBackend`, `GpuBackend`, `DeviceBuf`, `RopeParams` |
 | `nk-backend-cpu` | Runtime-dispatched SIMD kernels (`AVX2+FMA+F16C`, scalar fallback) + 4-wide batched GEMM prefill + Rayon work-stealing | `CpuBackend` |
-| `nk-backend-cuda` | Zero-bloat `libcuda.so.1` driver loader + embedded PTX (`sm_80`–`sm_120+`), 128B-coalesced `Q4_K`, Hadamard-`Q8_0` KV + Tiled FlashAttention, SnapKV KV scoring/gather compaction, dual-stream Ping-Pong DMA, and coalesced DeltaNet SSM kernels | `CudaBackend`, `CudaProbe` |
+| `nk-backend-cuda` | Zero-bloat `libcuda.so.1` driver loader + embedded `compute_80` PTX with automatic PTX version fallback (`sm_80`–`sm_120+`), CUDA Graphs, WMMA FP16 Tensor Core prefill + FlashAttention-2, `cp.async` Split-K GEMM, `dp4a` `Q4_K`/`Q6_K` decode, Split-K FlashDecoding, Hadamard-`Q8_0` KV cache, SnapKV KV compaction, dual-stream Ping-Pong DMA, and coalesced DeltaNet SSM kernels | `CudaBackend`, `CudaProbe` |
 | `nk-backend-vulkan` | Cross-vendor Vulkan `/dev/dri` hardware probe & SPIR-V backend scaffold | `VulkanProbe` |
-| `nk-model` | Modular Transformer & Hybrid SSM runtime (Llama 2/3, Mistral 3 / Devstral, Qwen2/2.5, Qwen3, Qwen3.5 Gated DeltaNet, Gemma, Phi-3), NkStream GPU runtime (`gpu_runtime.rs`), owned VRAM weights, prefix checkpointing, Attention-Sink + SnapKV KV compaction, O(N) Top-K/Top-P Sampler | `ModelConfig`, `TransformerModel`, `ModelSessionCache`, `Sampler` |
+| `nk-model` | Modular Transformer, Hybrid SSM, and MoE runtime (Llama 2/3, Mistral 3 / Devstral, Qwen2/2.5, Qwen3, Qwen3.5 Gated DeltaNet, Qwen4/Qwen3.5-35B-A3B hybrid GPU+AVX-VNNI MoE in `qwen4_runtime.rs`, Gemma, Phi-3), NkStream GPU runtime (`gpu_runtime.rs`), owned VRAM weights, `turn_checkpoint` prefix KV reuse, Attention-Sink + SnapKV KV compaction, O(N) Top-K/Top-P Sampler | `ModelConfig`, `TransformerModel`, `ModelSessionCache`, `Sampler` |
 | `nk-hub` | Async resumable model puller: Ollama OCI Registry (`registry.ollama.ai`) + Hugging Face Hub API + SQLite WAL catalog + SHA256 content-addressed blob store + model deletion | `ModelHub`, `PullProgress`, `ModelRecord` |
 | `nk-server` | Axum HTTP/SSE server on `:8205`: OpenAI `/v1/*`, Ollama `/api/*`, `/api/diagnostics`, `/api/hardware`, `/api/bench`, `/api/discover`, `/api/jobs`, `/api/delete` (with instant VRAM unload), zero-CDN Web UI | `ServerConfig`, `AppState` |
-| `nk-cli` | Unified `nk` CLI binary: `pull`, `run`, `serve`, `list`, `rm`, `info`, `bench` | `Cli`, subcommands |
+| `nk-cli` | Unified `nk` Rust binary (`pull`, `run`, `serve`, `list`, `rm`, `info`, `bench`) wrapped by `tools/nk_shell.py` (`nk` interactive REPL with `-y`/`--yolo`, `-m`/`--model`, `Esc`/`Ctrl-C` cancellation, multi-line input, `nk doctor`, `nk diag`, `nk recommend`, `nk opencode-config`) | `Cli`, subcommands |
 
 ---
 

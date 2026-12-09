@@ -14,14 +14,15 @@ A **from-scratch, modular Rust local LLM inference engine, model hub, OpenAI/Oll
 
 - **From-Scratch Rust Engine (12 Acyclic Crates):**
   - **Zero-copy `mmap` GGUF v2/v3 parser** with strict bounds & alignment checks (`nk-gguf`).
-  - **GGML quantized math** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) and 64-byte-aligned zero-allocation `ScratchArena` (`nk-core`).
+  - **GGML quantized math** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) and 64-byte-aligned zero-allocation `ScratchArena` (`nk-core`).
   - **NkStream GPU-Resident CUDA Backend (`nk-backend-cuda`):**
-    - Dynamically loads `libcuda.so.1` at runtime (zero link-time CUDA SDK bloat) with embedded forward-compatible PTX (`sm_80`–`sm_120+`).
+    - Dynamically loads `libcuda.so.1` at runtime (zero link-time CUDA SDK bloat) with embedded `compute_80` PTX + automatic PTX version fallback (compatible from Ampere RTX 30xx / RTX A3000+ through Ada, Hopper, and Blackwell `sm_120+`).
+    - **CUDA Graphs + Tensor Core Prefill + `dp4a` Decode:** CUDA Graph decode capture, WMMA FP16 Tensor Core prefill GEMM, FlashAttention-2 Tensor Core, `cp.async` Split-K GEMM, `dp4a` `Q4_K`/`Q6_K` decode, and Split-K FlashDecoding for long contexts.
     - **Hadamard-Rotated `Q8_0` KV Cache + Tiled FlashAttention:** Orthogonal Walsh-Hadamard rotation spreads activation outliers before `int8` KV quantization (**4× smaller KV VRAM** vs F32, **2× smaller** than FP16, faster long-context reads).
     - **Engine-Level Streaming KV Compaction (Attention-Sink + SnapKV Heavy-Hitter):** Automatically compacts full-attention KV caches in VRAM (`kv_score_attn_q8` + `kv_compact_gather_q8`) whenever prompts or long generations exceed `max_seq` (preserving attention sinks, top-K heavy hitters, and the recent sliding window while keeping Qwen3.5's O(1) DeltaNet SSM states intact — zero overhead during normal decoding).
     - **Auto VRAM Budget + Dual-Stream Async Ping-Pong Layer Streaming:** Automatically queries `cuMemGetInfo_v2`, pins Tier-0 layers in VRAM, and streams any overflow layers from pinned host RAM (`cuMemAllocHost_v2`) over a non-blocking `copy_stream` into a 2-slot VRAM ping-pong ring overlapped with `compute_stream` (zero manual `-ngl` guesswork).
-  - **Supported Architectures (`nk-model`):** Llama 2/3, Mistral / **Mistral 3 (`Devstral-Small-2-24B`)**, Qwen2/2.5, Qwen3 (QK-Norm), **Qwen3.5 (`qwen35` Hybrid Gated DeltaNet SSM + Gated Attention)**, Gemma, and Phi-3.
-  - **BPE & SentencePiece Tokenizer (`nk-tokenizer`):** ChatML, Llama 3, and fallback templates with preserved `<think>` and `<tool_call>` tags.
+  - **Supported Architectures (`nk-model`):** Llama 2/3, Mistral / **Mistral 3 (`Devstral-Small-2-24B`)**, Qwen2/2.5, Qwen3 (QK-Norm), **Qwen3.5 (`qwen35` Hybrid Gated DeltaNet SSM + Gated Attention)**, **Qwen4 / Qwen3.5-35B-A3B Hybrid GPU + AVX-VNNI MoE** (with Split-K sparse QSA CUDA graphs & `turn_checkpoint` KV reuse), Gemma, and Phi-3.
+  - **BPE & SentencePiece Tokenizer (`nk-tokenizer`):** Native `minijinja` Jinja2 GGUF `chat_template` renderer with ChatML, Llama 3, and fallback dialects, plus preserved `<think>` and `<tool_call>` tags.
 - **Universal Model Hub (`nk-hub`):**
   - Pull models directly from **Ollama OCI Registry** (`ollama:smollm2:135m`) or **Hugging Face Hub** (`hf:org/repo[:file.gguf]`) with resumable downloads, concurrent pull jobs, live Model Explorer sync, SHA-256 content-addressed blobs, and a SQLite WAL catalog.
 - **Drop-In Server & Zero-CDN Web UI (`nk-server`, port `8205`):**
@@ -29,7 +30,8 @@ A **from-scratch, modular Rust local LLM inference engine, model hub, OpenAI/Oll
   - **Ollama API** (`/api/tags`, `/api/show`, `/api/pull`, `/api/delete`, `/api/chat`, `/api/generate`).
   - **Local Web UI** (`http://localhost:8205`): 100% local Vanilla ES modules — Model Explorer, Concurrent Pull Jobs, Chat Playground, and Installed Model Manager.
 - **Interactive Local Coding Agent CLI (`nk`):**
-  - Sandboxed workspace tools (`list_dir`, `read_file`, `write_file`, `edit_file` with diffs & `/undo`, `grep_search`, `run_command` with `[y/n/always]` approval + automatic Python `jq` fallback when host `jq` is missing, `web_fetch` with `json_path` & HTML stripping, `create_document`) plus lossless recall tools (`search_history`, `read_turn`).
+  - Sandboxed workspace tools (`list_dir`, `read_file`, `write_file`, `edit_file` with diffs & `/undo`, `grep_search`, `run_command` with `[y/n/always]` approval or `-y`/`--yolo` auto-approve + automatic Python `jq` fallback when host `jq` is missing, `web_fetch` with `json_path` & HTML stripping, `create_document`) plus lossless recall tools (`search_history`, `read_turn`).
+  - Interactive UX: instant `Esc` / `Ctrl-C` turn cancellation (returns cleanly to prompt), proper readline line-wrapping + multi-line input (`\` continuation and `"""..."""` blocks), VRAM-fit badges (`[100% GPU]`, `[Hybrid GPU+RAM]`, `[CPU]`), and one-command `nk doctor` GPU/bottleneck diagnostics.
   - Two-tier lossless-feel compaction: dynamic server context-window sync, **Prefix-Pinned** layout (never invalidates VRAM system+tools prefix cache), live `WorkingSet` file-read deduplication, salience-aware `/shake`, structured 7-section `/compact [--llm]` (with automatic Error→Fix & Constraint capture), Aider-style `/map`, `/btw` side tangents, and SQLite WAL + **FTS5** session recall (`/history`, `/turn`, `/sessions`, `/resume`, `/export`).
   - Works seamlessly as a local backend for **OpenCode**, **Aider**, **Cline**, and any OpenAI-compatible client.
 
@@ -62,8 +64,9 @@ cd nulkast-llm
 | Hardware | Mode | Command | Notes |
 |---|---|---|---|
 | **1-Shot Full Setup** (recommended) | Auto + Model | `./setup.sh --auto-model -y` | Auto-detects GPU/CPU, configures PATH, and downloads the #1 recommended coding LLM for your VRAM/RAM (skips if already installed) |
+| **1-Shot + Specific Model** | Auto + Model | `./setup.sh --model <spec> -y` | Same as above, downloading an explicit Ollama/HF model (e.g. `hf:Qwen/Qwen2.5-Coder-3B-Instruct-GGUF`) |
 | **Auto-detect** (no model pull) | Auto | `./setup.sh` (or `make setup`) | Picks CUDA → Vulkan → CPU gracefully |
-| **NVIDIA GPU** (RTX 30/40/50 / Blackwell) | CUDA | `./setup.sh --cuda --auto-model -y` | Auto-installs `nvidia-container-toolkit` on Ubuntu/Debian/WSL2 |
+| **NVIDIA GPU** (RTX 30/40/50 / A3000+ / Blackwell) | CUDA | `./setup.sh --cuda --auto-model -y` | Auto-installs `nvidia-container-toolkit` on Ubuntu/Debian/WSL2 |
 | **AMD / Intel / DRI** | Vulkan | `./setup.sh --vulkan --auto-model` | Passes `/dev/dri` into Docker |
 | **Any x86_64 / ARM64 CPU** | CPU SIMD | `./setup.sh --cpu --auto-model` | Automatic AVX2+FMA+F16C, batched GEMM prefill, automatic prefix caching |
 
@@ -73,56 +76,80 @@ When setup completes:
 
 ---
 
-## Pulling & Running Models
+## CLI Commands (`nk`)
 
-You can browse and 1-click pull models in the Web UI (**Model Explorer** tab at `http://localhost:8205`), or from the terminal:
+You can browse and 1-click pull models in the Web UI (**Model Explorer** tab at `http://localhost:8205`), or use the `nk` CLI directly from any terminal:
 
 ```bash
-# Pull a tiny fast test model from Ollama
-nk pull ollama:smollm2:135m
+# Launch interactive coding & chat agent REPL (auto-prefers 100%-GPU models)
+nk
 
-# Or pull a GGUF model from Hugging Face (auto-selects Q4_K_M if no filename specified)
+# Launch REPL with auto-approve enabled for shell & web tool calls (`-y` / `--yes` / `--yolo`)
+nk -y
+
+# Launch REPL directly with a specific installed model (by name or list index)
+nk -m <#|model_name>
+nk -y -m 1
+
+# One-command full diagnostics: backend/VRAM tiering, installed models, live under-load
+# GPU power/clock/temperature/throttle telemetry, benchmark, and bottleneck report
+nk doctor [model|#]
+
+# Pull a tiny fast test model from Ollama or a GGUF from Hugging Face (auto-picks Q4_K_M)
+nk pull ollama:smollm2:135m
 nk pull hf:Qwen/Qwen2.5-Coder-3B-Instruct-GGUF
 
-# List installed models or remove a model (unloads VRAM & frees disk immediately)
+# List installed models, inspect GGUF metadata, or remove a model (unloads VRAM immediately)
 nk list
-nk rm <#|model_name>
+nk info <model>
+nk rm <#|model_name>        # alias: nk delete
 
-# Check active hardware backend, NkStream VRAM tiering, and prefix cache hit stats
-nk diag
-
-# Get personalized model recommendations sized for your exact GPU VRAM & host RAM
-nk recommend
-
-# Benchmark prefill/decode tok/s and effective memory bandwidth
-nk bench
-
-# Launch interactive coding & chat CLI
-nk
+# Server & hardware utilities
+nk diag                     # Active backend, NkStream VRAM tiering, and prefix cache stats
+nk recommend                # Model recommendations sized for your GPU VRAM (4–24GB+) & RAM
+nk bench [model] [tokens]   # Prefill/decode tok/s and effective memory bandwidth benchmark
+nk serve | nk stop | nk status   # Start, stop, or check the Dockerized :8205 server & Web UI
+nk opencode-config          # Print ready-to-paste OpenCode provider JSON
 ```
 
 ---
 
-## Interactive `nk` CLI Commands
+## Interactive `nk` REPL Commands & Controls
 
 Run `nk` in any project directory to start an interactive coding/chat session:
 
+### Slash Commands
+
 | Command | Description |
 |---|---|
-| `/mode code \| ask` | Switch between tool-using coding agent (`code`) and pure chat (`ask`) |
-| `/model <name \| #>` | Switch active model |
-| `/list`, `/pull <name>`, `/rm <#|name>` | List, pull, or delete installed models (immediately unloads VRAM) |
-| `/map [depth]` | Generate and inject an Aider-style repository symbol map |
+| `/mode code \| ask` | Switch between tool-using coding/doc agent (`code`) and pure chat (`ask`) |
+| `/model <name \| #>` | Switch active model (shows `[100% GPU]`, `[Hybrid GPU+RAM]`, or `[CPU]` fit badges) |
+| `/list`, `/pull <spec>`, `/rm <#|name>` | List, pull (Ollama/HF), or delete installed models (immediately unloads VRAM) |
+| `/info` | Inspect the active model's GGUF metadata, architecture, and tensors |
+| `/map` | Generate and print an Aider-style compact structural repository symbol map |
 | `/shake` | Tier 1 salience-aware observation masking (zero LLM cost, leaves `turn_id` pointers) |
-| `/compact [--llm]` | Tier 2 prefix-pinned 7-section handoff compaction (preserves full FTS5 history in SQLite) |
+| `/compact [--llm]` | Tier 2 prefix-pinned 7-section handoff compaction (fast default or `--llm`; preserves full FTS5 history in SQLite) |
 | `/ctx` | Show live context budget, WorkingSet dedup savings, and SQLite FTS5 index stats |
 | `/history <query>`, `/turn <id>` | Search or read exact verbatim turns from lossless SQLite FTS5 session history |
-| `/btw <question>` | Isolated side-question without polluting main conversation history |
-| `/undo` | Revert the most recent file edit made by the agent |
-| `/sessions`, `/resume <id>`, `/export <path>` | Manage persistent SQLite WAL sessions (`~/.nk_sessions.db`) |
-| `/diag`, `/bench` | Live server diagnostics & speed benchmark |
-| `/opencode-config` | Print ready-to-paste OpenCode provider JSON |
-| `/clear`, `/help`, `/quit` | Reset conversation, show help, or exit |
+| `/btw <question>` | Ask an isolated side-question without polluting main conversation history |
+| `/undo` | Revert the most recent file write/edit made by the agent |
+| `/sessions`, `/resume <id>` | List or resume persistent SQLite WAL sessions (`~/.nk_sessions.db`) |
+| `/new`, `/export [path]` | Start a fresh session or export the full raw transcript to Markdown |
+| `/tokens <N>`, `/temp <T>`, `/steps <N>` | Tune `max_tokens` (default `4096`), `temperature` (default `0.6`), and max tool steps (default `30`) |
+| `/system <prompt \| clear>` | Set a custom system prompt or reset to default (`clear`/`off`/`none`) |
+| `/yes`, `/yolo` | Toggle auto-approve for all shell & web tool calls mid-session (CLI flag: `nk -y`) |
+| `/doctor [model\|#]` | Full diagnostics, under-load GPU power/clock telemetry, benchmark, and bottleneck report |
+| `/diag`, `/recommend`, `/bench [N]` | Live server diagnostics, hardware-sized model recommendations, or speed benchmark |
+| `/opencode` | Print ready-to-paste `opencode.json` config for OpenCode |
+| `/serve` (`/web`), `/stop` | Start or stop the `:8205` server & Web UI from inside the REPL |
+| `/help` (`/?`), `/exit` (`/quit`, `/q`) | Show help or exit the REPL |
+
+### Keyboard Controls & Multi-Line Input
+
+- **Cancel a running turn (`Esc` or `Ctrl-C`):** Press `Esc` or `Ctrl-C` while the model is prefilling or streaming to stop generation immediately and return cleanly to the `nk` prompt without exiting the session.
+- **Clean line-wrapping:** ANSI prompt escapes are wrapped for GNU readline so long single-line prompts wrap cleanly across terminal rows.
+- **Line continuation (`\`):** End any line with a trailing `\` and press Enter to continue typing on a `... ` prompt.
+- **Multi-line blocks (`"""`):** Start with `"""` to type or paste multi-line text/code blocks, and close with `"""` to submit.
 
 ---
 
