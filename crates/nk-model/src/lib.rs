@@ -404,12 +404,53 @@ struct DeltaNetState {
     state: Vec<f32>,
 }
 
+#[inline]
+fn quantize_head_q8(src: &[f32], dst: &mut [i8]) -> f32 {
+    let mut amax = 0.0f32;
+    for &x in src {
+        let a = x.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    if amax == 0.0 {
+        dst.fill(0);
+        return 0.0;
+    }
+    let scale = amax / 127.0;
+    let inv = 127.0 / amax;
+    for (d, &x) in dst.iter_mut().zip(src.iter()) {
+        *d = (x * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    scale
+}
+
+#[inline]
+fn dot_q8_head(q: &[f32], k_q8: &[i8], k_scale: f32) -> f32 {
+    let mut acc = 0.0f32;
+    for (&qf, &kq) in q.iter().zip(k_q8.iter()) {
+        acc += qf * (kq as f32);
+    }
+    acc * k_scale
+}
+
+#[inline]
+fn axpy_q8_head(out: &mut [f32], v_q8: &[i8], weight_times_scale: f32) {
+    for (o, &vq) in out.iter_mut().zip(v_q8.iter()) {
+        *o += weight_times_scale * (vq as f32);
+    }
+}
+
 #[derive(Debug)]
 pub struct KvCache {
     pub max_seq: usize,
     pub kv_dim: usize,
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    k_q8: Vec<Vec<i8>>,
+    k_scale: Vec<Vec<f32>>,
+    v_q8: Vec<Vec<i8>>,
+    v_scale: Vec<Vec<f32>>,
     imp: Vec<Vec<f32>>,
     ssm: Vec<Option<DeltaNetState>>,
 }
@@ -422,21 +463,27 @@ impl KvCache {
         let conv_hist_len = cfg.ssm_conv_kernel.saturating_sub(1) * qkv_dim;
         let state_len = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
 
-        let mut k = Vec::with_capacity(cfg.n_layers);
-        let mut v = Vec::with_capacity(cfg.n_layers);
+        let mut k_q8 = Vec::with_capacity(cfg.n_layers);
+        let mut k_scale = Vec::with_capacity(cfg.n_layers);
+        let mut v_q8 = Vec::with_capacity(cfg.n_layers);
+        let mut v_scale = Vec::with_capacity(cfg.n_layers);
         let mut imp = Vec::with_capacity(cfg.n_layers);
         let mut ssm = Vec::with_capacity(cfg.n_layers);
         for lw in &model.layers {
             match lw.mixer {
                 LayerMixer::Attention(_) => {
-                    k.push(vec![0.0f32; cfg.max_seq_len * kv_dim]);
-                    v.push(vec![0.0f32; cfg.max_seq_len * kv_dim]);
+                    k_q8.push(vec![0i8; cfg.max_seq_len * kv_dim]);
+                    k_scale.push(vec![0.0f32; cfg.max_seq_len * cfg.n_kv_heads]);
+                    v_q8.push(vec![0i8; cfg.max_seq_len * kv_dim]);
+                    v_scale.push(vec![0.0f32; cfg.max_seq_len * cfg.n_kv_heads]);
                     imp.push(vec![0.0f32; cfg.max_seq_len]);
                     ssm.push(None);
                 }
                 LayerMixer::DeltaNet(_) => {
-                    k.push(Vec::new());
-                    v.push(Vec::new());
+                    k_q8.push(Vec::new());
+                    k_scale.push(Vec::new());
+                    v_q8.push(Vec::new());
+                    v_scale.push(Vec::new());
                     imp.push(Vec::new());
                     ssm.push(Some(DeltaNetState {
                         conv_hist: vec![0.0f32; conv_hist_len],
@@ -448,18 +495,57 @@ impl KvCache {
         Self {
             max_seq: cfg.max_seq_len,
             kv_dim,
-            k,
-            v,
+            n_kv_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+            k_q8,
+            k_scale,
+            v_q8,
+            v_scale,
             imp,
             ssm,
         }
     }
 
+    #[inline]
+    pub fn store_token(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) {
+        let hd = self.head_dim;
+        let n_kv = self.n_kv_heads;
+        let base_q = pos * self.kv_dim;
+        let base_s = pos * n_kv;
+        for h in 0..n_kv {
+            let h_off = h * hd;
+            self.k_scale[layer][base_s + h] = quantize_head_q8(
+                &k[h_off..h_off + hd],
+                &mut self.k_q8[layer][base_q + h_off..base_q + h_off + hd],
+            );
+            self.v_scale[layer][base_s + h] = quantize_head_q8(
+                &v[h_off..h_off + hd],
+                &mut self.v_q8[layer][base_q + h_off..base_q + h_off + hd],
+            );
+        }
+    }
+
+    /// Total heap bytes allocated by this Q8_0 KV cache (attention K/V + scales).
+    pub fn kv_memory_bytes(&self) -> usize {
+        let q_bytes: usize = self.k_q8.iter().map(|v| v.len()).sum::<usize>()
+            + self.v_q8.iter().map(|v| v.len()).sum::<usize>();
+        let s_bytes: usize = (self.k_scale.iter().map(|v| v.len()).sum::<usize>()
+            + self.v_scale.iter().map(|v| v.len()).sum::<usize>())
+            * std::mem::size_of::<f32>();
+        q_bytes + s_bytes
+    }
+
     pub fn clear(&mut self) {
-        for layer in &mut self.k {
+        for layer in &mut self.k_q8 {
+            layer.fill(0);
+        }
+        for layer in &mut self.k_scale {
             layer.fill(0.0);
         }
-        for layer in &mut self.v {
+        for layer in &mut self.v_q8 {
+            layer.fill(0);
+        }
+        for layer in &mut self.v_scale {
             layer.fill(0.0);
         }
         for layer in &mut self.imp {
@@ -479,8 +565,9 @@ impl KvCache {
             return 0;
         }
         let kv_dim = self.kv_dim;
-        for l in 0..self.k.len() {
-            if self.k[l].is_empty() {
+        let n_kv = self.n_kv_heads;
+        for l in 0..self.k_q8.len() {
+            if self.k_q8[l].is_empty() {
                 continue;
             }
             let keep = select_kv_keep_indices(&self.imp[l][..kv_len], kv_len, sink_tokens, target_len);
@@ -489,8 +576,12 @@ impl KvCache {
                 if dst != src {
                     let s0 = src * kv_dim;
                     let d0 = dst * kv_dim;
-                    self.k[l].copy_within(s0..s0 + kv_dim, d0);
-                    self.v[l].copy_within(s0..s0 + kv_dim, d0);
+                    self.k_q8[l].copy_within(s0..s0 + kv_dim, d0);
+                    self.v_q8[l].copy_within(s0..s0 + kv_dim, d0);
+                    let ss0 = src * n_kv;
+                    let ds0 = dst * n_kv;
+                    self.k_scale[l].copy_within(ss0..ss0 + n_kv, ds0);
+                    self.v_scale[l].copy_within(ss0..ss0 + n_kv, ds0);
                 }
             }
             self.imp[l].fill(0.0);
@@ -504,47 +595,52 @@ impl KvCache {
 
     fn snapshot(&self, tokens: &[u32]) -> PrefixSnapshot {
         let len = tokens.len().min(self.max_seq);
-        let k = self
-            .k
-            .iter()
-            .map(|layer| {
-                if layer.is_empty() {
-                    Vec::new()
-                } else {
-                    layer[..len * self.kv_dim].to_vec()
-                }
-            })
-            .collect();
-        let v = self
-            .v
-            .iter()
-            .map(|layer| {
-                if layer.is_empty() {
-                    Vec::new()
-                } else {
-                    layer[..len * self.kv_dim].to_vec()
-                }
-            })
-            .collect();
+        let q_span = len * self.kv_dim;
+        let s_span = len * self.n_kv_heads;
+        let copy_i8 = |layers: &[Vec<i8>]| -> Vec<Vec<i8>> {
+            layers
+                .iter()
+                .map(|layer| if layer.is_empty() { Vec::new() } else { layer[..q_span].to_vec() })
+                .collect()
+        };
+        let copy_f32 = |layers: &[Vec<f32>]| -> Vec<Vec<f32>> {
+            layers
+                .iter()
+                .map(|layer| if layer.is_empty() { Vec::new() } else { layer[..s_span].to_vec() })
+                .collect()
+        };
         PrefixSnapshot {
             tokens: tokens[..len].to_vec(),
-            k,
-            v,
+            k_q8: copy_i8(&self.k_q8),
+            k_scale: copy_f32(&self.k_scale),
+            v_q8: copy_i8(&self.v_q8),
+            v_scale: copy_f32(&self.v_scale),
             ssm: self.ssm.clone(),
         }
     }
 
     fn restore(&mut self, snap: &PrefixSnapshot) {
         let len = snap.tokens.len().min(self.max_seq);
-        let span = len * self.kv_dim;
-        for (dst, src) in self.k.iter_mut().zip(snap.k.iter()) {
-            if !dst.is_empty() && src.len() >= span {
-                dst[..span].copy_from_slice(&src[..span]);
+        let q_span = len * self.kv_dim;
+        let s_span = len * self.n_kv_heads;
+        for (dst, src) in self.k_q8.iter_mut().zip(snap.k_q8.iter()) {
+            if !dst.is_empty() && src.len() >= q_span {
+                dst[..q_span].copy_from_slice(&src[..q_span]);
             }
         }
-        for (dst, src) in self.v.iter_mut().zip(snap.v.iter()) {
-            if !dst.is_empty() && src.len() >= span {
-                dst[..span].copy_from_slice(&src[..span]);
+        for (dst, src) in self.k_scale.iter_mut().zip(snap.k_scale.iter()) {
+            if !dst.is_empty() && src.len() >= s_span {
+                dst[..s_span].copy_from_slice(&src[..s_span]);
+            }
+        }
+        for (dst, src) in self.v_q8.iter_mut().zip(snap.v_q8.iter()) {
+            if !dst.is_empty() && src.len() >= q_span {
+                dst[..q_span].copy_from_slice(&src[..q_span]);
+            }
+        }
+        for (dst, src) in self.v_scale.iter_mut().zip(snap.v_scale.iter()) {
+            if !dst.is_empty() && src.len() >= s_span {
+                dst[..s_span].copy_from_slice(&src[..s_span]);
             }
         }
         for (dst, src) in self.ssm.iter_mut().zip(snap.ssm.iter()) {
@@ -559,8 +655,10 @@ impl KvCache {
 #[derive(Debug, Clone)]
 struct PrefixSnapshot {
     tokens: Vec<u32>,
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    k_q8: Vec<Vec<i8>>,
+    k_scale: Vec<Vec<f32>>,
+    v_q8: Vec<Vec<i8>>,
+    v_scale: Vec<Vec<f32>>,
     ssm: Vec<Option<DeltaNetState>>,
 }
 
@@ -598,8 +696,12 @@ impl ModelSessionCache {
                 KvCache {
                     max_seq: model.config.max_seq_len,
                     kv_dim: model.config.n_kv_heads * model.config.head_dim,
-                    k: Vec::new(),
-                    v: Vec::new(),
+                    n_kv_heads: model.config.n_kv_heads,
+                    head_dim: model.config.head_dim,
+                    k_q8: Vec::new(),
+                    k_scale: Vec::new(),
+                    v_q8: Vec::new(),
+                    v_scale: Vec::new(),
                     imp: Vec::new(),
                     ssm: Vec::new(),
                 },
@@ -1258,9 +1360,7 @@ impl TransformerModel {
                     self.backend.rope(q, cfg.rope_params(cfg.n_heads, rope_pos, true));
                     self.backend.rope(k, cfg.rope_params(cfg.n_kv_heads, rope_pos, false));
 
-                    let cache_off = kv_pos * kv_dim;
-                    kv.k[l][cache_off..cache_off + kv_dim].copy_from_slice(k);
-                    kv.v[l][cache_off..cache_off + kv_dim].copy_from_slice(v);
+                    kv.store_token(l, kv_pos, k, v);
 
                     attn_out.fill(0.0);
                     for h in 0..cfg.n_heads {
@@ -1268,12 +1368,9 @@ impl TransformerModel {
                         let kv_h = h / heads_per_kv;
                         for (t, score_slot) in scores.iter_mut().enumerate() {
                             let k_off = t * kv_dim + kv_h * cfg.head_dim;
-                            let k_head = &kv.k[l][k_off..k_off + cfg.head_dim];
-                            let mut dot = 0.0f32;
-                            for i in 0..cfg.head_dim {
-                                dot += q_head[i] * k_head[i];
-                            }
-                            *score_slot = dot * inv_sqrt_hd;
+                            let k_head = &kv.k_q8[l][k_off..k_off + cfg.head_dim];
+                            let k_sc = kv.k_scale[l][t * cfg.n_kv_heads + kv_h];
+                            *score_slot = dot_q8_head(q_head, k_head, k_sc) * inv_sqrt_hd;
                         }
                         self.backend.softmax(scores);
                         if record_importance {
@@ -1285,10 +1382,9 @@ impl TransformerModel {
                         let out_head = &mut attn_out[h * cfg.head_dim..(h + 1) * cfg.head_dim];
                         for (t, &w) in scores.iter().enumerate() {
                             let v_off = t * kv_dim + kv_h * cfg.head_dim;
-                            let v_head = &kv.v[l][v_off..v_off + cfg.head_dim];
-                            for i in 0..cfg.head_dim {
-                                out_head[i] += w * v_head[i];
-                            }
+                            let v_head = &kv.v_q8[l][v_off..v_off + cfg.head_dim];
+                            let v_sc = kv.v_scale[l][t * cfg.n_kv_heads + kv_h];
+                            axpy_q8_head(out_head, v_head, w * v_sc);
                         }
                     }
 
@@ -1618,9 +1714,7 @@ impl TransformerModel {
                         self.backend.rope(&mut q_tok, cfg.rope_params(cfg.n_heads, rope_pos, true));
                         self.backend.rope(k_sl, cfg.rope_params(cfg.n_kv_heads, rope_pos, false));
 
-                        let cache_off = kv_pos * kv_dim;
-                        kv.k[l][cache_off..cache_off + kv_dim].copy_from_slice(k_sl);
-                        kv.v[l][cache_off..cache_off + kv_dim].copy_from_slice(v_sl);
+                        kv.store_token(l, kv_pos, k_sl, v_sl);
 
                         let ao = &mut attn_out[t * q_dim..(t + 1) * q_dim];
                         ao.fill(0.0);
@@ -1630,12 +1724,9 @@ impl TransformerModel {
                             let kv_h = h / heads_per_kv;
                             for (tp, score_slot) in sc.iter_mut().enumerate() {
                                 let k_off = tp * kv_dim + kv_h * cfg.head_dim;
-                                let k_head = &kv.k[l][k_off..k_off + cfg.head_dim];
-                                let mut dot = 0.0f32;
-                                for i in 0..cfg.head_dim {
-                                    dot += q_head[i] * k_head[i];
-                                }
-                                *score_slot = dot * inv_sqrt_hd;
+                                let k_head = &kv.k_q8[l][k_off..k_off + cfg.head_dim];
+                                let k_sc = kv.k_scale[l][tp * cfg.n_kv_heads + kv_h];
+                                *score_slot = dot_q8_head(q_head, k_head, k_sc) * inv_sqrt_hd;
                             }
                             self.backend.softmax(sc);
                             if record_importance {
@@ -1647,10 +1738,9 @@ impl TransformerModel {
                             let out_head = &mut ao[h * cfg.head_dim..(h + 1) * cfg.head_dim];
                             for (tp, &w) in sc.iter().enumerate() {
                                 let v_off = tp * kv_dim + kv_h * cfg.head_dim;
-                                let v_head = &kv.v[l][v_off..v_off + cfg.head_dim];
-                                for i in 0..cfg.head_dim {
-                                    out_head[i] += w * v_head[i];
-                                }
+                                let v_head = &kv.v_q8[l][v_off..v_off + cfg.head_dim];
+                                let v_sc = kv.v_scale[l][tp * cfg.n_kv_heads + kv_h];
+                                axpy_q8_head(out_head, v_head, w * v_sc);
                             }
                         }
 
@@ -2517,5 +2607,45 @@ mod tests {
             "expected KV compaction past max_seq=16, got {stats:?}"
         );
         assert!(cache.kv_compactions >= 1 && cache.kv_tokens_evicted > 0);
+    }
+
+    #[test]
+    fn test_cpu_q8_kv_cache_parity_and_memory() {
+        // Verify Q8_0 per-head dot/axpy accuracy vs F32 reference
+        let q: Vec<f32> = (0..64).map(|i| ((i as f32 * 0.37).sin()) * 1.5).collect();
+        let k: Vec<f32> = (0..64).map(|i| ((i as f32 * 0.21).cos()) * 2.0).collect();
+        let v: Vec<f32> = (0..64).map(|i| ((i as f32 * 0.13).sin()) * 1.2).collect();
+        let mut k_q8 = vec![0i8; 64];
+        let mut v_q8 = vec![0i8; 64];
+        let k_sc = quantize_head_q8(&k, &mut k_q8);
+        let v_sc = quantize_head_q8(&v, &mut v_q8);
+        let dot_ref: f32 = q.iter().zip(k.iter()).map(|(a, b)| a * b).sum();
+        let dot_q8 = dot_q8_head(&q, &k_q8, k_sc);
+        assert!(
+            (dot_ref - dot_q8).abs() < 0.15,
+            "Q8_0 dot drift too large: ref={dot_ref} q8={dot_q8}"
+        );
+        let mut out_q8 = vec![0.0f32; 64];
+        axpy_q8_head(&mut out_q8, &v_q8, 0.75 * v_sc);
+        let max_v_err = out_q8
+            .iter()
+            .zip(v.iter())
+            .map(|(a, &b)| (a - 0.75 * b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_v_err < 0.02, "Q8_0 axpy drift too large: {max_v_err}");
+
+        // Verify KvCache heap footprint matches ModelConfig::kv_bytes_per_token() exactly (~3.7x smaller than F32)
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/tiny_llama_f32.gguf");
+        if !path.exists() {
+            return;
+        }
+        let model = TransformerModel::load_path(&path, Arc::new(ScalarTestBackend)).unwrap();
+        let kv = model.new_kv_cache();
+        assert_eq!(
+            kv.kv_memory_bytes(),
+            model.config.max_seq_len * model.config.kv_bytes_per_token(),
+            "CPU Q8_0 KvCache bytes must match ModelConfig::kv_bytes_per_token()"
+        );
     }
 }

@@ -30,6 +30,7 @@ fixtures/perf_ledger.db
 
 # Local AI agent configs & personal workspace metadata
 .agents/
+.plans/
 AGENTS.md
 CLAUDE.md
 NULKAST.md
