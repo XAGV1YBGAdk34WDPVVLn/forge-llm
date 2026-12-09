@@ -1,0 +1,123 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen4Exp MoE Router + Shared Expert Gate Add:
+//   stage 0: moe_router_topk_softmax (grid = (batch, 1, 1), local = 256)
+//   stage 1: shared_expert_gate_add (grid = (batch, 1, 1), local = 256)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Buf0 { float b0[]; };
+layout(set = 0, binding = 1) buffer Buf1 { int b1_i32[]; };
+layout(set = 0, binding = 2) buffer Buf2 { float b2[]; };
+layout(set = 0, binding = 3) buffer Buf3 { float b3[]; };
+
+layout(push_constant) uniform PC {
+    uint off0;
+    uint off1;
+    uint off2;
+    uint off3;
+    uint p0;      // n_exp (stage 0) or dim (stage 1)
+    uint p1;      // k (stage 0)
+    float scale;  // weights_scale (stage 0)
+    uint stage;
+} pc;
+
+shared float s_p[256];
+shared float s_red[32];
+shared float s_max;
+shared float s_inv_sum;
+shared float s_gate;
+
+float sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.stage == 0u) {
+        // b0 = logits [batch, n_exp], b1_i32 = top_idx [batch, k], b2 = top_w [batch, k]
+        uint n_exp = pc.p0;
+        uint k = pc.p1;
+
+        float val = (tid < n_exp) ? b0[pc.off0 + t * n_exp + tid] : -1e30;
+        float mx = subgroupMax(val);
+        if (subgroupElect()) s_red[gl_SubgroupID] = mx;
+        barrier();
+        if (tid == 0u) {
+            float m = -1e30;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) m = max(m, s_red[g]);
+            s_max = m;
+        }
+        barrier();
+        float max_v = s_max;
+
+        float ex = (tid < n_exp) ? exp(val - max_v) : 0.0;
+        float sm = subgroupAdd(ex);
+        if (subgroupElect()) s_red[gl_SubgroupID] = sm;
+        barrier();
+        if (tid == 0u) {
+            float s = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) s += s_red[g];
+            s_inv_sum = (s > 0.0) ? (1.0 / s) : 0.0;
+        }
+        barrier();
+        s_p[tid] = (tid < n_exp) ? (ex * s_inv_sum) : -1e30;
+        barrier();
+
+        // Deterministic top-k selection on thread 0 (n_exp <= 256, k <= 16, exact tie-breaking)
+        if (tid == 0u) {
+            float sum_k = 0.0;
+            uint idx_base = pc.off1 + t * k;
+            uint w_base = pc.off2 + t * k;
+            for (uint s = 0u; s < k; ++s) {
+                float best_v = -1e30;
+                uint best_i = 0u;
+                for (uint i = 0u; i < n_exp; ++i) {
+                    float v = s_p[i];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_i = i;
+                    }
+                }
+                s_p[best_i] = -1e30;
+                b1_i32[idx_base + s] = int(best_i);
+                b2[w_base + s] = best_v;
+                sum_k += best_v;
+            }
+            float eff_scale = (pc.scale != 0.0) ? pc.scale : 1.0;
+            float norm = (sum_k > 0.0) ? (eff_scale / sum_k) : 0.0;
+            for (uint s = 0u; s < k; ++s) {
+                b2[w_base + s] *= norm;
+            }
+        }
+        return;
+    }
+
+    // Stage 1: shared_expert_gate_add
+    // b0 = x_in [batch, dim], b1_i32 = gate_w (bitcast float [dim]), b2 = shexp_out [batch, dim], b3 = moe_out [batch, dim]
+    uint dim = pc.p0;
+    uint x_base = pc.off0 + t * dim;
+    uint s_base = pc.off2 + t * dim;
+    uint m_base = pc.off3 + t * dim;
+
+    float dot_v = 0.0;
+    for (uint i = tid; i < dim; i += 256u) {
+        float gw = intBitsToFloat(b1_i32[pc.off1 + i]);
+        dot_v = fma(b0[x_base + i], gw, dot_v);
+    }
+    dot_v = subgroupAdd(dot_v);
+    if (subgroupElect()) s_red[gl_SubgroupID] = dot_v;
+    barrier();
+    if (tid == 0u) {
+        float s = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) s += s_red[g];
+        s_gate = sigmoid(s);
+    }
+    barrier();
+    float g = s_gate;
+    for (uint i = tid; i < dim; i += 256u) {
+        b3[m_base + i] = fma(g, b2[s_base + i], b3[m_base + i]);
+    }
+}

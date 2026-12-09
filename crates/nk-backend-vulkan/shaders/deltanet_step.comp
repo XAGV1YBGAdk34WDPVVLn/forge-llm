@@ -16,6 +16,11 @@ layout(set = 0, binding = 9) buffer BufState { float state[]; };
 layout(set = 0, binding = 10) writeonly buffer BufOut { float out_data[]; };
 
 layout(push_constant) uniform PC {
+    uint qkv_off;
+    uint z_off;
+    uint beta_off;
+    uint alpha_off;
+    uint out_off;
     uint qkv_dim;
     uint qkv_stride;
     uint z_stride;
@@ -45,7 +50,8 @@ void main() {
         uint h_base = c * hist_len;
         uint w_base = c * pc.conv_k;
         for (uint t = 0u; t < pc.batch; ++t) {
-            float x = qkv[t * pc.qkv_stride + c];
+            uint qi = pc.qkv_off + t * pc.qkv_stride + c;
+            float x = qkv[qi];
             float acc = 0.0;
             for (uint k = 0u; k < hist_len; ++k) {
                 acc += conv_hist[h_base + k] * conv_w[w_base + k];
@@ -57,7 +63,7 @@ void main() {
             if (hist_len > 0u) {
                 conv_hist[h_base + hist_len - 1u] = x;
             }
-            qkv[t * pc.qkv_stride + c] = acc / (1.0 + exp(-acc));
+            qkv[qi] = acc / (1.0 + exp(-acc));
         }
         return;
     }
@@ -66,14 +72,15 @@ void main() {
     uint vh = gl_WorkGroupID.x;
     if (vh >= pc.n_v_heads) return;
     uint tid = gl_LocalInvocationID.x;
-    uint kh = (vh * pc.n_k_heads) / pc.n_v_heads;
+    // llama.cpp GGUF tiles K/Q across V-heads via `ggml_repeat` (`vh % n_k_heads`)
+    uint kh = vh % pc.n_k_heads;
     uint ds = pc.d_state;
     uint k_dim = pc.n_k_heads * ds;
     uint st_base = vh * ds * ds;
     float inv_sqrt_d = inversesqrt(float(ds));
 
     for (uint t = 0u; t < pc.batch; ++t) {
-        uint qkv_t = t * pc.qkv_stride;
+        uint qkv_t = pc.qkv_off + t * pc.qkv_stride;
         float q_ss = 0.0, k_ss = 0.0;
         for (uint i = tid; i < ds; i += 128u) {
             float qv = qkv[qkv_t + kh * ds + i];
@@ -109,8 +116,8 @@ void main() {
         }
         barrier();
 
-        float b_raw = beta[t * pc.ba_stride + vh];
-        float a_raw = alpha[t * pc.ba_stride + vh];
+        float b_raw = beta[pc.beta_off + t * pc.ba_stride + vh];
+        float a_raw = alpha[pc.alpha_off + t * pc.ba_stride + vh];
         float beta_v = 1.0 / (1.0 + exp(-b_raw));
         float softplus = log(1.0 + exp(a_raw + dt_bias[vh]));
         float decay = exp(ssm_a[vh] * softplus);
@@ -145,8 +152,8 @@ void main() {
         }
         barrier();
         float y_inv = s_red[0];
-        uint out_base = (t * pc.n_v_heads + vh) * ds;
-        uint z_base = t * pc.z_stride + vh * ds;
+        uint out_base = pc.out_off + (t * pc.n_v_heads + vh) * ds;
+        uint z_base = pc.z_off + t * pc.z_stride + vh * ds;
         for (uint r = tid; r < ds; r += 128u) {
             float yn = s_y[r] * y_inv * ssm_norm[r];
             float zv = z_gate[z_base + r];

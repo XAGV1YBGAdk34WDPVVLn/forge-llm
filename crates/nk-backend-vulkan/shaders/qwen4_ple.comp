@@ -1,0 +1,179 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen4Exp PLE/Engram 2-stage shader:
+//   stage 0: ple_gate_value_norm (grid = (hc, batch, 1), local = 256)
+//   stage 1: ple_dilated_conv_silu_add (grid = (ceil(hc_dim/256), 1, 1), local = 256)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Buf0 { float b0[]; };
+layout(set = 0, binding = 1) buffer Buf1 { float b1[]; };
+layout(set = 0, binding = 2) readonly buffer Buf2 { uint b2_u32[]; };
+layout(set = 0, binding = 3) buffer Buf3 { float b3[]; };
+layout(set = 0, binding = 4) buffer Buf4 { float b4[]; };
+layout(set = 0, binding = 5) readonly buffer Buf5 { float b5[]; };
+layout(set = 0, binding = 6) buffer Buf6 { float b6[]; };
+layout(set = 0, binding = 7) buffer Buf7 { float b7[]; };
+
+layout(push_constant) uniform PC {
+    uint off0;
+    uint off1;
+    uint off2; // float offset (stage 0) or byte offset for bf16 conv_w (stage 1)
+    uint off3;
+    uint off4;
+    uint off5;
+    uint off6;
+    uint off7;
+    uint hc;
+    uint dim;     // dim (stage 0) or hc_dim (stage 1)
+    uint p0;      // unused (stage 0) or batch (stage 1)
+    uint p1;      // unused (stage 0) or kern (stage 1)
+    uint p2;      // unused (stage 0) or dil (stage 1)
+    float eps;
+    uint stage;
+} pc;
+
+shared float s_red_a[32];
+shared float s_red_b[32];
+shared float s_inv_k;
+shared float s_inv_q;
+shared float s_gate;
+shared float s_inv_g;
+
+float sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+float silu(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+float read_bf16(uint byte_off) {
+    uint u = b2_u32[byte_off >> 2u];
+    uint h = ((byte_off & 2u) != 0u) ? (u >> 16u) : (u & 0xFFFFu);
+    return uintBitsToFloat(h << 16u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.stage == 0u) {
+        // b0=key, b1=res_hc, b2_u32=value (bitcast float), b3=norm_key, b4=norm_query,
+        // b5=norm_conv, b6=gated_out, b7=conv_in
+        uint c = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        uint base = (t * pc.hc + c) * pc.dim;
+        uint v_base = pc.off2 + t * pc.dim;
+        uint n_base = c * pc.dim;
+
+        float ssk = 0.0, ssq = 0.0;
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float kv = b0[pc.off0 + base + i];
+            float qv = b1[pc.off1 + base + i];
+            ssk = fma(kv, kv, ssk);
+            ssq = fma(qv, qv, ssq);
+        }
+        ssk = subgroupAdd(ssk);
+        ssq = subgroupAdd(ssq);
+        if (subgroupElect()) {
+            s_red_a[gl_SubgroupID] = ssk;
+            s_red_b[gl_SubgroupID] = ssq;
+        }
+        barrier();
+        if (tid == 0u) {
+            float sk = 0.0, sq = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+                sk += s_red_a[g];
+                sq += s_red_b[g];
+            }
+            s_inv_k = inversesqrt(sk / float(pc.dim) + pc.eps);
+            s_inv_q = inversesqrt(sq / float(pc.dim) + pc.eps);
+        }
+        barrier();
+        float inv_k = s_inv_k;
+        float inv_q = s_inv_q;
+
+        float dot_v = 0.0;
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float kn = b0[pc.off0 + base + i] * inv_k * b3[pc.off3 + n_base + i];
+            float qn = b1[pc.off1 + base + i] * inv_q * b4[pc.off4 + n_base + i];
+            dot_v = fma(kn, qn, dot_v);
+        }
+        dot_v = subgroupAdd(dot_v);
+        if (subgroupElect()) s_red_a[gl_SubgroupID] = dot_v;
+        barrier();
+        if (tid == 0u) {
+            float dsum = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) dsum += s_red_a[g];
+            float s = dsum * inversesqrt(float(pc.dim));
+            float sgn = (s > 0.0) ? 1.0 : ((s < 0.0) ? -1.0 : 0.0);
+            float mag = sqrt(max(abs(s), 1e-6));
+            s_gate = sigmoid(sgn * mag);
+        }
+        barrier();
+        float gate = s_gate;
+
+        float ssg = 0.0;
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float vv = uintBitsToFloat(b2_u32[v_base + i]);
+            float gv = vv * gate;
+            b6[pc.off6 + base + i] = gv;
+            ssg = fma(gv, gv, ssg);
+        }
+        ssg = subgroupAdd(ssg);
+        if (subgroupElect()) s_red_b[gl_SubgroupID] = ssg;
+        barrier();
+        if (tid == 0u) {
+            float sg = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) sg += s_red_b[g];
+            s_inv_g = inversesqrt(sg / float(pc.dim) + pc.eps);
+        }
+        barrier();
+        float inv_g = s_inv_g;
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            b7[pc.off7 + base + i] = b6[pc.off6 + base + i] * inv_g * b5[pc.off5 + n_base + i];
+        }
+        return;
+    }
+
+    // Stage 1: ple_dilated_conv_silu_add
+    // b0=conv_in, b1=gated, b2_u32=conv_w_bf16, b3=hist, b4=res_hc
+    uint c = gl_WorkGroupID.x * 256u + tid;
+    uint hc_dim = pc.dim;
+    if (c >= hc_dim) return;
+    uint batch = pc.p0;
+    uint kern = pc.p1;
+    uint dil = pc.p2;
+    uint hist_len = (kern - 1u) * dil;
+    if (kern > 8u || hist_len > 32u) return;
+
+    float w[8];
+    uint w_byte_base = pc.off2 + c * kern * 2u;
+    for (uint k = 0u; k < kern; ++k) {
+        w[k] = read_bf16(w_byte_base + k * 2u);
+    }
+    float hbuf[32];
+    for (uint h = 0u; h < hist_len; ++h) {
+        hbuf[h] = b3[pc.off3 + h * hc_dim + c];
+    }
+
+    for (uint t = 0u; t < batch; ++t) {
+        float acc = 0.0;
+        for (uint k = 0u; k < kern; ++k) {
+            int offset = int((kern - 1u - k) * dil);
+            int src_t = int(t) - offset;
+            float xv = (src_t >= 0) ? b0[pc.off0 + uint(src_t) * hc_dim + c]
+                                    : hbuf[uint(int(hist_len) + src_t)];
+            acc = fma(xv, w[k], acc);
+        }
+        uint off = t * hc_dim + c;
+        b4[pc.off4 + off] += b1[pc.off1 + off] + silu(acc);
+    }
+
+    for (uint h = 0u; h < hist_len; ++h) {
+        int src_t = int(batch) - int(hist_len) + int(h);
+        float nv = (src_t >= 0) ? b0[pc.off0 + uint(src_t) * hc_dim + c]
+                                : hbuf[uint(int(hist_len) + src_t)];
+        b3[pc.off3 + h * hc_dim + c] = nv;
+    }
+}

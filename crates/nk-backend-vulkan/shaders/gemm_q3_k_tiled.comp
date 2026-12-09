@@ -1,0 +1,174 @@
+#version 450
+
+// Vectorized 8x4 register-blocked Q3_K GEMM for prompt prefill (`batch >= 8`):
+// Tile: BM=64 rows x BN=32 tokens, BK=32 K-step, local_size=(8, 8) = 64 threads.
+// Uses `shared vec4 sW[64][8]` + `shared vec4 sX[32][8]` (4x fewer shared-mem ops, 4x K-unrolled).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint x_off;
+    uint out_off;
+    uint rows;
+    uint cols;
+    uint batch;
+} pc;
+
+shared vec4 sW[64][8]; // [row][k/4]
+shared vec4 sX[32][8]; // [k][tok/4]
+
+uint read_u8(uint bo) {
+    return (w_u32[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u32_unaligned(uint bo) {
+    return read_u8(bo) | (read_u8(bo + 1u) << 8u) | (read_u8(bo + 2u) << 16u) | (read_u8(bo + 3u) << 24u);
+}
+
+float read_f16(uint bo) {
+    return unpackHalf2x16(read_u8(bo) | (read_u8(bo + 1u) << 8u)).x;
+}
+
+const uint KMASK1 = 0x03030303u;
+const uint KMASK2 = 0x0f0f0f0fu;
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint lin = ty * 8u + tx;
+
+    uint r_base = gl_WorkGroupID.x * 64u;
+    uint t_base = gl_WorkGroupID.y * 32u;
+
+    vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
+    vec4 c4 = vec4(0.0), c5 = vec4(0.0), c6 = vec4(0.0), c7 = vec4(0.0);
+    uint n_blocks = pc.cols >> 8u;
+    uint sr0 = ty * 8u;
+    uint gt0 = t_base + tx * 4u;
+    uint k_base = ty * 4u;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 32u) {
+        uint gr = r_base + lin;
+        if (gr < pc.rows) {
+            uint blk = k0 >> 8u;
+            uint sub = (k0 >> 5u) & 7u;
+            uint n = sub >> 2u;
+            uint j = sub & 3u;
+            uint shift = j * 2u;
+            uint mask = 1u << sub;
+            uint bo = pc.w_byte_off + (gr * n_blocks + blk) * 110u;
+            uint hm_bo = bo;
+            uint q_base = bo + 32u + n * 32u;
+            uint sc_bo = bo + 96u;
+            float d_all = read_f16(bo + 108u);
+
+            uint sc0 = read_u32_unaligned(sc_bo);
+            uint sc1 = read_u32_unaligned(sc_bo + 4u);
+            uint tmp = read_u32_unaligned(sc_bo + 8u);
+            uint aux0 = (sc0 & KMASK2) | ((tmp & KMASK1) << 4u);
+            uint aux1 = (sc1 & KMASK2) | (((tmp >> 2u) & KMASK1) << 4u);
+            uint aux2 = ((sc0 >> 4u) & KMASK2) | (((tmp >> 4u) & KMASK1) << 4u);
+            uint aux3 = ((sc1 >> 4u) & KMASK2) | (((tmp >> 6u) & KMASK1) << 4u);
+
+            uint is0 = sub * 2u;
+            uint is1 = is0 + 1u;
+            uint w0 = (is0 < 4u) ? aux0 : ((is0 < 8u) ? aux1 : ((is0 < 12u) ? aux2 : aux3));
+            uint w1 = (is1 < 4u) ? aux0 : ((is1 < 8u) ? aux1 : ((is1 < 12u) ? aux2 : aux3));
+            float dl1 = d_all * float(int((w0 >> ((is0 & 3u) * 8u)) & 0xFFu) - 32);
+            float dl2 = d_all * float(int((w1 >> ((is1 & 3u) * 8u)) & 0xFFu) - 32);
+
+            for (uint w = 0u; w < 4u; ++w) {
+                uint l = w * 4u;
+                vec4 qv = vec4(
+                    float(int((read_u8(q_base + l)      >> shift) & 3u) - (((read_u8(hm_bo + l)      & mask) != 0u) ? 0 : 4)),
+                    float(int((read_u8(q_base + l + 1u) >> shift) & 3u) - (((read_u8(hm_bo + l + 1u) & mask) != 0u) ? 0 : 4)),
+                    float(int((read_u8(q_base + l + 2u) >> shift) & 3u) - (((read_u8(hm_bo + l + 2u) & mask) != 0u) ? 0 : 4)),
+                    float(int((read_u8(q_base + l + 3u) >> shift) & 3u) - (((read_u8(hm_bo + l + 3u) & mask) != 0u) ? 0 : 4))
+                );
+                sW[lin][w] = dl1 * qv;
+            }
+            for (uint w = 0u; w < 4u; ++w) {
+                uint l = 16u + w * 4u;
+                vec4 qv = vec4(
+                    float(int((read_u8(q_base + l)      >> shift) & 3u) - (((read_u8(hm_bo + l)      & mask) != 0u) ? 0 : 4)),
+                    float(int((read_u8(q_base + l + 1u) >> shift) & 3u) - (((read_u8(hm_bo + l + 1u) & mask) != 0u) ? 0 : 4)),
+                    float(int((read_u8(q_base + l + 2u) >> shift) & 3u) - (((read_u8(hm_bo + l + 2u) & mask) != 0u) ? 0 : 4)),
+                    float(int((read_u8(q_base + l + 3u) >> shift) & 3u) - (((read_u8(hm_bo + l + 3u) & mask) != 0u) ? 0 : 4))
+                );
+                sW[lin][w + 4u] = dl2 * qv;
+            }
+        } else {
+            for (uint w = 0u; w < 8u; ++w) sW[lin][w] = vec4(0.0);
+        }
+
+        if (gt0 + 3u < pc.batch) {
+            uint xb0 = pc.x_off + gt0 * pc.cols + k0 + k_base;
+            uint xb1 = xb0 + pc.cols;
+            uint xb2 = xb1 + pc.cols;
+            uint xb3 = xb2 + pc.cols;
+            sX[k_base][tx]      = vec4(x_data[xb0],      x_data[xb1],      x_data[xb2],      x_data[xb3]);
+            sX[k_base + 1u][tx] = vec4(x_data[xb0 + 1u], x_data[xb1 + 1u], x_data[xb2 + 1u], x_data[xb3 + 1u]);
+            sX[k_base + 2u][tx] = vec4(x_data[xb0 + 2u], x_data[xb1 + 2u], x_data[xb2 + 2u], x_data[xb3 + 2u]);
+            sX[k_base + 3u][tx] = vec4(x_data[xb0 + 3u], x_data[xb1 + 3u], x_data[xb2 + 3u], x_data[xb3 + 3u]);
+        } else {
+            for (uint j = 0u; j < 4u; ++j) {
+                uint kk = k_base + j;
+                float v0 = (gt0 < pc.batch)      ? x_data[pc.x_off + gt0 * pc.cols + k0 + kk] : 0.0;
+                float v1 = (gt0 + 1u < pc.batch) ? x_data[pc.x_off + (gt0 + 1u) * pc.cols + k0 + kk] : 0.0;
+                float v2 = (gt0 + 2u < pc.batch) ? x_data[pc.x_off + (gt0 + 2u) * pc.cols + k0 + kk] : 0.0;
+                float v3 = (gt0 + 3u < pc.batch) ? x_data[pc.x_off + (gt0 + 3u) * pc.cols + k0 + kk] : 0.0;
+                sX[kk][tx] = vec4(v0, v1, v2, v3);
+            }
+        }
+
+        barrier();
+
+        for (uint k4 = 0u; k4 < 8u; ++k4) {
+            uint k = k4 << 2u;
+            vec4 x0 = sX[k][tx];
+            vec4 x1 = sX[k + 1u][tx];
+            vec4 x2 = sX[k + 2u][tx];
+            vec4 x3 = sX[k + 3u][tx];
+
+            vec4 w0 = sW[sr0][k4];
+            vec4 w1 = sW[sr0 + 1u][k4];
+            vec4 w2 = sW[sr0 + 2u][k4];
+            vec4 w3 = sW[sr0 + 3u][k4];
+            vec4 w4 = sW[sr0 + 4u][k4];
+            vec4 w5 = sW[sr0 + 5u][k4];
+            vec4 w6 = sW[sr0 + 6u][k4];
+            vec4 w7 = sW[sr0 + 7u][k4];
+
+            c0 = fma(vec4(w0.x), x0, fma(vec4(w0.y), x1, fma(vec4(w0.z), x2, fma(vec4(w0.w), x3, c0))));
+            c1 = fma(vec4(w1.x), x0, fma(vec4(w1.y), x1, fma(vec4(w1.z), x2, fma(vec4(w1.w), x3, c1))));
+            c2 = fma(vec4(w2.x), x0, fma(vec4(w2.y), x1, fma(vec4(w2.z), x2, fma(vec4(w2.w), x3, c2))));
+            c3 = fma(vec4(w3.x), x0, fma(vec4(w3.y), x1, fma(vec4(w3.z), x2, fma(vec4(w3.w), x3, c3))));
+            c4 = fma(vec4(w4.x), x0, fma(vec4(w4.y), x1, fma(vec4(w4.z), x2, fma(vec4(w4.w), x3, c4))));
+            c5 = fma(vec4(w5.x), x0, fma(vec4(w5.y), x1, fma(vec4(w5.z), x2, fma(vec4(w5.w), x3, c5))));
+            c6 = fma(vec4(w6.x), x0, fma(vec4(w6.y), x1, fma(vec4(w6.z), x2, fma(vec4(w6.w), x3, c6))));
+            c7 = fma(vec4(w7.x), x0, fma(vec4(w7.y), x1, fma(vec4(w7.z), x2, fma(vec4(w7.w), x3, c7))));
+        }
+
+        barrier();
+    }
+
+    uint gr0 = r_base + sr0;
+    for (uint ti = 0u; ti < 4u; ++ti) {
+        uint gt = gt0 + ti;
+        if (gt < pc.batch) {
+            uint ob = pc.out_off + gt * pc.rows + gr0;
+            if (gr0 < pc.rows)      out_data[ob]      = c0[ti];
+            if (gr0 + 1u < pc.rows) out_data[ob + 1u] = c1[ti];
+            if (gr0 + 2u < pc.rows) out_data[ob + 2u] = c2[ti];
+            if (gr0 + 3u < pc.rows) out_data[ob + 3u] = c3[ti];
+            if (gr0 + 4u < pc.rows) out_data[ob + 4u] = c4[ti];
+            if (gr0 + 5u < pc.rows) out_data[ob + 5u] = c5[ti];
+            if (gr0 + 6u < pc.rows) out_data[ob + 6u] = c6[ti];
+            if (gr0 + 7u < pc.rows) out_data[ob + 7u] = c7[ti];
+        }
+    }
+}

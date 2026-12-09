@@ -1,0 +1,273 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen4Exp QSA Sparse Attention Indexer & Sparse Q8_0 GQA Attention:
+//   stage 0: copy k_raw into ring cache (mod 2048) -> grid = (batch, 1, 1), local = 128
+//   stage 1: pool kpool raw keys -> RMSNorm -> NeoX RoPE -> grid = (n_new_blocks, 1, 1), local = 128
+//   stage 2: score all visible pooled blocks & select top-n_top -> grid = (batch, 1, 1), local = 128
+//   stage 3: sparse Q8_0 GQA FlashAttention over selected blocks + tail -> grid = (ceil(n_heads*batch/jobs_per_wg), 1, 1), local = 128
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Buf0 { float b0[]; };          // k_raw (s0), k_raw_cache (s1), q_idx (s2), q (s3)
+layout(set = 0, binding = 1) buffer Buf1 { float b1[]; };          // k_raw_cache (s0), k_pooled (s1,s2), k_q8_u32 (s3 bitcast)
+layout(set = 0, binding = 2) buffer Buf2 { float b2[]; };          // k_norm (s1), score_scratch (s2), k_scale (s3)
+layout(set = 0, binding = 3) buffer Buf3 { int b3_i32[]; };        // sel_blocks (s2), v_q8_u32 (s3)
+layout(set = 0, binding = 4) readonly buffer Buf4 { float b4[]; }; // v_scale (s3)
+layout(set = 0, binding = 5) readonly buffer Buf5 { int b5_i32[]; }; // sel_blocks (s3)
+layout(set = 0, binding = 6) readonly buffer Buf6 { float b6[]; }; // q_gate (s3)
+layout(set = 0, binding = 7) writeonly buffer Buf7 { float b7[]; }; // out (s3)
+
+layout(push_constant) uniform PC {
+    uint off0;
+    uint off1;
+    uint off2;
+    uint off3;
+    uint off4;
+    uint off5;
+    uint off6;
+    uint off7;
+    uint p0;       // idx_dim (s0,s1,s2) | n_heads (s3)
+    uint p1;       // start_pos (s0,s2,s3) | first_pool (s1)
+    uint p2;       // kpool (s1,s2,s3)
+    uint p3;       // rot_dim (s1) | idx_n_heads (s2) | n_kv_heads (s3)
+    uint p4;       // max_top_blocks (s2,s3)
+    uint p5;       // max_pools (s2) | head_dim (s3)
+    uint p6;       // batch (s3)
+    uint p7;       // has_gate (s3)
+    float f0;      // freq_base (s1)
+    float f1;      // eps (s1)
+    uint stage;
+} pc;
+
+shared float s_v[128];
+shared float s_red[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.stage == 0u) {
+        // Copy k_raw[t, 0..idx_dim] into k_raw_cache[(start_pos + t) & 2047, 0..idx_dim]
+        uint t = gl_WorkGroupID.x;
+        uint idx_dim = pc.p0;
+        if (tid >= idx_dim) return;
+        uint dst_slot = (pc.p1 + t) & 2047u;
+        b1[pc.off1 + dst_slot * idx_dim + tid] = b0[pc.off0 + t * idx_dim + tid];
+        return;
+    }
+
+    if (pc.stage == 1u) {
+        // Pool kpool frames -> RMSNorm -> NeoX RoPE -> k_pooled_cache[p]
+        uint p = pc.p1 + gl_WorkGroupID.x;
+        uint idx_dim = pc.p0;
+        uint kpool = pc.p2;
+        uint rot_dim = pc.p3;
+        float v = 0.0;
+        if (tid < idx_dim) {
+            uint tok0 = p * kpool;
+            float sum = 0.0;
+            for (uint i = 0u; i < kpool; ++i) {
+                sum += b0[pc.off0 + ((tok0 + i) & 2047u) * idx_dim + tid];
+            }
+            v = sum / float(kpool);
+        }
+        float ss = subgroupAdd((tid < idx_dim) ? (v * v) : 0.0);
+        if (subgroupElect()) s_red[gl_SubgroupID] = ss;
+        barrier();
+        if (tid == 0u) {
+            float s = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) s += s_red[g];
+            s_red[0] = inversesqrt(s / float(idx_dim) + pc.f1);
+        }
+        barrier();
+        if (tid < idx_dim) {
+            s_v[tid] = v * s_red[0] * b2[pc.off2 + tid];
+        }
+        barrier();
+        if (tid < idx_dim) {
+            uint half_r = rot_dim >> 1u;
+            float out_v = s_v[tid];
+            if (tid < rot_dim) {
+                uint i = (tid < half_r) ? tid : (tid - half_r);
+                float freq = pow(pc.f0, -float(2u * i) / float(rot_dim));
+                float angle = float(p * kpool) * freq;
+                float s = sin(angle), c = cos(angle);
+                float x0 = s_v[i];
+                float x1 = s_v[i + half_r];
+                out_v = (tid < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+            }
+            b1[pc.off1 + p * idx_dim + tid] = out_v;
+        }
+        return;
+    }
+
+    if (pc.stage == 2u) {
+        // Score all visible pooled blocks & select top-n_top
+        uint t = gl_WorkGroupID.x;
+        uint idx_dim = pc.p0;
+        uint pos_t = pc.p1 + t;
+        uint kpool = pc.p2;
+        uint idx_n_heads = pc.p3;
+        uint max_top_blocks = pc.p4;
+        uint max_pools = pc.p5;
+        uint n_vis = (pos_t + 1u) / kpool;
+        uint n_top = min(n_vis, max_top_blocks);
+        float inv_sqrt = inversesqrt(float(idx_dim));
+
+        uint qt = pc.off0 + t * idx_n_heads * idx_dim;
+        uint sc_row = pc.off2 + t * max_pools;
+        uint out_row = pc.off3 + t * max_top_blocks;
+
+        for (uint p = tid; p < n_vis; p += 128u) {
+            uint kp = pc.off1 + p * idx_dim;
+            float sc = 0.0;
+            for (uint h = 0u; h < idx_n_heads; ++h) {
+                uint qh = qt + h * idx_dim;
+                float d = 0.0;
+                for (uint i = 0u; i < idx_dim; ++i) {
+                    d = fma(b0[qh + i], b1[kp + i], d);
+                }
+                sc += max(0.0, d);
+            }
+            b2[sc_row + p] = sc * inv_sqrt;
+        }
+        barrier();
+
+        if (n_vis <= max_top_blocks) {
+            for (uint i = tid; i < n_vis; i += 128u) b3_i32[out_row + i] = int(i);
+            return;
+        }
+        if (tid == 0u) {
+            for (uint s = 0u; s < n_top; ++s) {
+                float best_v = -1e30;
+                uint best_i = 0u;
+                for (uint p = 0u; p < n_vis; ++p) {
+                    float v = b2[sc_row + p];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_i = p;
+                    }
+                }
+                b2[sc_row + best_i] = -1e30;
+                b3_i32[out_row + s] = int(best_i);
+            }
+        }
+        return;
+    }
+
+    // Stage 3: Sparse Q8_0 GQA FlashAttention over selected blocks + tail (register-only subgroup kernel)
+    uint job = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint n_heads = pc.p0;
+    uint batch = pc.p6;
+    if (job >= n_heads * batch) return;
+
+    uint t = job / n_heads;
+    uint h = job - t * n_heads;
+    uint n_kv_heads = pc.p3;
+    uint head_dim = pc.p5;
+    uint kpool = pc.p2;
+    uint max_top_blocks = pc.p4;
+    uint kv_h = h / (n_heads / n_kv_heads);
+    uint pos_t = pc.p1 + t;
+    uint n_vis = (pos_t + 1u) / kpool;
+    uint n_top = min(n_vis, max_top_blocks);
+    uint tail_start = n_vis * kpool;
+    uint tail_len = (pos_t + 1u) - tail_start;
+    uint total_sel = n_top * kpool + tail_len;
+    float scale = inversesqrt(float(head_dim));
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint q_base = pc.off0 + (t * n_heads + h) * head_dim;
+    uint kv_u32_stride = (n_kv_heads * head_dim) >> 2u;
+    uint hd_u32 = head_dim >> 2u;
+    uint sel_row = pc.off5 + t * max_top_blocks;
+
+    vec4 q_reg[16];
+    vec4 o_reg[16];
+    uint n_iters = (hd_u32 + sg_size - 1u) / sg_size;
+    for (uint it = 0u; it < n_iters; ++it) {
+        uint p = lane + it * sg_size;
+        if (p < hd_u32) {
+            uint qi = q_base + (p << 2u);
+            q_reg[it] = vec4(b0[qi], b0[qi + 1u], b0[qi + 2u], b0[qi + 3u]);
+        } else {
+            q_reg[it] = vec4(0.0);
+        }
+        o_reg[it] = vec4(0.0);
+    }
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+    for (uint j = 0u; j < total_sel; ++j) {
+        uint kv_pos;
+        if (j < n_top * kpool) {
+            uint blk = uint(b5_i32[sel_row + (j / kpool)]);
+            kv_pos = blk * kpool + (j % kpool);
+        } else {
+            kv_pos = tail_start + (j - n_top * kpool);
+        }
+        uint ks_idx = kv_pos * n_kv_heads + kv_h;
+        float ks = b2[pc.off2 + ks_idx];
+        float vs = b4[pc.off4 + ks_idx];
+        uint kv_base = kv_pos * kv_u32_stride + kv_h * hd_u32;
+
+        float dot_v = 0.0;
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint p = lane + it * sg_size;
+            if (p < hd_u32) {
+                uint pk = floatBitsToUint(b1[pc.off1 + kv_base + p]);
+                vec4 kv = vec4(
+                    float(bitfieldExtract(int(pk), 0, 8)),
+                    float(bitfieldExtract(int(pk), 8, 8)),
+                    float(bitfieldExtract(int(pk), 16, 8)),
+                    float(bitfieldExtract(int(pk), 24, 8))
+                );
+                dot_v += dot(q_reg[it], kv);
+            }
+        }
+        float score = subgroupAdd(dot_v) * ks * scale;
+
+        float m_new = max(m_max, score);
+        float alpha = exp(m_max - m_new);
+        float p_w = exp(score - m_new);
+        float pv_scale = p_w * vs;
+        l_sum = l_sum * alpha + p_w;
+        m_max = m_new;
+
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint p = lane + it * sg_size;
+            if (p < hd_u32) {
+                uint pv = uint(b3_i32[pc.off3 + kv_base + p]);
+                vec4 vv = vec4(
+                    float(bitfieldExtract(int(pv), 0, 8)),
+                    float(bitfieldExtract(int(pv), 8, 8)),
+                    float(bitfieldExtract(int(pv), 16, 8)),
+                    float(bitfieldExtract(int(pv), 24, 8))
+                );
+                o_reg[it] = fma(vec4(pv_scale), vv, o_reg[it] * alpha);
+            }
+        }
+    }
+
+    float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+    uint o_base = pc.off7 + (t * n_heads + h) * head_dim;
+    uint g_base = pc.off6 + (t * n_heads + h) * head_dim;
+    for (uint it = 0u; it < n_iters; ++it) {
+        uint p = lane + it * sg_size;
+        if (p < hd_u32) {
+            vec4 ov = o_reg[it] * inv_l;
+            uint oi = o_base + (p << 2u);
+            if (pc.p7 != 0u) {
+                uint gi = g_base + (p << 2u);
+                ov.x /= (1.0 + exp(-b6[gi]));
+                ov.y /= (1.0 + exp(-b6[gi + 1u]));
+                ov.z /= (1.0 + exp(-b6[gi + 2u]));
+                ov.w /= (1.0 + exp(-b6[gi + 3u]));
+            }
+            b7[oi]      = ov.x;
+            b7[oi + 1u] = ov.y;
+            b7[oi + 2u] = ov.z;
+            b7[oi + 3u] = ov.w;
+        }
+    }
+}

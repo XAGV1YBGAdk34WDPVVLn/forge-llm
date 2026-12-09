@@ -14,7 +14,7 @@ NulKast-LLM is a **from-scratch, production-grade Rust inference engine and mode
 | :--- | :--- | :--- |
 | **CPU (Zero-Config Default)** | x86_64 (`AVX2`, `FMA`, `F16C`) & ARM64 scalar fallback | Runtime ISA dispatch, cache-blocked 4-wide batched GEMM prefill, dedicated P-core-sized Rayon pool (`NULKAST_THREADS`) |
 | **GPU (NVIDIA CUDA)** | Ampere / Ada / Hopper / Blackwell (`sm_80` – `sm_120+`) | Runtime `libcuda.so.1` driver loader + embedded forward-compatible PTX, 100% GPU-resident VRAM forward pass, WMMA FP16 Tensor Core prefill GEMM (`128`-token tiles), YaRN RoPE + Mistral-3 dynamic Q scaling, coalesced column-major DeltaNet SSM |
-| **GPU (Portable / Vulkan)** | Cross-vendor via `/dev/dri` (`libvulkan.so.1`) | Full GPU-resident Vulkan 1.2 SPIR-V backend (`nk-backend-vulkan`, 23 compute shaders, `F32`/`F16`/`Q4_0`/`Q5_0`/`Q8_0`/`Q3_K`–`Q6_K`) |
+| **GPU (Portable / Vulkan)** | Cross-vendor via `/dev/dri` (`libvulkan.so.1`) | Full GPU-resident Vulkan 1.2 SPIR-V backend (`nk-backend-vulkan`, 30 compute shaders, `F32`/`F16`/`BF16`/`Q4_0`–`Q6_K`, Hybrid Tier-0/Tier-1, `qwen4exp` MoE/HC/PLE/QSA) |
 | **Runtime** | Docker + Docker Compose v2 | Zero host Rust/CUDA toolchain installation; models stored in persistent Docker volume `/data/models` |
 
 ---
@@ -66,7 +66,7 @@ flowchart TD
 | `nk-backend` | Hardware abstraction layer: `ComputeBackend` trait + optional `GpuBackend` GPU-resident extension trait | `ComputeBackend`, `GpuBackend`, `DeviceBuf`, `RopeParams` |
 | `nk-backend-cpu` | Runtime-dispatched SIMD kernels (`AVX2+FMA+F16C`, scalar fallback) + 4-wide batched GEMM prefill + Rayon work-stealing | `CpuBackend` |
 | `nk-backend-cuda` | Zero-bloat `libcuda.so.1` driver loader + embedded `compute_80` PTX with automatic PTX version fallback (`sm_80`–`sm_120+`), CUDA Graphs, WMMA FP16 Tensor Core prefill + FlashAttention-2, `cp.async` Split-K GEMM, `dp4a` `Q4_K`/`Q6_K` decode, Split-K FlashDecoding, Hadamard-`Q8_0` KV cache, SnapKV KV compaction, dual-stream Ping-Pong DMA, and coalesced DeltaNet SSM kernels | `CudaBackend`, `CudaProbe` |
-| `nk-backend-vulkan` | Zero-bloat dynamic `libvulkan.so.1` runtime, 23 embedded SPIR-V 1.2 compute shaders, full `GpuBackend` | `VulkanBackend`, `VulkanProbe` |
+| `nk-backend-vulkan` | Zero-bloat dynamic `libvulkan.so.1` runtime, 30 embedded SPIR-V 1.2 compute shaders (incl. `qwen4exp`), full `GpuBackend` | `VulkanBackend`, `VulkanProbe` |
 | `nk-model` | Modular Transformer, Hybrid SSM, and MoE runtime (Llama 2/3, Mistral 3 / Devstral, Qwen2/2.5, Qwen3, Qwen3.5 Gated DeltaNet, Qwen4/Qwen3.5-35B-A3B hybrid GPU+AVX-VNNI MoE in `qwen4_runtime.rs`, Gemma, Phi-3), NkStream GPU runtime (`gpu_runtime.rs`), owned VRAM weights, `turn_checkpoint` prefix KV reuse, Attention-Sink + SnapKV KV compaction, O(N) Top-K/Top-P Sampler | `ModelConfig`, `TransformerModel`, `ModelSessionCache`, `Sampler` |
 | `nk-hub` | Async resumable model puller: Ollama OCI Registry (`registry.ollama.ai`) + Hugging Face Hub API + SQLite WAL catalog + SHA256 content-addressed blob store + model deletion | `ModelHub`, `PullProgress`, `ModelRecord` |
 | `nk-server` | Axum HTTP/SSE server on `:8205`: OpenAI `/v1/*`, Ollama `/api/*`, `/api/diagnostics`, `/api/hardware`, `/api/bench`, `/api/discover`, `/api/jobs`, `/api/delete` (with instant VRAM unload), zero-CDN Web UI | `ServerConfig`, `AppState` |

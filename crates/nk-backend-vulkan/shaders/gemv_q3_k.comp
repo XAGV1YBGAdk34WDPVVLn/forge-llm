@@ -21,17 +21,29 @@ uint read_u8(uint bo) {
 }
 
 uint read_u32_unaligned(uint bo) {
-    return read_u8(bo) | (read_u8(bo + 1u) << 8u) | (read_u8(bo + 2u) << 16u) | (read_u8(bo + 3u) << 24u);
+    uint idx = bo >> 2u;
+    uint sh = (bo & 3u) * 8u;
+    if (sh == 0u) return w_u32[idx];
+    return (w_u32[idx] >> sh) | (w_u32[idx + 1u] << (32u - sh));
 }
 
 float read_f16(uint bo) {
-    uint b0 = read_u8(bo);
-    uint b1 = read_u8(bo + 1u);
-    return unpackHalf2x16(b0 | (b1 << 8u)).x;
+    return unpackHalf2x16(read_u8(bo) | (read_u8(bo + 1u) << 8u)).x;
 }
 
 const uint KMASK1 = 0x03030303u;
 const uint KMASK2 = 0x0f0f0f0fu;
+
+// Vectorized 4-element Q3_K dot helper for batch==1 decode (1 u32 qs + 1 u32 hm -> 4 weights!)
+float dot4_q3(uint qw, uint hmw, uint shift, uint mask, uint xi) {
+    vec4 qv = vec4(
+        float(int((qw >> shift) & 3u)         - (((hmw & mask) != 0u) ? 0 : 4)),
+        float(int((qw >> (8u + shift)) & 3u)  - ((((hmw >> 8u) & mask) != 0u) ? 0 : 4)),
+        float(int((qw >> (16u + shift)) & 3u) - ((((hmw >> 16u) & mask) != 0u) ? 0 : 4)),
+        float(int((qw >> (24u + shift)) & 3u) - ((((hmw >> 24u) & mask) != 0u) ? 0 : 4))
+    );
+    return dot(qv, vec4(x_data[xi], x_data[xi + 1u], x_data[xi + 2u], x_data[xi + 3u]));
+}
 
 void main() {
     uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
@@ -42,9 +54,79 @@ void main() {
 
     uint lane = gl_SubgroupInvocationID;
     uint sg_size = gl_SubgroupSize;
-    uint n_blocks = pc.cols / 256u;
+    uint n_blocks = pc.cols >> 8u;
     uint row_bytes = pc.w_byte_off + row * n_blocks * 110u;
     uint x0 = pc.x_off + t0 * pc.cols;
+
+    if (nt == 1u) {
+        float a0 = 0.0;
+        for (uint b = lane; b < n_blocks; b += sg_size) {
+            uint bo = row_bytes + b * 110u;
+            float d_all = read_f16(bo + 108u);
+            uint sc0 = read_u32_unaligned(bo + 96u);
+            uint sc1 = read_u32_unaligned(bo + 100u);
+            uint tmp = read_u32_unaligned(bo + 104u);
+            uint aux0 = (sc0 & KMASK2) | ((tmp & KMASK1) << 4u);
+            uint aux1 = (sc1 & KMASK2) | (((tmp >> 2u) & KMASK1) << 4u);
+            uint aux2 = ((sc0 >> 4u) & KMASK2) | (((tmp >> 4u) & KMASK1) << 4u);
+            uint aux3 = ((sc1 >> 4u) & KMASK2) | (((tmp >> 6u) & KMASK1) << 4u);
+
+            // Load hmask (32 bytes = 8 u32) once per block
+            uint hm0 = read_u32_unaligned(bo);
+            uint hm1 = read_u32_unaligned(bo + 4u);
+            uint hm2 = read_u32_unaligned(bo + 8u);
+            uint hm3 = read_u32_unaligned(bo + 12u);
+            uint hm4 = read_u32_unaligned(bo + 16u);
+            uint hm5 = read_u32_unaligned(bo + 20u);
+            uint hm6 = read_u32_unaligned(bo + 24u);
+            uint hm7 = read_u32_unaligned(bo + 28u);
+
+            uint xb = x0 + (b << 8u);
+            float bsum = 0.0;
+            uint mask = 1u;
+            uint is = 0u;
+            for (uint n = 0u; n < 2u; ++n) {
+                uint qb = bo + 32u + n * 32u;
+                uint q0 = read_u32_unaligned(qb);
+                uint q1 = read_u32_unaligned(qb + 4u);
+                uint q2 = read_u32_unaligned(qb + 8u);
+                uint q3 = read_u32_unaligned(qb + 12u);
+                uint q4 = read_u32_unaligned(qb + 16u);
+                uint q5 = read_u32_unaligned(qb + 20u);
+                uint q6 = read_u32_unaligned(qb + 24u);
+                uint q7 = read_u32_unaligned(qb + 28u);
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint shift = j * 2u;
+                    uint sw0 = (is < 4u) ? aux0 : ((is < 8u) ? aux1 : ((is < 12u) ? aux2 : aux3));
+                    float s1 = float(int((sw0 >> ((is & 3u) * 8u)) & 0xFFu) - 32);
+                    uint xi1 = xb + (is << 4u);
+                    float d1 = dot4_q3(q0, hm0, shift, mask, xi1)
+                             + dot4_q3(q1, hm1, shift, mask, xi1 + 4u)
+                             + dot4_q3(q2, hm2, shift, mask, xi1 + 8u)
+                             + dot4_q3(q3, hm3, shift, mask, xi1 + 12u);
+                    bsum = fma(s1, d1, bsum);
+                    is += 1u;
+
+                    uint sw1 = (is < 4u) ? aux0 : ((is < 8u) ? aux1 : ((is < 12u) ? aux2 : aux3));
+                    float s2 = float(int((sw1 >> ((is & 3u) * 8u)) & 0xFFu) - 32);
+                    uint xi2 = xb + (is << 4u);
+                    float d2 = dot4_q3(q4, hm4, shift, mask, xi2)
+                             + dot4_q3(q5, hm5, shift, mask, xi2 + 4u)
+                             + dot4_q3(q6, hm6, shift, mask, xi2 + 8u)
+                             + dot4_q3(q7, hm7, shift, mask, xi2 + 12u);
+                    bsum = fma(s2, d2, bsum);
+                    is += 1u;
+                    mask <<= 1u;
+                }
+            }
+            a0 = fma(d_all, bsum, a0);
+        }
+        a0 = subgroupAdd(a0);
+        if (subgroupElect()) {
+            out_data[pc.out_off + t0 * pc.rows + row] = a0;
+        }
+        return;
+    }
 
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
     for (uint b = lane; b < n_blocks; b += sg_size) {
@@ -57,13 +139,12 @@ void main() {
         uint sc0 = read_u32_unaligned(sc_bo);
         uint sc1 = read_u32_unaligned(sc_bo + 4u);
         uint tmp = read_u32_unaligned(sc_bo + 8u);
-        uint aux[4];
-        aux[0] = (sc0 & KMASK2) | ((tmp & KMASK1) << 4u);
-        aux[1] = (sc1 & KMASK2) | (((tmp >> 2u) & KMASK1) << 4u);
-        aux[2] = ((sc0 >> 4u) & KMASK2) | (((tmp >> 4u) & KMASK1) << 4u);
-        aux[3] = ((sc1 >> 4u) & KMASK2) | (((tmp >> 6u) & KMASK1) << 4u);
+        uint aux0 = (sc0 & KMASK2) | ((tmp & KMASK1) << 4u);
+        uint aux1 = (sc1 & KMASK2) | (((tmp >> 2u) & KMASK1) << 4u);
+        uint aux2 = ((sc0 >> 4u) & KMASK2) | (((tmp >> 4u) & KMASK1) << 4u);
+        uint aux3 = ((sc1 >> 4u) & KMASK2) | (((tmp >> 6u) & KMASK1) << 4u);
 
-        uint xb = b * 256u;
+        uint xb = b << 8u;
         uint is = 0u;
         uint mask = 1u;
         uint out_off = 0u;
@@ -71,8 +152,8 @@ void main() {
             uint q_base = qs_bo + n * 32u;
             for (uint j = 0u; j < 4u; ++j) {
                 uint shift = j * 2u;
-                int s1 = int((aux[is >> 2u] >> ((is & 3u) * 8u)) & 0xFFu) - 32;
-                float dl1 = d_all * float(s1);
+                uint sw0 = (is < 4u) ? aux0 : ((is < 8u) ? aux1 : ((is < 12u) ? aux2 : aux3));
+                float dl1 = d_all * float(int((sw0 >> ((is & 3u) * 8u)) & 0xFFu) - 32);
                 is += 1u;
                 for (uint l = 0u; l < 16u; ++l) {
                     int q3 = int((read_u8(q_base + l) >> shift) & 3u) - (((read_u8(hm_bo + l) & mask) != 0u) ? 0 : 4);
@@ -85,8 +166,8 @@ void main() {
                 }
                 out_off += 16u;
 
-                int s2 = int((aux[is >> 2u] >> ((is & 3u) * 8u)) & 0xFFu) - 32;
-                float dl2 = d_all * float(s2);
+                uint sw1 = (is < 4u) ? aux0 : ((is < 8u) ? aux1 : ((is < 12u) ? aux2 : aux3));
+                float dl2 = d_all * float(int((sw1 >> ((is & 3u) * 8u)) & 0xFFu) - 32);
                 is += 1u;
                 for (uint l = 0u; l < 16u; ++l) {
                     int q3 = int((read_u8(q_base + l + 16u) >> shift) & 3u) - (((read_u8(hm_bo + l + 16u) & mask) != 0u) ? 0 : 4);

@@ -1,0 +1,70 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint x_off;
+    uint out_off;
+    uint rows;
+    uint cols;
+    uint batch;
+} pc;
+
+float read_bf16(uint byte_off) {
+    uint u = w_u32[byte_off >> 2u];
+    uint h = ((byte_off & 2u) != 0u) ? (u >> 16u) : (u & 0xFFFFu);
+    return uintBitsToFloat(h << 16u);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.rows) return;
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= pc.batch) return;
+    uint nt = min(4u, pc.batch - t0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint row_bytes = pc.w_byte_off + row * pc.cols * 2u;
+    uint x0 = pc.x_off + t0 * pc.cols;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    if ((row_bytes & 3u) == 0u && (pc.cols & 1u) == 0u) {
+        uint base_u = row_bytes >> 2u;
+        uint n_pairs = pc.cols >> 1u;
+        for (uint p = lane; p < n_pairs; p += sg_size) {
+            uint u = w_u32[base_u + p];
+            vec2 wv = vec2(uintBitsToFloat((u & 0xFFFFu) << 16u), uintBitsToFloat(u & 0xFFFF0000u));
+            uint c = p << 1u;
+            a0 += dot(wv, vec2(x_data[x0 + c], x_data[x0 + c + 1u]));
+            if (nt > 1u) a1 += dot(wv, vec2(x_data[x0 + pc.cols + c], x_data[x0 + pc.cols + c + 1u]));
+            if (nt > 2u) a2 += dot(wv, vec2(x_data[x0 + 2u * pc.cols + c], x_data[x0 + 2u * pc.cols + c + 1u]));
+            if (nt > 3u) a3 += dot(wv, vec2(x_data[x0 + 3u * pc.cols + c], x_data[x0 + 3u * pc.cols + c + 1u]));
+        }
+    } else {
+        for (uint c = lane; c < pc.cols; c += sg_size) {
+            float w = read_bf16(row_bytes + c * 2u);
+            a0 = fma(w, x_data[x0 + c], a0);
+            if (nt > 1u) a1 = fma(w, x_data[x0 + pc.cols + c], a1);
+            if (nt > 2u) a2 = fma(w, x_data[x0 + 2u * pc.cols + c], a2);
+            if (nt > 3u) a3 = fma(w, x_data[x0 + 3u * pc.cols + c], a3);
+        }
+    }
+
+    a0 = subgroupAdd(a0);
+    a1 = subgroupAdd(a1);
+    a2 = subgroupAdd(a2);
+    a3 = subgroupAdd(a3);
+    if (subgroupElect()) {
+        out_data[pc.out_off + t0 * pc.rows + row] = a0;
+        if (nt > 1u) out_data[pc.out_off + (t0 + 1u) * pc.rows + row] = a1;
+        if (nt > 2u) out_data[pc.out_off + (t0 + 2u) * pc.rows + row] = a2;
+        if (nt > 3u) out_data[pc.out_off + (t0 + 3u) * pc.rows + row] = a3;
+    }
+}

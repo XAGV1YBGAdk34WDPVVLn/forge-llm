@@ -1,0 +1,107 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen4Exp Hyper-Connections multi-stage shader:
+//   stage 0: hc_grouped_rmsnorm (grid = (hc, batch, 1), local = 256)
+//   stage 1: hc_scale_silu_split (grid = (ceil(total_cols/256), batch, 1), local = 256)
+//   stage 2: hc_pre_gated (grid = (ceil(dim/256), batch, 1), local = 256)
+//   stage 3: hc_post_combine (grid = (ceil((hc*dim)/256), batch, 1), local = 256)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Buf0 { float b0[]; };
+layout(set = 0, binding = 1) buffer Buf1 { float b1[]; };
+layout(set = 0, binding = 2) buffer Buf2 { float b2[]; };
+
+layout(push_constant) uniform PC {
+    uint off0;
+    uint off1;
+    uint off2;
+    uint hc;
+    uint dim;
+    uint hc_lr;
+    uint has_inject;
+    float fparam; // eps (stage 0) or inv_hc (stage 1, 2)
+    uint stage;
+} pc;
+
+shared float s_red[32];
+
+float silu(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+float sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+
+    if (pc.stage == 0u) {
+        // b0 = x [batch, hc, dim], b1 = w [hc, dim], b2 = out [batch, hc, dim]
+        uint c = gl_WorkGroupID.x;
+        uint base = (t * pc.hc + c) * pc.dim;
+        uint w_base = pc.off1 + c * pc.dim;
+        float ss = 0.0;
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float v = b0[pc.off0 + base + i];
+            ss = fma(v, v, ss);
+        }
+        ss = subgroupAdd(ss);
+        if (subgroupElect()) s_red[gl_SubgroupID] = ss;
+        barrier();
+        if (tid == 0u) {
+            float s = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) s += s_red[g];
+            s_red[0] = inversesqrt(s / float(pc.dim) + pc.fparam);
+        }
+        barrier();
+        float inv_rms = s_red[0];
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            b2[pc.off2 + base + i] = b0[pc.off0 + base + i] * inv_rms * b1[w_base + i];
+        }
+        return;
+    }
+
+    if (pc.stage == 1u) {
+        // b0 = lo_inject [batch, total_cols], b1 = lo_out [batch, hc_lr], b2 = inject_out [batch, hc]
+        uint col = gl_WorkGroupID.x * 256u + tid;
+        uint total_cols = (pc.has_inject != 0u) ? (pc.hc_lr + pc.hc) : pc.hc_lr;
+        if (col >= total_cols) return;
+        float v = b0[pc.off0 + t * total_cols + col] * pc.fparam;
+        if (col < pc.hc_lr) {
+            b1[pc.off1 + t * pc.hc_lr + col] = silu(v);
+        } else if (pc.has_inject != 0u) {
+            b2[pc.off2 + t * pc.hc + (col - pc.hc_lr)] = v;
+        }
+        return;
+    }
+
+    if (pc.stage == 2u) {
+        // b0 = xn [batch, hc, dim], b1 = gate [batch, hc, dim], b2 = out [batch, dim]
+        uint d = gl_WorkGroupID.x * 256u + tid;
+        if (d >= pc.dim) return;
+        uint base = t * pc.hc * pc.dim + d;
+        float acc = 0.0;
+        for (uint c = 0u; c < pc.hc; ++c) {
+            uint idx = base + c * pc.dim;
+            acc = fma(b0[pc.off0 + idx], sigmoid(b1[pc.off1 + idx]), acc);
+        }
+        b2[pc.off2 + t * pc.dim + d] = acc * pc.fparam;
+        return;
+    }
+
+    if (pc.stage == 3u) {
+        // b0 = res_hc [batch, hc, dim] (in-place), b1 = block_out [batch, dim], b2 = inject [batch, hc]
+        uint idx_in_tok = gl_WorkGroupID.x * 256u + tid;
+        uint hc_dim = pc.hc * pc.dim;
+        if (idx_in_tok >= hc_dim) return;
+        uint c = idx_in_tok / pc.dim;
+        uint d = idx_in_tok - c * pc.dim;
+        float w = 2.0 * sigmoid(b2[pc.off2 + t * pc.hc + c]);
+        float b = b1[pc.off1 + t * pc.dim + d];
+        uint dst = pc.off0 + t * hc_dim + idx_in_tok;
+        b0[dst] = fma(b, w, b0[dst]);
+    }
+}
