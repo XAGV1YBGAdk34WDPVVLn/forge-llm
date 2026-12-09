@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+import readline
 import select
 import sys
 import threading
+from collections import deque
 
 from .config import C_DIM, C_RESET
 
@@ -26,16 +28,94 @@ def rl_prompt(prompt: str) -> str:
     return _ANSI_SGR_RE.sub(lambda m: f"\x01{m.group(0)}\x02", prompt)
 
 
-def read_multiline_input(prompt: str, input_fn=input) -> str:
-    """Read a user prompt with proper readline line-wrapping and multi-line support.
+class TypeaheadQueue:
+    """Thread-safe keystroke buffer & FIFO follow-up queue captured while the LLM is working."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._draft: list[str] = []
+        self._queued: deque[str] = deque()
+
+    def feed_char(self, ch: str) -> str | None:
+        """Process one decoded character. Returns the queued line if Enter submitted one."""
+        with self._lock:
+            if ch in ("\r", "\n"):
+                line = "".join(self._draft).strip()
+                self._draft.clear()
+                if line:
+                    self._queued.append(line)
+                    return line
+                return None
+            if ch in ("\x7f", "\x08"):  # Backspace
+                if self._draft:
+                    self._draft.pop()
+                return None
+            if ch == "\x15":  # Ctrl-U clears current draft
+                self._draft.clear()
+                return None
+            if ch.isprintable() or ch == "\t":
+                self._draft.append(" " if ch == "\t" else ch)
+            return None
+
+    def has_queued(self) -> bool:
+        with self._lock:
+            return bool(self._queued)
+
+    def queued_count(self) -> int:
+        with self._lock:
+            return len(self._queued)
+
+    def pop_queued(self) -> str | None:
+        with self._lock:
+            return self._queued.popleft() if self._queued else None
+
+    def take_draft(self) -> str:
+        with self._lock:
+            text = "".join(self._draft)
+            self._draft.clear()
+            return text
+
+    def peek_draft(self) -> str:
+        with self._lock:
+            return "".join(self._draft)
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._draft.clear()
+            self._queued.clear()
+
+    def status_suffix(self) -> str:
+        """Compact status badge appended to live working indicators."""
+        with self._lock:
+            parts: list[str] = []
+            if self._queued:
+                parts.append(f"queued:{len(self._queued)}")
+            if self._draft:
+                d = "".join(self._draft)
+                preview = d if len(d) <= 22 else ("…" + d[-21:])
+                parts.append(f'typing:"{preview}"')
+            return (" | " + " · ".join(parts)) if parts else ""
+
+
+def read_multiline_input(prompt: str, input_fn=input, prefill: str = "") -> str:
+    """Read a user prompt with proper readline line-wrapping, optional typeahead prefill, and multi-line support.
 
     Supports:
     - Natural terminal wrapping for long single prompts (via `rl_prompt` width markers)
+    - Typeahead pre-fill via `readline.set_startup_hook`
     - Trailing `\\` line continuation (`... ` prompt)
     - Triple-quoted `\"\"\"` multi-line blocks (type or paste multiple lines, end with `\"\"\"`)
     """
     cont_prompt = rl_prompt(f"{C_DIM}... {C_RESET}")
-    first = input_fn(rl_prompt(prompt))
+    if prefill and input_fn is input:
+        def _hook() -> None:
+            readline.insert_text(prefill)
+        readline.set_startup_hook(_hook)
+    try:
+        first = input_fn(rl_prompt(prompt))
+    finally:
+        if prefill and input_fn is input:
+            readline.set_startup_hook(None)
     stripped = first.strip()
 
     if stripped.startswith('"""'):
@@ -65,12 +145,13 @@ class TurnCancelled(Exception):
 
 
 class EscCancelMonitor:
-    """Watches TTY stdin for bare `Esc` presses during streaming/prefill without breaking Ctrl-C."""
+    """Watches TTY stdin for bare `Esc` (cancel) AND captures typeahead/queued input while working."""
 
-    def __init__(self, on_cancel=None) -> None:
+    def __init__(self, on_cancel=None, typeahead: TypeaheadQueue | None = None) -> None:
         self.cancelled = threading.Event()
         self._stop = threading.Event()
         self._on_cancel = on_cancel
+        self._typeahead = typeahead
         self._orig_attrs = None
         self._fd: int | None = None
         self._thread: threading.Thread | None = None
@@ -127,6 +208,13 @@ class EscCancelMonitor:
                     except Exception:
                         pass
                 break
+            elif self._typeahead is not None and ch:
+                try:
+                    decoded = ch.decode("utf-8", errors="ignore")
+                    if decoded:
+                        self._typeahead.feed_char(decoded)
+                except Exception:
+                    pass
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self._stop.set()

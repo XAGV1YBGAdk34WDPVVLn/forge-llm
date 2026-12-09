@@ -20,7 +20,7 @@ from .config import (
     PROJECT_DIR,
     SERVER_URL,
 )
-from .terminal import EscCancelMonitor, TurnCancelled
+from .terminal import EscCancelMonitor, TurnCancelled, TypeaheadQueue
 
 
 def container_running() -> bool:
@@ -175,6 +175,7 @@ def stream_chat_completion(
     max_tokens: int,
     temperature: float,
     quiet: bool = False,
+    typeahead: TypeaheadQueue | None = None,
 ) -> tuple[str, list[dict], dict, dict]:
     """Stream an OpenAI-compatible chat completion from :8205 with Esc/Ctrl-C cancellation."""
     payload: dict = {
@@ -220,7 +221,7 @@ def stream_chat_completion(
             except Exception:
                 pass
 
-    esc_mon = EscCancelMonitor(on_cancel=_abort_stream)
+    esc_mon = EscCancelMonitor(on_cancel=_abort_stream, typeahead=typeahead)
     try:
         with esc_mon:
             with urllib.request.urlopen(req, timeout=300) as resp:
@@ -242,8 +243,9 @@ def stream_chat_completion(
                         if not quiet:
                             st = obj["nk_status"]
                             phase = st.get("phase", "")
+                            ta = typeahead.status_suffix() if typeahead else ""
                             if phase == "loading":
-                                sys.stdout.write(f"\r{C_DIM}⏳ Loading {model}...{' ' * 24}{C_RESET}")
+                                sys.stdout.write(f"\r{C_DIM}⏳ Loading {model}...{ta}{' ' * 16}{C_RESET}")
                             elif phase == "prefill":
                                 done = st.get("done", 0)
                                 total = st.get("total", 0)
@@ -251,12 +253,12 @@ def stream_chat_completion(
                                 eta = ((total - done) / tps) if tps > 0.1 else 0.0
                                 eta_s = f" (~{eta:.0f}s left)" if eta >= 1.0 else ""
                                 sys.stdout.write(
-                                    f"\r{C_DIM}⏳ Prefilling prompt: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{' ' * 12}{C_RESET}"
+                                    f"\r{C_DIM}⏳ Prefilling: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{ta}{' ' * 8}{C_RESET}"
                                 )
                             elif phase == "tool_call":
                                 tc_toks = st.get("tokens", 0)
                                 sys.stdout.write(
-                                    f"\r{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{' ' * 20}{C_RESET}"
+                                    f"\r{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{ta}{' ' * 12}{C_RESET}"
                                 )
                             sys.stdout.flush()
                             status_shown = True

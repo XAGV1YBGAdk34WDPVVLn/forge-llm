@@ -50,7 +50,7 @@ from .diagnostics import (
 )
 from .skills import AgentRegistry, SkillRegistry
 from .subagent import run_subagent
-from .terminal import TurnCancelled, read_multiline_input
+from .terminal import TurnCancelled, TypeaheadQueue, read_multiline_input
 
 CODE_TOOL_OVERHEAD_TOKENS = estimate_tokens(json.dumps(AGENT_TOOLS, separators=(",", ":"))) + 160
 
@@ -253,6 +253,7 @@ def _handle_agent_cmd(
             role=role,
             auto_approve=tools_exec.auto_approve_shell,
             context_window=ctx.context_window,
+            typeahead=typeahead,
         )
         print(summary)
     except TurnCancelled:
@@ -276,6 +277,7 @@ def run_repl(
     skills = SkillRegistry(workspace)
     agents = AgentRegistry(workspace)
     pinned_rules = load_project_rules(workspace)
+    typeahead = TypeaheadQueue()
 
     resumed_msg: str | None = None
     if continue_last:
@@ -326,6 +328,7 @@ def run_repl(
             model_override=resolved_override or model_override,
             auto_approve=tools_exec.auto_approve_shell,
             context_window=ctx.context_window,
+            typeahead=typeahead,
         )
 
     tools_exec = WorkspaceTools(
@@ -394,15 +397,20 @@ def run_repl(
             f"{C_BOLD}nk{C_RESET} [{C_GREEN}{mode}{C_RESET} {C_CYAN}{label}{C_RESET}{yolo_tag} "
             f"{pct_color}ctx:{pct:.0f}%{C_RESET} {C_DIM}n={max_tokens}{C_RESET}] > "
         )
-        print()
-        try:
-            line = read_multiline_input(prompt_str)
-        except KeyboardInterrupt:
+        if typeahead.has_queued():
+            line = typeahead.pop_queued() or ""
+            print(f"\n{C_CYAN}» [queued]{C_RESET} {line}")
+        else:
+            draft = typeahead.take_draft()
             print()
-            continue
-        except EOFError:
-            print()
-            break
+            try:
+                line = read_multiline_input(prompt_str, prefill=draft)
+            except KeyboardInterrupt:
+                print()
+                continue
+            except EOFError:
+                print()
+                break
         if not line:
             continue
 
@@ -667,7 +675,7 @@ def run_repl(
                     })
                 tools_param = AGENT_TOOLS if mode == "code" else None
                 text, tool_calls, perf, usage = stream_chat_completion(
-                    active_model, req_messages, tools_param, max_tokens, temperature
+                    active_model, req_messages, tools_param, max_tokens, temperature, typeahead=typeahead
                 )
                 if usage.get("total_tokens"):
                     ctx.last_prompt_tokens = int(usage["total_tokens"])
@@ -711,8 +719,9 @@ def run_repl(
                     print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
                     ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)
         except TurnCancelled:
-            pass
+            typeahead.clear_all()
         except KeyboardInterrupt:
+            typeahead.clear_all()
             print(f"\n{C_YELLOW}[stopped via Ctrl-C — back to prompt]{C_RESET}")
 
     ctx.delete_if_empty(ctx.session_id)

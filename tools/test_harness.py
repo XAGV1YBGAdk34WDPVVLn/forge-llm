@@ -444,6 +444,23 @@ def test_layer4_cli_and_workspace_tools() -> str:
         cm_fresh.delete_if_empty(stub_sid)
         assert all(s["id"] != stub_sid for s in cm_fresh.list_sessions())
 
+        # Typeahead queueing & draft pre-fill during streaming/subagent work
+        from nk_cli.terminal import TypeaheadQueue
+
+        ta = TypeaheadQueue()
+        for ch in "fix typo":
+            ta.feed_char(ch)
+        ta.feed_char("\x7f")  # backspace -> "fix typ"
+        ta.feed_char("e")     # -> "fix type"
+        assert 'typing:"fix type"' in ta.status_suffix()
+        assert ta.feed_char("\n") == "fix type"
+        assert ta.queued_count() == 1 and "queued:1" in ta.status_suffix()
+        for ch in "unfinished":
+            ta.feed_char(ch)
+        assert ta.pop_queued() == "fix type"
+        assert ta.take_draft() == "unfinished"
+        assert ta.status_suffix() == ""
+
     # CLI direct commands
     for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)

@@ -57,6 +57,7 @@ def run_subagent(
     max_tokens: int = 1024,
     max_return_chars: int = 2000,
     completion_fn=stream_chat_completion,
+    typeahead=None,
 ) -> str:
     """Execute a bounded, isolated subagent loop and return a compact summary."""
     persona = agent_registry.get(role) or agent_registry.get("research")
@@ -95,7 +96,8 @@ def run_subagent(
         final_text = ""
 
         for step in range(max_steps):
-            sys.stdout.write(f"\r{C_DIM}  [subagent:{persona.name} step {step + 1}/{max_steps}]...{' ' * 16}{C_RESET}")
+            ta = typeahead.status_suffix() if typeahead else ""
+            sys.stdout.write(f"\r{C_DIM}  [subagent:{persona.name} step {step + 1}/{max_steps}]{ta}...{' ' * 12}{C_RESET}")
             sys.stdout.flush()
 
             sub_ctx.enforce_budget(
@@ -110,9 +112,14 @@ def run_subagent(
                     "content": "Subagent step limit reached. Do NOT call any more tools. Return your concise final summary now.",
                 })
 
-            text, tool_calls, _, usage = completion_fn(
-                model, req_msgs, tools_schema, max_tokens, temperature, quiet=True
-            )
+            if completion_fn is stream_chat_completion:
+                text, tool_calls, _, usage = completion_fn(
+                    model, req_msgs, tools_schema, max_tokens, temperature, quiet=True, typeahead=typeahead
+                )
+            else:
+                text, tool_calls, _, usage = completion_fn(
+                    model, req_msgs, tools_schema, max_tokens, temperature, quiet=True
+                )
             if usage.get("total_tokens"):
                 sub_ctx.last_prompt_tokens = int(usage["total_tokens"])
 
