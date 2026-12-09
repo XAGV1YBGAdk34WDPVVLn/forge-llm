@@ -218,9 +218,17 @@ def test_layer4_cli_and_workspace_tools() -> str:
         )
         cm.append("user", "Never commit credentials or secrets to git.")
         cm.append("tool", "Exit code: 1\nAssertionError: broken_widget failed", tool_name="run_command")
+        # Append-only KV prefix invariant: editing a previously read file MUST NOT mutate
+        # earlier turns in-place (otherwise every edit busts the GPU KV/SSM prefix cache!).
         cm.append("tool", "Edited src/app.py successfully.", tool_name="edit_file", tool_path="src/app.py")
-        # Older read_file(src/app.py) MUST be automatically superseded!
-        assert str(cm.active_messages[0]["content"]).startswith("[superseded turn #"), cm.active_messages[0]
+        assert "UNIQUE_NEEDLE_9942" in str(cm.active_messages[0]["content"]), (
+            f"Edit eagerly mutated earlier read_file and busted KV prefix cache: {cm.active_messages[0]}"
+        )
+        # Lazy WorkingSet dedup runs during /shake (or enforce_budget) and supersedes stale reads.
+        shook_n, _ = cm.shake()
+        assert shook_n >= 1 and str(cm.active_messages[0]["content"]).startswith("[superseded turn #"), (
+            f"Lazy WorkingSet dedup failed during shake(): {cm.active_messages[0]}"
+        )
         cm.append("tool", "Exit code: 0\nPASS all tests", tool_name="run_command")
         for i in range(4):
             cm.append("user", f"Step {i}: inspect src/app.py")

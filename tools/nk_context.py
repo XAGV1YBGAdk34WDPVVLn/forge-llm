@@ -5,8 +5,9 @@ Architecture:
 - Non-destructive SQLite WAL + FTS5 session persistence (lossless raw transcript always retained)
 - Prefix-pinned prompt layout: `messages[0]` (system + tools + repo map) stays byte-for-byte
   immutable across compactions so NkStream's VRAM KV/SSM prefix cache never invalidates!
-- WorkingSet file-read deduplication: older `read_file` outputs for a path are automatically
-  superseded whenever that file is re-read or edited.
+- WorkingSet file-read deduplication: older `read_file` outputs for a path are superseded
+  lazily during `/shake` or `enforce_budget()` (keeping normal edits strictly append-only so
+  NkStream's VRAM KV/SSM prefix cache stays 100% hot across multi-step edit loops).
 - Stage 1 (`/shake`): Salience-aware mechanical elision of verbose tool outputs with exact
   `turn_id` pointers for lossless `read_turn(id)` / `search_history(query)` recall.
 - Stage 2 (`/compact` / auto-compact): Structured 7-section engineering handoff (User Requests,
@@ -383,44 +384,58 @@ class ContextManager:
         self.last_prompt_tokens = None
         return True
 
-    def _dedup_working_set(
-        self,
-        new_turn_id: int,
-        tool_name: str,
-        tool_path: str,
-        new_range: tuple[int, int] | None = None,
-    ) -> int:
-        """Supersede stale `read_file` outputs for the same path when mutated or re-read over overlapping lines.
+    def dedup_working_set(self) -> tuple[int, int]:
+        """Lazily supersede stale `read_file` outputs when a later turn mutated the same file
+        or re-read overlapping lines.
 
-        Disjoint paginated `read_file` chunks (e.g. lines 1-149 followed by 150-278) are preserved intact
-        so reading a large file never erases earlier chunks or invalidates the KV/SSM prefix cache.
+        Called during `/shake` and `enforce_budget()` (NOT eagerly on every `append()`) so
+        multi-step edit loops stay strictly append-only and keep 100% VRAM KV/SSM prefix cache hits.
+        Disjoint paginated `read_file` chunks (e.g. lines 1-149 followed by 150-278) are preserved.
         """
+        pruned = 0
         saved = 0
-        is_mutation = tool_name in ("write_file", "edit_file", "create_document")
-        for m in self.active_messages[:-1]:
+        n = len(self.active_messages)
+        for i in range(n):
+            m = self.active_messages[i]
             if (
-                m.get("role") == "tool"
-                and m.get("_tool_name") == "read_file"
-                and m.get("_tool_path") == tool_path
-                and not str(m.get("content", "")).startswith(("[elided", "[superseded"))
+                m.get("role") != "tool"
+                or m.get("_tool_name") != "read_file"
+                or not m.get("_tool_path")
+                or str(m.get("content", "")).startswith(("[elided", "[superseded"))
             ):
-                if not is_mutation:
-                    old_range = m.get("_tool_range")
+                continue
+            tool_path = m["_tool_path"]
+            old_range = m.get("_tool_range")
+            superseder: tuple[str, int] | None = None
+            for j in range(i + 1, n):
+                later = self.active_messages[j]
+                if later.get("role") != "tool" or later.get("_tool_path") != tool_path:
+                    continue
+                lname = later.get("_tool_name") or ""
+                if lname in ("write_file", "edit_file", "create_document"):
+                    superseder = (lname, int(later.get("_turn_id", 0)))
+                    break
+                if lname == "read_file":
+                    new_range = later.get("_tool_range")
                     if old_range is not None and new_range is not None:
-                        # Preserve disjoint paginated slices of the same file!
                         if new_range[0] > old_range[1] or old_range[0] > new_range[1]:
                             continue
+                    superseder = (lname, int(later.get("_turn_id", 0)))
+                    break
+            if superseder is not None:
                 old_len = estimate_tokens(m["content"])
                 old_id = m.get("_turn_id", "?")
+                sname, stid = superseder
                 m["content"] = (
                     f"[superseded turn #{old_id}: older read_file({tool_path}) replaced by "
-                    f"{tool_name} at turn #{new_turn_id} — call read_turn({old_id}) if needed]"
+                    f"{sname} at turn #{stid} — call read_turn({old_id}) if needed]"
                 )
                 saved += max(0, old_len - estimate_tokens(m["content"]))
-        if saved > 0:
+                pruned += 1
+        if pruned > 0:
             self.dedup_saved_tokens += saved
             self.last_prompt_tokens = None
-        return saved
+        return pruned, saved
 
     def append(
         self,
@@ -493,10 +508,10 @@ class ContextManager:
             msg["_tool_range"] = read_range
         self.active_messages.append(msg)
 
-        # WorkingSet live deduplication on file mutations and overlapping re-reads
+        # Track active WorkingSet files (dedup runs lazily in /shake & enforce_budget
+        # so normal edits stay strictly append-only and preserve 100% KV/SSM prefix cache hits).
         if role == "tool" and tool_path and tool_name in ("read_file", "write_file", "edit_file", "create_document"):
             self.working_set[tool_path] = {"turn_id": turn_id, "action": tool_name}
-            self._dedup_working_set(turn_id, tool_name, tool_path, new_range=read_range)
         return turn_id
 
     def search_history(self, query: str, limit: int = 6) -> list[dict]:
@@ -743,10 +758,11 @@ class ContextManager:
         }
 
     def shake(self, keep_last_n: int = 4) -> tuple[int, int]:
-        """Stage 1 (`/shake`): Salience-aware zero-LLM elision with lossless `turn_id` pointers."""
+        """Stage 1 (`/shake`): Lazy WorkingSet dedup + salience-aware zero-LLM elision with `turn_id` pointers."""
         before = estimate_messages_tokens(self.active_messages)
+        dedup_pruned, _ = self.dedup_working_set()
         cutoff = max(0, len(self.active_messages) - keep_last_n)
-        pruned = 0
+        pruned = dedup_pruned
         for i in range(cutoff):
             m = self.active_messages[i]
             content = str(m.get("content", ""))
