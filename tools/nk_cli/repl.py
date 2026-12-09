@@ -49,6 +49,7 @@ from .diagnostics import (
     run_doctor,
 )
 from .skills import AgentRegistry, SkillRegistry
+from .statusbar import StatusBar
 from .subagent import run_subagent
 from .terminal import TurnCancelled, TypeaheadQueue, read_multiline_input
 
@@ -212,6 +213,8 @@ def _handle_agent_cmd(
     active_model: str | None,
     tools_exec: WorkspaceTools,
     ctx: ContextManager,
+    typeahead: TypeaheadQueue | None = None,
+    statusbar: StatusBar | None = None,
 ) -> None:
     parts = shlex.split(arg) if arg else []
     if not parts:
@@ -254,6 +257,7 @@ def _handle_agent_cmd(
             auto_approve=tools_exec.auto_approve_shell,
             context_window=ctx.context_window,
             typeahead=typeahead,
+            statusbar=statusbar,
         )
         print(summary)
     except TurnCancelled:
@@ -277,7 +281,10 @@ def run_repl(
     skills = SkillRegistry(workspace)
     agents = AgentRegistry(workspace)
     pinned_rules = load_project_rules(workspace)
-    typeahead = TypeaheadQueue()
+    statusbar = StatusBar()
+    typeahead = TypeaheadQueue(on_change=statusbar.refresh)
+    statusbar.set_typeahead(typeahead)
+    statusbar.start()
 
     resumed_msg: str | None = None
     if continue_last:
@@ -329,6 +336,7 @@ def run_repl(
             auto_approve=tools_exec.auto_approve_shell,
             context_window=ctx.context_window,
             typeahead=typeahead,
+            statusbar=statusbar,
         )
 
     tools_exec = WorkspaceTools(
@@ -387,10 +395,12 @@ def run_repl(
                 parts.append(agent_idx)
         return "\n\n".join(parts)
 
-    while True:
+    try:
+      while True:
         label = short_model_label(active_model)
         tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
         pct = ctx.usage_pct(make_system_prompt(), tool_overhead=tool_overhead)
+        statusbar.set_idle_info(label, mode, pct)
         pct_color = C_RED if pct >= 80 else (C_YELLOW if pct >= 60 else C_DIM)
         yolo_tag = f" {C_YELLOW}auto-yes{C_RESET}" if (tools_exec.auto_approve_shell and tools_exec.auto_approve_web) else ""
         prompt_str = (
@@ -513,7 +523,7 @@ def run_repl(
                     mdl = f", model={ag.model}" if ag.model else ""
                     print(f"  {C_CYAN}{ag.name}{C_RESET} {C_DIM}[{ag.scope}, {rw}{mdl}]{C_RESET} — {ag.description}")
             elif cmd == "/agent":
-                _handle_agent_cmd(arg, agents, skills, workspace, active_model, tools_exec, ctx)
+                _handle_agent_cmd(arg, agents, skills, workspace, active_model, tools_exec, ctx, typeahead, statusbar)
             elif cmd == "/sessions":
                 for idx, s in enumerate(ctx.list_sessions(limit=15, workspace_only=True, non_empty_only=True), 1):
                     mark = f"{C_GREEN}*{C_RESET}" if s["id"] == ctx.session_id else " "
@@ -675,7 +685,8 @@ def run_repl(
                     })
                 tools_param = AGENT_TOOLS if mode == "code" else None
                 text, tool_calls, perf, usage = stream_chat_completion(
-                    active_model, req_messages, tools_param, max_tokens, temperature, typeahead=typeahead
+                    active_model, req_messages, tools_param, max_tokens, temperature,
+                    typeahead=typeahead, statusbar=statusbar,
                 )
                 if usage.get("total_tokens"):
                     ctx.last_prompt_tokens = int(usage["total_tokens"])
@@ -715,7 +726,11 @@ def run_repl(
                             seen_reads.add(rk)
                             result = tools_exec.execute(tname, targs)
                     else:
-                        result = tools_exec.execute(tname, targs)
+                        statusbar.start_task("tool", f"tool:{tname}")
+                        try:
+                            result = tools_exec.execute(tname, targs)
+                        finally:
+                            statusbar.finish_task("tool")
                     print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
                     ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)
         except TurnCancelled:
@@ -723,6 +738,8 @@ def run_repl(
         except KeyboardInterrupt:
             typeahead.clear_all()
             print(f"\n{C_YELLOW}[stopped via Ctrl-C — back to prompt]{C_RESET}")
+    finally:
+        statusbar.stop()
 
     ctx.delete_if_empty(ctx.session_id)
     try:

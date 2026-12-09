@@ -461,6 +461,22 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert ta.take_draft() == "unfinished"
         assert ta.status_suffix() == ""
 
+        # Pinned bottom StatusBar formatting, active task tracking, and width truncation
+        from nk_cli.statusbar import StatusBar
+
+        sb = StatusBar(enabled=False, typeahead=ta)
+        sb.set_idle_info("qwen4-35b", "code", 24.0)
+        idle_line = sb.format_line(max_cols=80)
+        assert "ready" in idle_line and "qwen4-35b" in idle_line and "ctx:24%" in idle_line, idle_line
+        sb.start_task("subagent:research", "subagent:research (2/8)")
+        ta.feed_char("h")
+        ta.feed_char("i")
+        busy_line = sb.format_line(max_cols=80)
+        assert "subagent:research (2/8)" in busy_line and 'typing:"hi"' in busy_line, busy_line
+        assert len(sb.format_line(max_cols=30)) <= 29
+        sb.finish_task("subagent:research")
+        assert "ready" in sb.format_line(max_cols=80)
+
     # CLI direct commands
     for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)

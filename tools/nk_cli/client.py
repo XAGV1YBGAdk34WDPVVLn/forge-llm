@@ -176,6 +176,7 @@ def stream_chat_completion(
     temperature: float,
     quiet: bool = False,
     typeahead: TypeaheadQueue | None = None,
+    statusbar=None,
 ) -> tuple[str, list[dict], dict, dict]:
     """Stream an OpenAI-compatible chat completion from :8205 with Esc/Ctrl-C cancellation."""
     payload: dict = {
@@ -222,6 +223,8 @@ def stream_chat_completion(
                 pass
 
     esc_mon = EscCancelMonitor(on_cancel=_abort_stream, typeahead=typeahead)
+    if statusbar is not None and not quiet:
+        statusbar.start_task("llm", f"requesting {model.split('/')[-1][:18]}")
     try:
         with esc_mon:
             with urllib.request.urlopen(req, timeout=300) as resp:
@@ -245,6 +248,8 @@ def stream_chat_completion(
                             phase = st.get("phase", "")
                             ta = typeahead.status_suffix() if typeahead else ""
                             if phase == "loading":
+                                if statusbar is not None:
+                                    statusbar.update_task("llm", f"loading {model.split('/')[-1][:18]}")
                                 sys.stdout.write(f"\r{C_DIM}⏳ Loading {model}...{ta}{' ' * 16}{C_RESET}")
                             elif phase == "prefill":
                                 done = st.get("done", 0)
@@ -252,11 +257,15 @@ def stream_chat_completion(
                                 tps = st.get("tok_s", 0.0)
                                 eta = ((total - done) / tps) if tps > 0.1 else 0.0
                                 eta_s = f" (~{eta:.0f}s left)" if eta >= 1.0 else ""
+                                if statusbar is not None:
+                                    statusbar.update_task("llm", f"prefill {done}/{total} ({tps:.0f} t/s)")
                                 sys.stdout.write(
                                     f"\r{C_DIM}⏳ Prefilling: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{ta}{' ' * 8}{C_RESET}"
                                 )
                             elif phase == "tool_call":
                                 tc_toks = st.get("tokens", 0)
+                                if statusbar is not None:
+                                    statusbar.update_task("llm", f"tool-call ({tc_toks} tok)")
                                 sys.stdout.write(
                                     f"\r{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{ta}{' ' * 12}{C_RESET}"
                                 )
@@ -288,6 +297,8 @@ def stream_chat_completion(
                             if status_shown:
                                 sys.stdout.write("\r" + " " * 72 + "\r")
                                 status_shown = False
+                                if statusbar is not None:
+                                    statusbar.update_task("llm", f"streaming {model.split('/')[-1][:18]}")
                             if "<think>" in piece or "[THINK]" in piece:
                                 in_think = True
                                 sys.stdout.write(f"{C_DIM}")
@@ -316,6 +327,9 @@ def stream_chat_completion(
             print(f"\n{C_YELLOW}[stopped via Esc — back to prompt]{C_RESET}")
             raise TurnCancelled("Esc") from None
         raise
+    finally:
+        if statusbar is not None and not quiet:
+            statusbar.finish_task("llm")
 
     if not quiet:
         if status_shown:

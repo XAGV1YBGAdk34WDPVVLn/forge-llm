@@ -31,31 +31,45 @@ def rl_prompt(prompt: str) -> str:
 class TypeaheadQueue:
     """Thread-safe keystroke buffer & FIFO follow-up queue captured while the LLM is working."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_change=None) -> None:
         self._lock = threading.Lock()
         self._draft: list[str] = []
         self._queued: deque[str] = deque()
+        self._on_change = on_change
+
+    def _notify(self) -> None:
+        if self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception:
+                pass
 
     def feed_char(self, ch: str) -> str | None:
         """Process one decoded character. Returns the queued line if Enter submitted one."""
+        queued_line: str | None = None
+        changed = False
         with self._lock:
             if ch in ("\r", "\n"):
                 line = "".join(self._draft).strip()
                 self._draft.clear()
+                changed = True
                 if line:
                     self._queued.append(line)
-                    return line
-                return None
-            if ch in ("\x7f", "\x08"):  # Backspace
+                    queued_line = line
+            elif ch in ("\x7f", "\x08"):  # Backspace
                 if self._draft:
                     self._draft.pop()
-                return None
-            if ch == "\x15":  # Ctrl-U clears current draft
-                self._draft.clear()
-                return None
-            if ch.isprintable() or ch == "\t":
+                    changed = True
+            elif ch == "\x15":  # Ctrl-U clears current draft
+                if self._draft:
+                    self._draft.clear()
+                    changed = True
+            elif ch.isprintable() or ch == "\t":
                 self._draft.append(" " if ch == "\t" else ch)
-            return None
+                changed = True
+        if changed:
+            self._notify()
+        return queued_line
 
     def has_queued(self) -> bool:
         with self._lock:

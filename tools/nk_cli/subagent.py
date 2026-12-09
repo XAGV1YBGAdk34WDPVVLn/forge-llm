@@ -58,6 +58,7 @@ def run_subagent(
     max_return_chars: int = 2000,
     completion_fn=stream_chat_completion,
     typeahead=None,
+    statusbar=None,
 ) -> str:
     """Execute a bounded, isolated subagent loop and return a compact summary."""
     persona = agent_registry.get(role) or agent_registry.get("research")
@@ -77,7 +78,11 @@ def run_subagent(
 
     print(f"{C_MAGENTA}↳ Subagent [{persona.name} | {'ro' if readonly else 'rw'} | {model}]{C_RESET} {C_DIM}{task[:90]}{C_RESET}")
 
-    with tempfile.TemporaryDirectory(prefix="nk_subagent_") as tmpdir:
+    task_key = f"subagent:{persona.name}"
+    if statusbar is not None:
+        statusbar.start_task(task_key, f"subagent:{persona.name} (1/{max_steps})")
+    try:
+      with tempfile.TemporaryDirectory(prefix="nk_subagent_") as tmpdir:
         sub_ctx = ContextManager(
             workspace,
             db_path=Path(tmpdir) / "sub.db",
@@ -96,6 +101,8 @@ def run_subagent(
         final_text = ""
 
         for step in range(max_steps):
+            if statusbar is not None:
+                statusbar.update_task(task_key, f"subagent:{persona.name} ({step + 1}/{max_steps})")
             ta = typeahead.status_suffix() if typeahead else ""
             sys.stdout.write(f"\r{C_DIM}  [subagent:{persona.name} step {step + 1}/{max_steps}]{ta}...{' ' * 12}{C_RESET}")
             sys.stdout.flush()
@@ -146,6 +153,9 @@ def run_subagent(
 
         sys.stdout.write("\r" + " " * 72 + "\r")
         sys.stdout.flush()
+    finally:
+        if statusbar is not None:
+            statusbar.finish_task(task_key)
 
     if not final_text:
         final_text = "(subagent returned no final summary)"
