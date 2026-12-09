@@ -8,6 +8,7 @@ Why subagents save tokens on local LLMs:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import sys
 import tempfile
@@ -59,6 +60,8 @@ def run_subagent(
     completion_fn=stream_chat_completion,
     typeahead=None,
     statusbar=None,
+    task_id_override: str | None = None,
+    quiet_console: bool = False,
 ) -> str:
     """Execute a bounded, isolated subagent loop and return a compact summary."""
     persona = agent_registry.get(role) or agent_registry.get("research")
@@ -76,11 +79,12 @@ def run_subagent(
         + (f"\n\n{skill_idx}" if skill_idx else "")
     )
 
-    print(f"{C_MAGENTA}↳ Subagent [{persona.name} | {'ro' if readonly else 'rw'} | {model}]{C_RESET} {C_DIM}{task[:90]}{C_RESET}")
+    if not quiet_console:
+        print(f"{C_MAGENTA}↳ Subagent [{persona.name} | {'ro' if readonly else 'rw'} | {model}]{C_RESET} {C_DIM}{task[:90]}{C_RESET}")
 
-    task_key = f"subagent:{persona.name}"
+    task_key = task_id_override or f"subagent:{persona.name}"
     if statusbar is not None:
-        statusbar.start_task(task_key, f"subagent:{persona.name} (1/{max_steps})")
+        statusbar.start_task(task_key, f"{task_key} (1/{max_steps})")
     try:
       with tempfile.TemporaryDirectory(prefix="nk_subagent_") as tmpdir:
         sub_ctx = ContextManager(
@@ -102,10 +106,11 @@ def run_subagent(
 
         for step in range(max_steps):
             if statusbar is not None:
-                statusbar.update_task(task_key, f"subagent:{persona.name} ({step + 1}/{max_steps})")
-            ta = typeahead.status_suffix() if typeahead else ""
-            sys.stdout.write(f"\r{C_DIM}  [subagent:{persona.name} step {step + 1}/{max_steps}]{ta}...{' ' * 12}{C_RESET}")
-            sys.stdout.flush()
+                statusbar.update_task(task_key, f"{task_key} ({step + 1}/{max_steps})")
+            if not quiet_console and not (statusbar is not None and getattr(statusbar, "enabled", False)):
+                ta = typeahead.status_suffix() if typeahead else ""
+                sys.stdout.write(f"\r{C_DIM}  [{task_key} step {step + 1}/{max_steps}]{ta}...{' ' * 12}{C_RESET}")
+                sys.stdout.flush()
 
             sub_ctx.enforce_budget(
                 sys_prompt,
@@ -151,8 +156,9 @@ def run_subagent(
                     result = sub_tools.execute(tname, targs)
                 sub_ctx.append("tool", result, tool_name=tname)
 
-        sys.stdout.write("\r" + " " * 72 + "\r")
-        sys.stdout.flush()
+        if not quiet_console and not (statusbar is not None and getattr(statusbar, "enabled", False)):
+            sys.stdout.write("\r\x1b[2K")
+            sys.stdout.flush()
     finally:
         if statusbar is not None:
             statusbar.finish_task(task_key)
@@ -162,3 +168,60 @@ def run_subagent(
     if len(final_text) > max_return_chars:
         final_text = final_text[:max_return_chars] + "\n... [subagent summary truncated]"
     return f"[Subagent:{persona.name} Summary]\n{final_text}"
+
+
+def run_parallel_subagents(
+    *,
+    workspace: Path,
+    tasks: list[tuple[str, str]],
+    active_model: str,
+    agent_registry: AgentRegistry,
+    skill_registry: SkillRegistry,
+    auto_approve: bool = False,
+    context_window: int = 16384,
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+    max_workers: int = 4,
+    completion_fn=stream_chat_completion,
+    statusbar=None,
+) -> list[tuple[str, str, str]]:
+    """Run multiple isolated subagents concurrently with live per-agent status bar chips.
+
+    `tasks`: list of `(role, prompt)` tuples.
+    Returns list of `(role, prompt, summary)` in original task order.
+    """
+    if not tasks:
+        return []
+    workers = max(1, min(max_workers, len(tasks)))
+    results: list[tuple[str, str, str] | None] = [None] * len(tasks)
+
+    def _run_one(idx: int, role: str, prompt: str) -> tuple[int, str, str, str]:
+        tid = f"sub:{role}#{idx + 1}"
+        try:
+            summary = run_subagent(
+                workspace=workspace,
+                task=prompt,
+                active_model=active_model,
+                agent_registry=agent_registry,
+                skill_registry=skill_registry,
+                role=role,
+                auto_approve=auto_approve,
+                context_window=context_window,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                completion_fn=completion_fn,
+                statusbar=statusbar,
+                task_id_override=tid,
+                quiet_console=True,
+            )
+        except Exception as exc:
+            summary = f"[Subagent:{role} Error] {exc}"
+        return idx, role, prompt, summary
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_run_one, i, role, prompt) for i, (role, prompt) in enumerate(tasks)]
+        for fut in as_completed(futs):
+            idx, role, prompt, summary = fut.result()
+            results[idx] = (role, prompt, summary)
+
+    return [r for r in results if r is not None]

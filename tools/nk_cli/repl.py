@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import readline
 import shlex
 import sys
@@ -56,10 +58,12 @@ from .diagnostics import (
     run_benchmark,
     run_doctor,
 )
+from .checkpoints import TurnCheckpointer
 from .dock_input import read_dock_input
+from .mcp_client import McpManager
 from .skills import AgentRegistry, SkillRegistry
 from .statusbar import StatusBar
-from .subagent import run_subagent
+from .subagent import run_parallel_subagents, run_subagent
 from .terminal import TurnCancelled, TypeaheadQueue, read_multiline_input
 
 CODE_TOOL_OVERHEAD_TOKENS = estimate_tokens(json.dumps(AGENT_TOOLS, separators=(",", ":"))) + 160
@@ -423,6 +427,11 @@ def run_repl(
         set_verbose(verbose_state[0])
         statusbar.set_verbose(verbose_state[0])
 
+    checkpointer = TurnCheckpointer(workspace)
+    mcp_mgr = McpManager()
+    mcp_notes = mcp_mgr.load_and_connect()
+    pending_images: list[tuple[str, str]] = []  # (filename, data_uri)
+
     n_skills = len(skills.list_skills())
     n_custom_agents = sum(1 for a in agents.list_agents() if a.scope != "builtin")
     meta_tags = [f"{workspace}", f"session {ctx.session_id}"]
@@ -430,6 +439,8 @@ def run_repl(
         meta_tags.append(f"{n_skills} skills")
     if n_custom_agents:
         meta_tags.append(f"{n_custom_agents} custom agents")
+    if mcp_mgr.servers:
+        meta_tags.append(f"{len(mcp_mgr.servers)} MCP")
     print(f"{C_BOLD}NulKast-LLM Agent{C_RESET} {C_DIM}({' | '.join(meta_tags)}){C_RESET}")
     if resumed_msg:
         print(resumed_msg)
@@ -797,6 +808,65 @@ def run_repl(
                 statusbar.set_verbose(verbose_state[0])
                 desc = "ON (full reasoning, diffs & tool output)" if verbose_state[0] else "OFF (compact tool activity + final summary)"
                 print(f"Verbose output: {C_CYAN}{desc}{C_RESET} {C_DIM}(saved; Ctrl-O toggles live during streaming){C_RESET}")
+            elif cmd == "/diff":
+                since_last = arg.strip().lower() != "all"
+                print(checkpointer.colorized_diff(since_last_turn=since_last))
+            elif cmd == "/undo":
+                ok, msg = checkpointer.undo_last_turn()
+                color = C_GREEN if ok else C_YELLOW
+                print(f"{color}{msg}{C_RESET}")
+            elif cmd == "/parallel":
+                # Usage: /parallel task1 ;; task2 [;; task3]
+                raw_tasks = [t.strip() for t in arg.split(";;") if t.strip()]
+                if len(raw_tasks) < 1:
+                    print(f"{C_YELLOW}Usage: /parallel <task 1> ;; <task 2> [;; <task 3>]{C_RESET}")
+                elif not active_model:
+                    print(f"{C_YELLOW}No model selected.{C_RESET}")
+                else:
+                    task_specs: list[tuple[str, str]] = []
+                    for rt in raw_tasks:
+                        if ":" in rt and rt.split(":", 1)[0].strip() in ("research", "review", "code"):
+                            rname, rprompt = rt.split(":", 1)
+                            task_specs.append((rname.strip(), rprompt.strip()))
+                        else:
+                            task_specs.append(("research", rt))
+                    print(f"{C_MAGENTA}Launching {len(task_specs)} parallel subagent(s)...{C_RESET}")
+                    res_list = run_parallel_subagents(
+                        workspace=workspace,
+                        tasks=task_specs,
+                        active_model=active_model,
+                        agent_registry=agents,
+                        skill_registry=skills,
+                        auto_approve=auto_yes,
+                        context_window=ctx.context_window,
+                        temperature=temperature,
+                        max_tokens=min(1024, max_tokens),
+                        statusbar=statusbar,
+                    )
+                    for rname, rprompt, rsummary in res_list:
+                        print(f"\n{C_BOLD}{C_MAGENTA}── [{rname}] {rprompt[:60]} ──{C_RESET}\n{rsummary}")
+            elif cmd == "/mcp":
+                if arg.strip().lower() == "reload":
+                    mcp_mgr.close_all()
+                    mcp_notes = mcp_mgr.load_and_connect()
+                    print(f"MCP reloaded: {', '.join(mcp_notes) if mcp_notes else 'no servers configured'}")
+                elif not mcp_mgr.servers:
+                    print(f"{C_DIM}No MCP servers connected. Configure ~/.nk/mcp.json and run `/mcp reload`.{C_RESET}")
+                else:
+                    for sname, conn in mcp_mgr.servers.items():
+                        tnames = ", ".join(t.get("name", "?") for t in conn.tools) or "(no tools)"
+                        print(f"  {C_CYAN}{sname}{C_RESET}: {tnames}")
+            elif cmd == "/image":
+                img_path = Path(arg.strip()).expanduser()
+                if not arg.strip() or not img_path.is_file():
+                    print(f"{C_YELLOW}Usage: /image <path/to/image.png|jpg|webp>{C_RESET}")
+                else:
+                    mime, _ = mimetypes.guess_type(str(img_path))
+                    mime = mime or "image/png"
+                    raw_b = img_path.read_bytes()
+                    b64 = base64.b64encode(raw_b).decode("ascii")
+                    pending_images.append((img_path.name, f"data:{mime};base64,{b64}"))
+                    print(f"{C_GREEN}Attached image:{C_RESET} {img_path.name} ({mime}, {len(raw_b):,} bytes) — will be sent with your next message.")
             elif cmd in ("/web", "/serve"):
                 start_web_server()
             elif cmd == "/stop":
@@ -812,8 +882,13 @@ def run_repl(
             print(f"{C_RED}Could not connect to NulKast-LLM server at {SERVER_URL}.{C_RESET}")
             continue
 
+        if mode == "code":
+            checkpointer.snapshot(line)
         ctx.append("user", line)
+        turn_images = list(pending_images)
+        pending_images.clear()
         sys_prompt = make_system_prompt()
+        mcp_tools = mcp_mgr.openai_tools() if mode == "code" else []
         tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
         max_steps = max_code_steps if mode == "code" else 1
         seen_reads: set[tuple[str, int, int]] = set()
@@ -838,6 +913,11 @@ def run_repl(
                     )
 
                 req_messages = ctx.build_request_messages(sys_prompt)
+                if _step == 0 and turn_images and req_messages and req_messages[-1].get("role") == "user":
+                    parts_content: list[dict] = [{"type": "text", "text": str(req_messages[-1].get("content", ""))}]
+                    for _fname, uri in turn_images:
+                        parts_content.append({"type": "image_url", "image_url": {"url": uri}})
+                    req_messages[-1] = {"role": "user", "content": parts_content}
                 is_final_step = mode == "code" and _step == max_steps - 1
                 if is_final_step:
                     req_messages.append({
@@ -855,7 +935,7 @@ def run_repl(
                             "Finish any pending edits and run tests to verify now."
                         ),
                     })
-                tools_param = AGENT_TOOLS if mode == "code" else None
+                tools_param = (AGENT_TOOLS + mcp_tools) if mode == "code" else None
                 text, tool_calls, perf, usage = stream_chat_completion(
                     active_model, req_messages, tools_param, max_tokens, temperature,
                     typeahead=typeahead, statusbar=statusbar,
@@ -905,6 +985,12 @@ def run_repl(
                                 result = tools_exec.execute(tname, targs)
                             finally:
                                 statusbar.finish_task("tool")
+                    elif mcp_mgr.handles_tool(tname):
+                        statusbar.start_task("tool", f"mcp:{tname}")
+                        try:
+                            result = mcp_mgr.execute(tname, targs if isinstance(targs, dict) else {})
+                        finally:
+                            statusbar.finish_task("tool")
                     else:
                         statusbar.start_task("tool", f"tool:{tname}")
                         try:
@@ -922,6 +1008,7 @@ def run_repl(
             typeahead.clear_all()
             print(f"\n{C_YELLOW}[stopped via Ctrl-C — back to prompt]{C_RESET}")
     finally:
+        mcp_mgr.close_all()
         statusbar.stop()
 
     ctx.delete_if_empty(ctx.session_id)
