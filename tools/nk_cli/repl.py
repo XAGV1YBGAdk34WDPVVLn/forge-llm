@@ -56,6 +56,7 @@ from .diagnostics import (
     run_benchmark,
     run_doctor,
 )
+from .dock_input import read_dock_input
 from .skills import AgentRegistry, SkillRegistry
 from .statusbar import StatusBar
 from .subagent import run_subagent
@@ -499,9 +500,16 @@ def run_repl(
                 dock_prompt = (
                     f"{C_BOLD}nk{C_RESET}{yolo_tag} {C_GREEN}›{C_RESET} "
                 )
+                dock_prompt_plain_len = 5 + (9 if yolo_tag else 0)
                 statusbar.begin_input_prompt()
                 try:
-                    line = read_multiline_input(dock_prompt, prefill=draft)
+                    line = read_dock_input(
+                        dock_prompt,
+                        dock_prompt_plain_len,
+                        statusbar,
+                        prefill=draft,
+                        on_toggle_verbose=_toggle_verbose_live,
+                    )
                 except KeyboardInterrupt:
                     statusbar.end_input_prompt("")
                     continue

@@ -1,11 +1,11 @@
-"""Pinned 4-row bottom dock (top border + live input row + bottom border + status/task bar) via DECSTBM.
+"""Pinned dynamic bottom dock (top border + expandable input box + bottom border + status bar) via DECSTBM.
 
-Layout on a terminal of height H (zero pip dependencies, preserves native scrollback & copy/paste):
-  Rows 1 .. H-4 : Scrolling transcript (banner, streaming tokens, tool diffs, subagent summaries)
-  Row  H-3      : Top border divider (shows queued message count when messages are queued)
-  Row  H-2      : Dedicated pinned input row (`nk › ...` when idle, live typeahead `› ...` while working)
-  Row  H-1      : Bottom border divider (clean visual separation above the status bar)
-  Row  H        : Pinned live status & task bar (spinner, active tasks/subagents, elapsed time, model/ctx)
+Layout on a terminal of height H with N input rows (1 <= N <= max_input_rows, default 1):
+  Rows 1 .. H-(N+3)       : Scrolling transcript (banner, streaming tokens, tool diffs, subagent summaries)
+  Row  H-(N+2)            : Top border divider (shows queued message count when messages are queued)
+  Rows H-(N+1) .. H-2     : Dedicated pinned input box (expands upward as you wrap/add lines; never overwrites border)
+  Row  H-1                : Bottom border divider (clean visual separation above the status bar)
+  Row  H                  : Pinned live status & task bar (spinner, active tasks/subagents, elapsed time, model/ctx)
 """
 
 from __future__ import annotations
@@ -64,22 +64,43 @@ class StatusBar:
         self._reading_input: bool = False
         self._rows: int = 24
         self._cols: int = 80
+        self._input_rows: int = 1
         self._tick: int = 0
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._prev_winch = None
 
     @property
+    def cols(self) -> int:
+        return self._cols
+
+    @property
+    def max_input_rows(self) -> int:
+        return max(1, min(6, (self._rows - 6) // 2))
+
+    @property
+    def input_rows(self) -> int:
+        return self._input_rows
+
+    @property
+    def dock_rows(self) -> int:
+        return 3 + self._input_rows
+
+    @property
     def transcript_bottom_row(self) -> int:
-        return max(1, self._rows - DOCK_ROWS)
+        return max(1, self._rows - self.dock_rows)
 
     @property
     def divider_row(self) -> int:
-        return max(2, self._rows - 3)
+        return max(2, self._rows - self.dock_rows + 1)
+
+    @property
+    def input_top_row(self) -> int:
+        return self.divider_row + 1
 
     @property
     def input_row(self) -> int:
-        return max(3, self._rows - 2)
+        return self.input_top_row
 
     @property
     def bottom_border_row(self) -> int:
@@ -131,15 +152,11 @@ class StatusBar:
                 pass
         with self._lock:
             try:
-                # Reset scroll region to full screen, clear the 4 dock rows, park cursor cleanly.
-                sys.stdout.write(
-                    f"\x1b[r"
-                    f"\x1b[{self.divider_row};1H\x1b[2K"
-                    f"\x1b[{self.input_row};1H\x1b[2K"
-                    f"\x1b[{self.bottom_border_row};1H\x1b[2K"
-                    f"\x1b[{self.status_row};1H\x1b[2K"
-                    f"\x1b[{self.divider_row};1H"
+                # Reset scroll region to full screen, clear all dock rows, park cursor cleanly.
+                clear_seq = "".join(
+                    f"\x1b[{r};1H\x1b[2K" for r in range(self.divider_row, self.status_row + 1)
                 )
+                sys.stdout.write(f"\x1b[r{clear_seq}\x1b[{self.divider_row};1H")
                 sys.stdout.flush()
             except Exception:
                 pass
@@ -148,45 +165,93 @@ class StatusBar:
         size = shutil.get_terminal_size((80, 24))
         if size.lines >= 10 and size.columns >= 28:
             self._rows, self._cols = size.lines, size.columns
+            self._input_rows = max(1, min(self._input_rows, self.max_input_rows))
             self._apply_scroll_region()
             self.refresh()
 
     def _apply_scroll_region(self) -> None:
         with self._lock:
             try:
-                # Give 4 rows of breathing room, set DECSTBM to rows 1..(H-4),
-                # and explicitly park the transcript cursor INSIDE row H-4 (never outside!).
+                # Give dock_rows of breathing room, set DECSTBM to rows 1..(H-dock_rows),
+                # and explicitly park the transcript cursor INSIDE row H-dock_rows (never outside!).
+                pad = "\n" * self.dock_rows
                 sys.stdout.write(
-                    f"\n\n\n\n\x1b[1;{self.transcript_bottom_row}r\x1b[{self.transcript_bottom_row};1H"
+                    f"{pad}\x1b[1;{self.transcript_bottom_row}r\x1b[{self.transcript_bottom_row};1H"
                 )
                 sys.stdout.flush()
             except Exception:
                 pass
 
+    def set_input_rows(self, rows: int) -> int:
+        """Dynamically resize the pinned input box (1..max_input_rows), adjusting DECSTBM upward."""
+        with self._lock:
+            target = max(1, min(self.max_input_rows, int(rows)))
+            if not self._active or target == self._input_rows:
+                return self._input_rows
+            old_rows = self._input_rows
+            old_transcript_bottom = self.transcript_bottom_row
+            old_div = self.divider_row
+            self._input_rows = target
+            new_transcript_bottom = self.transcript_bottom_row
+            new_div = self.divider_row
+            bot_r = self.bottom_border_row
+            try:
+                parts: list[str] = []
+                if target > old_rows:
+                    # Scroll the transcript up by delta lines inside the OLD scroll region
+                    # so the last response line stays visible above the expanding top border.
+                    delta = target - old_rows
+                    parts.append(f"\x1b[{old_transcript_bottom};1H" + ("\n" * delta))
+                    parts.append(f"\x1b[1;{new_transcript_bottom}r")
+                    for r in range(new_div, bot_r):
+                        parts.append(f"\x1b[{r};1H\x1b[2K")
+                else:
+                    parts.append(f"\x1b[1;{new_transcript_bottom}r")
+                    for r in range(old_div, new_div + 1):
+                        parts.append(f"\x1b[{r};1H\x1b[2K")
+                sys.stdout.write("".join(parts))
+                sys.stdout.flush()
+            except Exception:
+                pass
+        self.refresh()
+        return self._input_rows
+
     def begin_input_prompt(self) -> None:
-        """Position cursor on the dedicated pinned input row (H-1) for readline `input()`."""
+        """Position cursor on the dedicated pinned input area for user input."""
         if not self._active:
             return
         self._reading_input = True
         self.refresh()
         with self._lock:
             try:
-                sys.stdout.write(f"\x1b[{self.input_row};1H\x1b[2K")
+                clear_seq = "".join(
+                    f"\x1b[{r};1H\x1b[2K" for r in range(self.input_top_row, self.bottom_border_row)
+                )
+                sys.stdout.write(f"{clear_seq}\x1b[{self.input_top_row};1H")
                 sys.stdout.flush()
             except Exception:
                 pass
 
     def end_input_prompt(self, submitted_line: str = "") -> None:
-        """Clear the input row, restore cursor to the scrolling transcript, and echo the user turn."""
+        """Clear input rows, collapse dock back to 1 input row, restore transcript cursor, and echo turn."""
         if not self._active:
             return
         self._reading_input = False
         with self._lock:
             try:
-                # Clear input row, jump back inside the transcript scroll region (row H-3).
-                sys.stdout.write(f"\x1b[{self.input_row};1H\x1b[2K\x1b[{self.transcript_bottom_row};1H")
+                parts = [
+                    f"\x1b[{r};1H\x1b[2K" for r in range(self.divider_row, self.bottom_border_row)
+                ]
+                if self._input_rows > 1:
+                    self._input_rows = 1
+                    parts.append(f"\x1b[1;{self.transcript_bottom_row}r")
+                parts.append(f"\x1b[{self.transcript_bottom_row};1H")
+                sys.stdout.write("".join(parts))
                 if submitted_line:
-                    sys.stdout.write(f"\n{C_BOLD}{C_CYAN}you ›{C_RESET} {submitted_line}\n")
+                    lines = submitted_line.splitlines() or [submitted_line]
+                    sys.stdout.write(f"\n{C_BOLD}{C_CYAN}you ›{C_RESET} {lines[0]}\n")
+                    for extra in lines[1:]:
+                        sys.stdout.write(f"{C_DIM}    │{C_RESET} {extra}\n")
                 sys.stdout.flush()
             except Exception:
                 pass

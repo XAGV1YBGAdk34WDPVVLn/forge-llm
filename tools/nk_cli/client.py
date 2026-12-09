@@ -314,11 +314,13 @@ def stream_chat_completion(
     think_filter = ThinkStreamFilter()
     printed_any = False
     status_shown = False
+    ended_with_newline = True
+    statusbar_active = bool(statusbar is not None and getattr(statusbar, "enabled", False))
 
     def _is_verbose() -> bool:
         return bool(verbose_getter()) if verbose_getter is not None else verbose
 
-    if not quiet:
+    if not quiet and not statusbar_active:
         sys.stdout.write(f"{C_DIM}⏳ Sending request to {model}... (Esc / Ctrl-C to stop){C_RESET}")
         sys.stdout.flush()
         status_shown = True
@@ -365,10 +367,11 @@ def stream_chat_completion(
                             st = obj["nk_status"]
                             phase = st.get("phase", "")
                             ta = typeahead.status_suffix() if typeahead else ""
+                            inline_msg = ""
                             if phase == "loading":
                                 if statusbar is not None:
                                     statusbar.update_task("llm", f"loading {model.split('/')[-1][:18]}")
-                                sys.stdout.write(f"\r{C_DIM}⏳ Loading {model}...{ta}{' ' * 16}{C_RESET}")
+                                inline_msg = f"{C_DIM}⏳ Loading {model}...{ta}{C_RESET}"
                             elif phase == "prefill":
                                 done = st.get("done", 0)
                                 total = st.get("total", 0)
@@ -377,23 +380,31 @@ def stream_chat_completion(
                                 eta_s = f" (~{eta:.0f}s left)" if eta >= 1.0 else ""
                                 if statusbar is not None:
                                     statusbar.update_task("llm", f"prefill {done}/{total} ({tps:.0f} t/s)")
-                                sys.stdout.write(
-                                    f"\r{C_DIM}⏳ Prefilling: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{ta}{' ' * 8}{C_RESET}"
+                                inline_msg = (
+                                    f"{C_DIM}⏳ Prefilling: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{ta}{C_RESET}"
                                 )
                             elif phase == "tool_call":
                                 tc_toks = st.get("tokens", 0)
                                 if statusbar is not None:
                                     statusbar.update_task("llm", f"tool-call ({tc_toks} tok)")
-                                sys.stdout.write(
-                                    f"\r{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{ta}{' ' * 12}{C_RESET}"
-                                )
-                            sys.stdout.flush()
-                            status_shown = True
+                                inline_msg = f"{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{ta}{C_RESET}"
+                            # When the pinned status bar is active, it already displays live phase/progress;
+                            # writing `\r...` to stdout would clobber the last streamed line of assistant text.
+                            if inline_msg and not statusbar_active:
+                                if printed_any and not ended_with_newline:
+                                    sys.stdout.write("\n")
+                                    ended_with_newline = True
+                                sys.stdout.write(f"\r\x1b[2K{inline_msg}")
+                                sys.stdout.flush()
+                                status_shown = True
                         continue
                     if "error" in obj:
                         if status_shown:
-                            sys.stdout.write("\r" + " " * 72 + "\r")
+                            sys.stdout.write("\r\x1b[2K")
                             status_shown = False
+                        elif printed_any and not ended_with_newline:
+                            sys.stdout.write("\n")
+                            ended_with_newline = True
                         print(f"{C_RED}Server error: {obj['error']}{C_RESET}")
                         break
                     if "nk_perf" in obj:
@@ -420,45 +431,51 @@ def stream_chat_completion(
                                 if think_filter.in_think and not visible:
                                     if statusbar is not None:
                                         statusbar.update_task("llm", f"thinking ({think_filter.think_tokens} tok)")
-                                    else:
+                                    if not statusbar_active:
+                                        if printed_any and not ended_with_newline:
+                                            sys.stdout.write("\n")
+                                            ended_with_newline = True
                                         ta = typeahead.status_suffix() if typeahead else ""
                                         sys.stdout.write(
-                                            f"\r{C_DIM}⏳ Thinking ({think_filter.think_tokens} tok)...{ta}{' ' * 12}{C_RESET}"
+                                            f"\r\x1b[2K{C_DIM}⏳ Thinking ({think_filter.think_tokens} tok)...{ta}{C_RESET}"
                                         )
                                         sys.stdout.flush()
                                         status_shown = True
                                 elif visible:
                                     if status_shown:
-                                        sys.stdout.write("\r" + " " * 72 + "\r")
+                                        sys.stdout.write("\r\x1b[2K")
                                         status_shown = False
                                     if statusbar is not None:
                                         statusbar.update_task("llm", f"streaming {model.split('/')[-1][:18]}")
                                     sys.stdout.write(visible)
                                     sys.stdout.flush()
                                     printed_any = True
+                                    ended_with_newline = visible.endswith("\n")
                             else:
                                 # Keep think_filter state synced if user toggles back to compact mid-stream.
                                 think_filter.feed(piece)
                                 if status_shown:
-                                    sys.stdout.write("\r" + " " * 72 + "\r")
+                                    sys.stdout.write("\r\x1b[2K")
                                     status_shown = False
-                                    if statusbar is not None:
-                                        statusbar.update_task("llm", f"streaming {model.split('/')[-1][:18]}")
+                                if statusbar is not None:
+                                    statusbar.update_task("llm", f"streaming {model.split('/')[-1][:18]}")
                                 if "<think>" in piece or "[THINK]" in piece:
                                     in_think = True
                                     sys.stdout.write(f"{C_DIM}")
                                 sys.stdout.write(piece)
                                 printed_any = True
+                                ended_with_newline = piece.endswith("\n")
                                 if "</think>" in piece or "[/THINK]" in piece:
                                     in_think = False
                                     sys.stdout.write(f"{C_RESET}\n")
+                                    ended_with_newline = True
                                 sys.stdout.flush()
             if esc_mon.cancelled.is_set():
                 raise TurnCancelled("Cancelled via Esc")
     except (KeyboardInterrupt, TurnCancelled) as exc:
         _abort_stream()
         if status_shown:
-            sys.stdout.write("\r" + " " * 72 + "\r")
+            sys.stdout.write("\r\x1b[2K")
         if in_think:
             sys.stdout.write(C_RESET)
         reason = "Esc" if (isinstance(exc, TurnCancelled) or esc_mon.cancelled.is_set()) else "Ctrl-C"
@@ -467,7 +484,7 @@ def stream_chat_completion(
     except Exception:
         if esc_mon.cancelled.is_set():
             if status_shown:
-                sys.stdout.write("\r" + " " * 72 + "\r")
+                sys.stdout.write("\r\x1b[2K")
             if in_think:
                 sys.stdout.write(C_RESET)
             print(f"\n{C_YELLOW}[stopped via Esc — back to prompt]{C_RESET}")
@@ -482,17 +499,21 @@ def stream_chat_completion(
             rem = think_filter.flush()
             if rem:
                 if status_shown:
-                    sys.stdout.write("\r" + " " * 72 + "\r")
+                    sys.stdout.write("\r\x1b[2K")
                     status_shown = False
                 sys.stdout.write(rem)
                 sys.stdout.flush()
                 printed_any = True
+                ended_with_newline = rem.endswith("\n")
         if status_shown:
-            sys.stdout.write("\r" + " " * 72 + "\r")
+            sys.stdout.write("\r\x1b[2K")
         if in_think:
             sys.stdout.write(C_RESET)
-        if printed_any or not tool_calls:
-            print()
+        if printed_any and not ended_with_newline:
+            sys.stdout.write("\n")
+        elif not printed_any and not tool_calls:
+            sys.stdout.write("\n")
+        sys.stdout.flush()
         if finish_reason == "length" and not tool_calls:
             print(
                 f"{C_YELLOW}[truncated: hit max_tokens={max_tokens} — run /tokens {max_tokens * 2} or say 'continue']{C_RESET}"
