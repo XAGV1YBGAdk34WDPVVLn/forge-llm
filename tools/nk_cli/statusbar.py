@@ -1,9 +1,10 @@
-"""Pinned 3-row bottom dock (divider + live input row + status/task bar) via DECSTBM scroll regions.
+"""Pinned 4-row bottom dock (top border + live input row + bottom border + status/task bar) via DECSTBM.
 
 Layout on a terminal of height H (zero pip dependencies, preserves native scrollback & copy/paste):
-  Rows 1 .. H-3 : Scrolling transcript (banner, streaming tokens, tool diffs, subagent summaries)
-  Row  H-2      : Thin divider (with queued message count when messages are queued)
-  Row  H-1      : Dedicated pinned input row (`nk > ...` when idle, live typeahead `› ...` while working)
+  Rows 1 .. H-4 : Scrolling transcript (banner, streaming tokens, tool diffs, subagent summaries)
+  Row  H-3      : Top border divider (shows queued message count when messages are queued)
+  Row  H-2      : Dedicated pinned input row (`nk › ...` when idle, live typeahead `› ...` while working)
+  Row  H-1      : Bottom border divider (clean visual separation above the status bar)
   Row  H        : Pinned live status & task bar (spinner, active tasks/subagents, elapsed time, model/ctx)
 """
 
@@ -23,7 +24,7 @@ from .config import C_BOLD, C_CYAN, C_DIM, C_GREEN, C_MAGENTA, C_RESET, C_YELLOW
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _SPINNER = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-DOCK_ROWS = 3  # H-2 divider, H-1 input row, H status/task bar
+DOCK_ROWS = 4  # H-3 top border, H-2 input row, H-1 bottom border, H status/task bar
 
 
 def _fit_plain(text: str, max_cols: int) -> str:
@@ -73,11 +74,15 @@ class StatusBar:
 
     @property
     def divider_row(self) -> int:
-        return max(2, self._rows - 2)
+        return max(2, self._rows - 3)
 
     @property
     def input_row(self) -> int:
-        return max(3, self._rows - 1)
+        return max(3, self._rows - 2)
+
+    @property
+    def bottom_border_row(self) -> int:
+        return max(4, self._rows - 1)
 
     @property
     def status_row(self) -> int:
@@ -125,11 +130,12 @@ class StatusBar:
                 pass
         with self._lock:
             try:
-                # Reset scroll region to full screen, clear the 3 dock rows, park cursor cleanly.
+                # Reset scroll region to full screen, clear the 4 dock rows, park cursor cleanly.
                 sys.stdout.write(
                     f"\x1b[r"
                     f"\x1b[{self.divider_row};1H\x1b[2K"
                     f"\x1b[{self.input_row};1H\x1b[2K"
+                    f"\x1b[{self.bottom_border_row};1H\x1b[2K"
                     f"\x1b[{self.status_row};1H\x1b[2K"
                     f"\x1b[{self.divider_row};1H"
                 )
@@ -147,10 +153,10 @@ class StatusBar:
     def _apply_scroll_region(self) -> None:
         with self._lock:
             try:
-                # Give 3 rows of breathing room, set DECSTBM to rows 1..(H-3),
-                # and explicitly park the transcript cursor INSIDE row H-3 (never outside!).
+                # Give 4 rows of breathing room, set DECSTBM to rows 1..(H-4),
+                # and explicitly park the transcript cursor INSIDE row H-4 (never outside!).
                 sys.stdout.write(
-                    f"\n\n\n\x1b[1;{self.transcript_bottom_row}r\x1b[{self.transcript_bottom_row};1H"
+                    f"\n\n\n\n\x1b[1;{self.transcript_bottom_row}r\x1b[{self.transcript_bottom_row};1H"
                 )
                 sys.stdout.flush()
             except Exception:
@@ -264,17 +270,19 @@ class StatusBar:
             cols = self._cols
             div_r = self.divider_row
             inp_r = self.input_row
+            bot_r = self.bottom_border_row
             st_r = self.status_row
             q_cnt = self._typeahead.queued_count() if self._typeahead is not None else 0
             has_draft = bool(self._typeahead.peek_draft()) if self._typeahead is not None else False
 
-        # Divider row (H-2)
+        # Top border (H-3) and bottom border (H-1) framing the input row
+        rule = f"{C_DIM}{'─' * max(1, cols - 1)}{C_RESET}"
         if q_cnt:
             label = f" queued ({q_cnt}) "
             rem = max(0, cols - 1 - len(label) - 2)
-            divider = f"{C_DIM}──{C_YELLOW}{label}{C_DIM}{'─' * rem}{C_RESET}"
+            top_border = f"{C_DIM}──{C_YELLOW}{label}{C_DIM}{'─' * rem}{C_RESET}"
         else:
-            divider = f"{C_DIM}{'─' * max(1, cols - 1)}{C_RESET}"
+            top_border = rule
 
         # Status bar row (H)
         color = C_CYAN if has_tasks else C_DIM
@@ -284,7 +292,7 @@ class StatusBar:
             color = C_YELLOW
         status_bar = f"\x1b[7m{color}{status_plain.ljust(max(1, cols - 1))}{C_RESET}"
 
-        # Input row (H-1) — only paint when NOT currently inside readline `input()`!
+        # Input row (H-2) — only paint when NOT currently inside readline `input()`!
         inp_seq = ""
         if not reading:
             inp_color = C_GREEN if has_draft else C_DIM
@@ -296,8 +304,9 @@ class StatusBar:
             try:
                 sys.stdout.write(
                     f"\x1b7"
-                    f"\x1b[{div_r};1H\x1b[2K{divider}"
+                    f"\x1b[{div_r};1H\x1b[2K{top_border}"
                     f"{inp_seq}"
+                    f"\x1b[{bot_r};1H\x1b[2K{rule}"
                     f"\x1b[{st_r};1H\x1b[2K{status_bar}"
                     f"\x1b8"
                 )

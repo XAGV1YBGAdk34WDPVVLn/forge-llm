@@ -560,7 +560,7 @@ def test_layer4_cli_and_workspace_tools() -> str:
         scr_lines = ["".join(r_row).rstrip() for r_row in scr]
         row_map = {k: i + 1 for i, ln in enumerate(scr_lines) for k in range(1, 6) if f"ROW_CHECK_{k}" in ln}
         assert len(row_map) == 5 and len(set(row_map.values())) == 5, f"DECSTBM collapsed lines: {row_map}"
-        assert all(1 <= r <= 21 for r in row_map.values()), f"Output leaked into 3-row dock (rows 22..24): {row_map}"
+        assert all(1 <= r <= 20 for r in row_map.values()), f"Output leaked into 4-row dock (rows 21..24): {row_map}"
 
     # CLI direct commands
     for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:
