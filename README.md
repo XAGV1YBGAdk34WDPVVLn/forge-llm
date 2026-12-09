@@ -30,7 +30,8 @@ A **from-scratch, modular Rust local LLM inference engine, model hub, OpenAI/Oll
   - **Ollama API** (`/api/tags`, `/api/show`, `/api/pull`, `/api/delete`, `/api/chat`, `/api/generate`).
   - **Local Web UI** (`http://localhost:8205`): 100% local Vanilla ES modules — Model Explorer, Concurrent Pull Jobs, Chat Playground, and Installed Model Manager.
 - **Interactive Local Coding Agent CLI (`nk`):**
-  - Sandboxed workspace tools (`list_dir`, `read_file`, `write_file`, `edit_file` with diffs & `/undo`, `grep_search`, `run_command` with `[y/n/always]` approval or `-y`/`--yolo` auto-approve + automatic Python `jq` fallback when host `jq` is missing, `web_fetch` with `json_path` & HTML stripping, `create_document`) plus lossless recall tools (`search_history`, `read_turn`).
+  - Modular CLI architecture (`tools/nk_cli/`: `config`, `terminal`, `client`, `diagnostics`, `skills`, `subagent`, `repl`) with persistent default model (`~/.nk/config.json`), lazy-loaded `SKILL.md` skills (`~/.nk/skills/`, `.nk/skills/`), and isolated subagents (`research`, `worker`, and custom `.nk/agents/*.md`) that return compact summaries to keep main context lean.
+  - Sandboxed workspace tools (`list_dir`, `read_file`, `write_file`, `edit_file` with diffs & `/undo`, `grep_search`, `run_command` with `[y/n/always]` approval or `-y`/`--yolo` auto-approve + automatic Python `jq` fallback when host `jq` is missing, `web_fetch` with `json_path` & HTML stripping, `create_document`, `load_skill`, `spawn_agent`) plus lossless recall tools (`search_history`, `read_turn`).
   - Interactive UX: instant `Esc` / `Ctrl-C` turn cancellation (returns cleanly to prompt), proper readline line-wrapping + multi-line input (`\` continuation and `"""..."""` blocks), VRAM-fit badges (`[100% GPU]`, `[Hybrid GPU+RAM]`, `[CPU]`), and one-command `nk doctor` GPU/bottleneck diagnostics.
   - Two-tier lossless-feel compaction: dynamic server context-window sync, **Prefix-Pinned** layout (never invalidates VRAM system+tools prefix cache), live `WorkingSet` file-read deduplication, salience-aware `/shake`, structured 7-section `/compact [--llm]` (with automatic Error→Fix & Constraint capture), Aider-style `/map`, `/btw` side tangents, and SQLite WAL + **FTS5** session recall (`/history`, `/turn`, `/sessions`, `/resume`, `/export`).
   - Works seamlessly as a local backend for **OpenCode**, **Aider**, **Cline**, and any OpenAI-compatible client.
@@ -123,8 +124,10 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 | Command | Description |
 |---|---|
 | `/mode code \| ask` | Switch between tool-using coding/doc agent (`code`) and pure chat (`ask`) |
-| `/model <name \| #>` | Switch active model (shows `[100% GPU]`, `[Hybrid GPU+RAM]`, or `[CPU]` fit badges) |
-| `/list`, `/pull <spec>`, `/rm <#|name>` | List, pull (Ollama/HF), or delete installed models (immediately unloads VRAM) |
+| `/model <name \| #>` | Switch active model and save it as the persistent default in `~/.nk/config.json` |
+| `/list`, `/pull <spec>`, `/rm <#|name>` | List, pull (Ollama/HF, incl. multi-shard GGUFs), or delete installed models (immediately unloads VRAM) |
+| `/skills`, `/skill <name \| new>` | List, inspect, or scaffold lazy-loaded `SKILL.md` skills (`.nk/skills/` or `--global` `~/.nk/skills/`) |
+| `/agents`, `/agent <role> <task>` | List, scaffold (`/agent new`), or run isolated subagents (`research`, `worker`, or custom `.nk/agents/*.md`) |
 | `/info` | Inspect the active model's GGUF metadata, architecture, and tensors |
 | `/map` | Generate and print an Aider-style compact structural repository symbol map |
 | `/shake` | Tier 1 salience-aware observation masking (zero LLM cost, leaves `turn_id` pointers) |

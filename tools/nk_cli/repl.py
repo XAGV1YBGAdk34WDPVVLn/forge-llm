@@ -1,0 +1,661 @@
+"""Interactive `nk` REPL loop, slash commands, CLI flags, and main entrypoint."""
+
+from __future__ import annotations
+
+import json
+import readline
+import shlex
+import sys
+from pathlib import Path
+
+from nk_context import ContextManager, build_repo_map, estimate_tokens, load_project_rules
+from nk_tools import AGENT_TOOLS, WorkspaceTools
+
+from .client import (
+    container_running,
+    delete_model,
+    ensure_server_running,
+    fetch_installed_models,
+    fetch_server_context_window,
+    run_nk_docker,
+    start_web_server,
+    stop_web_server,
+    stream_chat_completion,
+)
+from .config import (
+    C_BOLD,
+    C_CYAN,
+    C_DIM,
+    C_GREEN,
+    C_MAGENTA,
+    C_RED,
+    C_RESET,
+    C_YELLOW,
+    CONTAINER_NAME,
+    HISTORY_FILE,
+    SERVER_URL,
+    format_vram_badge,
+    get_default_model,
+    pick_default_model,
+    resolve_model_choice,
+    set_default_model,
+    short_model_label,
+)
+from .diagnostics import (
+    print_diagnostics,
+    print_hardware_recommendations,
+    print_opencode_config,
+    run_benchmark,
+    run_doctor,
+)
+from .skills import AgentRegistry, SkillRegistry
+from .subagent import run_subagent
+from .terminal import TurnCancelled, read_multiline_input
+
+CODE_TOOL_OVERHEAD_TOKENS = estimate_tokens(json.dumps(AGENT_TOOLS, separators=(",", ":"))) + 160
+
+
+def print_help() -> None:
+    print(f"""{C_BOLD}NulKast-LLM Local Agent Commands:{C_RESET}
+  {C_CYAN}/mode code|ask{C_RESET}        Switch between coding/doc agent (`code`) and pure chat (`ask`)
+  {C_CYAN}/shake{C_RESET}                Salience-aware observation masking (zero LLM cost, keeps turn IDs)
+  {C_CYAN}/compact [--llm]{C_RESET}      Prefix-pinned 7-section handoff compaction (fast default, or --llm)
+  {C_CYAN}/ctx{C_RESET}                  Inspect live context budget, WorkingSet dedup, and FTS5 recall stats
+  {C_CYAN}/history <query>{C_RESET}      Search lossless SQLite FTS5 session transcript (incl. compacted turns)
+  {C_CYAN}/turn <id>{C_RESET}            Read exact verbatim text of any earlier turn by ID
+  {C_CYAN}/btw <question>{C_RESET}       Ask an isolated side question without polluting session context
+  {C_CYAN}/map{C_RESET}                  Print Aider-style compact structural repo map of this workspace
+  {C_CYAN}/skills{C_RESET} | {C_CYAN}/skill <name|new>{C_RESET} List, inspect, or create lazy-loaded SKILL.md skills
+  {C_CYAN}/agents{C_RESET} | {C_CYAN}/agent <role> <task>{C_RESET} List, create, or run isolated subagents (`research`, `worker`, custom)
+  {C_CYAN}/sessions{C_RESET} | {C_CYAN}/resume <id>{C_RESET} List or resume persisted SQLite WAL sessions
+  {C_CYAN}/new{C_RESET} | {C_CYAN}/export <file>{C_RESET} Start fresh session or export full raw transcript to Markdown
+  {C_CYAN}/undo{C_RESET}                 Revert the last file write/edit made by the agent
+  {C_CYAN}/list{C_RESET} | {C_CYAN}/model <#|name>{C_RESET} List or switch active model (saved as default in `~/.nk/config.json`)
+  {C_CYAN}/pull <spec>{C_RESET} | {C_CYAN}/rm <#>{C_RESET} Pull from Ollama/HF or remove model
+  {C_CYAN}/diag{C_RESET} | {C_CYAN}/bench [N]{C_RESET} | {C_CYAN}/doctor{C_RESET} Diagnostics, speed benchmark, or full GPU/bottleneck check
+  {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} | {C_CYAN}/steps <N>{C_RESET} Tune max_tokens (4096), temp (0.6), tool steps (30)
+  {C_CYAN}/opencode{C_RESET}             Print `opencode.json` config to connect OpenCode to NulKast-LLM
+  {C_CYAN}/yes{C_RESET} | {C_CYAN}/yolo{C_RESET}          Toggle auto-approve for all shell/web tool calls (CLI: `nk -y`)
+  {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit (Esc / Ctrl-C stops current turn)
+  {C_DIM}Multi-line input: end a line with `\\` to continue, or wrap blocks in `\"\"\"` ... `\"\"\"`.{C_RESET}""")
+
+
+def parse_repl_flags(argv: list[str]) -> tuple[bool, bool, str | None]:
+    """Parse REPL-only flags (`-y`/`--yes`/`--yolo`/`--always-yes`, `-m`/`--model <name>`)."""
+    auto_yes = False
+    initial_model: str | None = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-y", "--yes", "--yolo", "--always-yes"):
+            auto_yes = True
+            i += 1
+        elif a in ("-m", "--model") and i + 1 < len(argv):
+            initial_model = argv[i + 1]
+            i += 2
+        elif a.startswith("--model="):
+            initial_model = a.split("=", 1)[1]
+            i += 1
+        else:
+            return False, False, None
+    return True, auto_yes, initial_model
+
+
+def _handle_skill_cmd(arg: str, skills: SkillRegistry) -> None:
+    parts = shlex.split(arg) if arg else []
+    if not parts:
+        print("Usage: /skill <name> | /skill new [--global] <name> <description>")
+        return
+    if parts[0].lower() == "new":
+        scope = "project"
+        rest = parts[1:]
+        if rest and rest[0] in ("--global", "-g"):
+            scope = "global"
+            rest = rest[1:]
+        if len(rest) < 2:
+            print("Usage: /skill new [--global] <name> <description>")
+            return
+        name = rest[0]
+        desc = " ".join(rest[1:])
+        p = skills.create_skill(name, desc, scope=scope)
+        print(f"{C_GREEN}Created {scope} skill:{C_RESET} {p}")
+        return
+    print(skills.load(parts[0]))
+
+
+def _handle_agent_cmd(
+    arg: str,
+    agents: AgentRegistry,
+    skills: SkillRegistry,
+    workspace: Path,
+    active_model: str | None,
+    tools_exec: WorkspaceTools,
+    ctx: ContextManager,
+) -> None:
+    parts = shlex.split(arg) if arg else []
+    if not parts:
+        print("Usage: /agent <role> <task> | /agent new [--global] [--rw] <name> <description>")
+        return
+    if parts[0].lower() == "new":
+        scope = "project"
+        readonly = True
+        rest = parts[1:]
+        while rest and rest[0].startswith("-"):
+            flag = rest.pop(0)
+            if flag in ("--global", "-g"):
+                scope = "global"
+            elif flag in ("--rw", "--write"):
+                readonly = False
+        if len(rest) < 2:
+            print("Usage: /agent new [--global] [--rw] <name> <description>")
+            return
+        name = rest[0]
+        desc = " ".join(rest[1:])
+        p = agents.create_agent(name, desc, readonly=readonly, scope=scope)
+        print(f"{C_GREEN}Created {scope} subagent ({'ro' if readonly else 'rw'}):{C_RESET} {p}")
+        return
+    if not active_model:
+        print(f"{C_YELLOW}No model selected. Run /list or /pull first.{C_RESET}")
+        return
+    if len(parts) < 2:
+        print("Usage: /agent <role> <task> (roles: research, worker, or see /agents)")
+        return
+    role = parts[0]
+    task = arg[len(parts[0]) :].strip()
+    try:
+        summary = run_subagent(
+            workspace=workspace,
+            task=task,
+            active_model=active_model,
+            agent_registry=agents,
+            skill_registry=skills,
+            role=role,
+            auto_approve=tools_exec.auto_approve_shell,
+            context_window=ctx.context_window,
+        )
+        print(summary)
+    except TurnCancelled:
+        pass
+
+
+def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
+    try:
+        if HISTORY_FILE.exists():
+            readline.read_history_file(HISTORY_FILE)
+    except Exception:
+        pass
+
+    workspace = Path.cwd()
+    ctx = ContextManager(workspace)
+    skills = SkillRegistry(workspace)
+    agents = AgentRegistry(workspace)
+    pinned_rules = load_project_rules(workspace)
+
+    ensure_server_running()
+    srv_ctx = fetch_server_context_window()
+    if srv_ctx:
+        ctx.sync_context_window(srv_ctx)
+    models = fetch_installed_models()
+    saved_default = get_default_model()
+    active_model: str | None = (
+        resolve_model_choice(initial_model, models) if initial_model else None
+    ) or pick_default_model(models, saved_default=saved_default)
+    mode = "code"
+    max_tokens = 4096
+    max_code_steps = 30
+    temperature = 0.6
+    custom_system: str | None = None
+
+    def _run_subagent_tool(
+        task: str,
+        role: str = "research",
+        readonly_override: bool | None = None,
+        model_override: str | None = None,
+    ) -> str:
+        if not active_model:
+            return "Error: no active model selected."
+        resolved_override = resolve_model_choice(model_override, models) if model_override else None
+        return run_subagent(
+            workspace=workspace,
+            task=task,
+            active_model=active_model,
+            agent_registry=agents,
+            skill_registry=skills,
+            role=role,
+            readonly_override=readonly_override,
+            model_override=resolved_override or model_override,
+            auto_approve=tools_exec.auto_approve_shell,
+            context_window=ctx.context_window,
+        )
+
+    tools_exec = WorkspaceTools(
+        workspace,
+        auto_approve_shell=auto_yes,
+        context_manager=ctx,
+        skill_loader=skills.load,
+        subagent_runner=_run_subagent_tool,
+    )
+
+    n_skills = len(skills.list_skills())
+    n_custom_agents = sum(1 for a in agents.list_agents() if a.scope != "builtin")
+    meta_tags = [f"{workspace}", f"session {ctx.session_id}", f"ctx={ctx.context_window}"]
+    if n_skills:
+        meta_tags.append(f"{n_skills} skills")
+    if n_custom_agents:
+        meta_tags.append(f"{n_custom_agents} custom agents")
+    print(f"{C_BOLD}NulKast-LLM Agent{C_RESET} {C_DIM}({' | '.join(meta_tags)}){C_RESET}")
+    if pinned_rules:
+        print(f"{C_DIM}Pinned project rules loaded (survives compaction).{C_RESET}")
+    active_meta = next((m for m in models if m["name"] == active_model), {})
+    badge = format_vram_badge(active_meta)
+    badge_s = f" {badge}" if badge else ""
+    auto_s = f" | {C_YELLOW}AUTO-YES (-y){C_RESET}" if auto_yes else ""
+    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Mode: {C_GREEN}{mode}{C_RESET}{auto_s} | {C_DIM}Esc/Ctrl-C stops turn · /help{C_RESET}")
+
+    def make_system_prompt() -> str:
+        base = custom_system or (
+            f"You are NulKast, a concise local coding and document agent working directly in `{workspace}`. "
+            "When asked to inspect, audit, explain, edit, or create code/files in this workspace, "
+            "immediately use your tools (list_dir, read_file, grep_search, write_file, edit_file, run_command) "
+            "instead of asking the user to paste files. "
+            "Work efficiently: use grep_search and targeted read_file ranges instead of paginating entire 1000-line files; "
+            "delegate broad multi-file searches to `spawn_agent(role='research', task=...)` to keep context lean; "
+            "run existing tests early via run_command (e.g. unittest/pytest/cargo test); "
+            "keep internal reasoning brief and action-oriented; "
+            "when asked to fix issues, apply concrete edit_file changes and re-run tests to verify before concluding."
+            if mode == "code"
+            else "You are NulKast, a helpful, concise local AI assistant."
+        )
+        parts = [base]
+        if pinned_rules:
+            parts.append(pinned_rules)
+        if mode == "code":
+            skill_idx = skills.prompt_index()
+            if skill_idx:
+                parts.append(skill_idx)
+            agent_idx = agents.prompt_index()
+            if agent_idx:
+                parts.append(agent_idx)
+        return "\n\n".join(parts)
+
+    while True:
+        label = short_model_label(active_model)
+        tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
+        pct = ctx.usage_pct(make_system_prompt(), tool_overhead=tool_overhead)
+        pct_color = C_RED if pct >= 80 else (C_YELLOW if pct >= 60 else C_DIM)
+        yolo_tag = f" {C_YELLOW}auto-yes{C_RESET}" if (tools_exec.auto_approve_shell and tools_exec.auto_approve_web) else ""
+        prompt_str = (
+            f"{C_BOLD}nk{C_RESET} [{C_GREEN}{mode}{C_RESET} {C_CYAN}{label}{C_RESET}{yolo_tag} "
+            f"{pct_color}ctx:{pct:.0f}%{C_RESET} {C_DIM}n={max_tokens}{C_RESET}] > "
+        )
+        print()
+        try:
+            line = read_multiline_input(prompt_str)
+        except KeyboardInterrupt:
+            print()
+            continue
+        except EOFError:
+            print()
+            break
+        if not line:
+            continue
+
+        if line.startswith("/"):
+            try:
+                parts = shlex.split(line)
+            except ValueError:
+                parts = line.split()
+            cmd = parts[0].lower()
+            arg = line[len(parts[0]) :].strip()
+
+            if cmd in ("/exit", "/quit", "/q"):
+                break
+            elif cmd in ("/help", "/?"):
+                print_help()
+            elif cmd == "/mode":
+                if arg in ("code", "ask"):
+                    mode = arg
+                    print(f"Mode -> {C_GREEN}{mode}{C_RESET}")
+                else:
+                    print(f"Current mode: {mode}. Usage: /mode code | /mode ask")
+            elif cmd == "/shake":
+                pruned, saved = ctx.shake()
+                print(f"Shook {pruned} stale tool outputs (saved ~{saved} tokens, zero LLM cost).")
+            elif cmd == "/compact":
+                use_llm = "--llm" in arg
+                summarizer = None
+                if use_llm and active_model:
+                    def _llm_sum(p: str) -> str:
+                        txt, _, _, _ = stream_chat_completion(
+                            active_model, [{"role": "user", "content": p}], None, 256, 0.0
+                        )
+                        return txt
+                    summarizer = _llm_sum
+                res = ctx.compact(files_touched=tools_exec.files_touched, summarizer=summarizer)
+                print(
+                    f"Compaction ({'LLM' if use_llm else 'fast'}): {res['tokens_before']} → {res['tokens_after']} est tok "
+                    f"(saved ~{res['saved_tokens']} tok)."
+                )
+            elif cmd == "/ctx":
+                st = ctx.stats(make_system_prompt())
+                print(
+                    f"{C_BOLD}Context & Compaction Status{C_RESET} (session {C_CYAN}{st['session_id']}{C_RESET})\n"
+                    f"  Window   : {st['used_tokens']}/{st['context_window']} tok ({st['usage_pct']}%, reserve={st['reserve_tokens']})\n"
+                    f"  Active   : {st['active_messages']} msgs | {st['compactions']} compactions | Prefix-Pinned=ON\n"
+                    f"  Memory   : {st['raw_turns_indexed']} raw turns in SQLite {'FTS5' if st['fts5_enabled'] else 'LIKE'} | "
+                    f"WorkingSet={st['working_set_files']} files (~{st['dedup_saved_tokens']} tok deduped)"
+                )
+            elif cmd == "/history":
+                if not arg:
+                    print("Usage: /history <query> (full-text search across raw & compacted turns)")
+                else:
+                    hits = ctx.search_history(arg, limit=8)
+                    if not hits:
+                        print(f"{C_DIM}No matching turns in session {ctx.session_id}.{C_RESET}")
+                    else:
+                        for h in hits:
+                            tag = f" {h['tool_name']}({h['tool_path']})" if h["tool_name"] else ""
+                            print(f" {C_CYAN}#{h['turn_id']}{C_RESET} [{h['role']}{tag}] {h['snippet']}")
+            elif cmd == "/turn":
+                if not arg.isdigit():
+                    print("Usage: /turn <turn_id>")
+                else:
+                    turn = ctx.read_turn(int(arg))
+                    if not turn:
+                        print(f"{C_YELLOW}Turn #{arg} not found in session {ctx.session_id}.{C_RESET}")
+                    else:
+                        print(f"{C_BOLD}Turn #{turn['turn_id']} [{turn['role']}]{C_RESET}\n{turn['content']}")
+            elif cmd == "/btw":
+                if not arg or not active_model:
+                    print("Usage: /btw <side question> (runs isolated without polluting session history)")
+                else:
+                    try:
+                        stream_chat_completion(
+                            active_model,
+                            [{"role": "system", "content": "Answer concisely."}, {"role": "user", "content": arg}],
+                            None, max_tokens, temperature,
+                        )
+                    except TurnCancelled:
+                        pass
+            elif cmd == "/map":
+                print(f"{C_BOLD}Workspace Repo Map:{C_RESET}\n{build_repo_map(workspace)}")
+            elif cmd == "/skills":
+                skills.refresh()
+                slist = skills.list_skills()
+                if not slist:
+                    print(f"{C_DIM}No skills found. Create one with: /skill new <name> <description>{C_RESET}")
+                else:
+                    print(f"{C_BOLD}Available Skills ({len(slist)}):{C_RESET}")
+                    for sm in slist:
+                        print(f"  {C_CYAN}{sm.name}{C_RESET} {C_DIM}[{sm.scope}]{C_RESET} — {sm.description}")
+            elif cmd == "/skill":
+                _handle_skill_cmd(arg, skills)
+            elif cmd == "/agents":
+                agents.refresh()
+                alist = agents.list_agents()
+                print(f"{C_BOLD}Available Subagents ({len(alist)}):{C_RESET}")
+                for ag in alist:
+                    rw = "ro" if ag.readonly else "rw"
+                    mdl = f", model={ag.model}" if ag.model else ""
+                    print(f"  {C_CYAN}{ag.name}{C_RESET} {C_DIM}[{ag.scope}, {rw}{mdl}]{C_RESET} — {ag.description}")
+            elif cmd == "/agent":
+                _handle_agent_cmd(arg, agents, skills, workspace, active_model, tools_exec, ctx)
+            elif cmd == "/sessions":
+                for s in ctx.list_sessions():
+                    mark = f"{C_GREEN}*{C_RESET}" if s["id"] == ctx.session_id else " "
+                    print(f" {mark} {C_CYAN}{s['id']}{C_RESET} | msgs={s['messages']:3d} cmp={s['compactions']} | {s['title']}")
+            elif cmd == "/resume":
+                if arg and ctx.resume_session(arg):
+                    print(f"Resumed session {C_GREEN}{ctx.session_id}{C_RESET} ({len(ctx.active_messages)} active msgs).")
+                else:
+                    print("Usage: /resume <session_id> (see /sessions)")
+            elif cmd == "/export":
+                out_p = Path(arg) if arg else workspace / f"nk-session-{ctx.session_id}.md"
+                n = ctx.export_markdown(out_p)
+                print(f"Exported {n} raw messages to {out_p}")
+            elif cmd == "/new":
+                sid = ctx.new_session()
+                print(f"Started fresh session {C_GREEN}{sid}{C_RESET}")
+            elif cmd == "/undo":
+                print(tools_exec.undo_last())
+            elif cmd == "/list":
+                models = fetch_installed_models()
+                cur_def = get_default_model()
+                for i, m in enumerate(models, 1):
+                    mark = f"{C_GREEN}*{C_RESET}" if m["name"] == active_model else " "
+                    badge = format_vram_badge(m)
+                    badge_s = f" {badge}" if badge else ""
+                    def_s = f" {C_DIM}(default){C_RESET}" if m["name"] == cur_def else ""
+                    print(f" {mark} [{i}] {m['name']} {C_DIM}({m['size'] / 1048576:.1f} MiB){C_RESET}{badge_s}{def_s}")
+            elif cmd == "/model":
+                models = fetch_installed_models()
+                chosen = resolve_model_choice(arg, models) if arg else None
+                if chosen:
+                    active_model = chosen
+                    set_default_model(active_model)
+                    srv_ctx = fetch_server_context_window()
+                    if srv_ctx:
+                        ctx.sync_context_window(srv_ctx)
+                    print(f"Active model -> {C_GREEN}{active_model}{C_RESET} {C_DIM}(saved as default, ctx={ctx.context_window}){C_RESET}")
+                else:
+                    print(f"Active model: {active_model or 'none'} {C_DIM}(default: {get_default_model() or 'auto'}){C_RESET}")
+            elif cmd == "/pull":
+                if arg and run_nk_docker(["pull", arg]) == 0:
+                    active_model = arg
+                    set_default_model(active_model)
+                    models = fetch_installed_models()
+                    print(f"{C_DIM}Active & default model set to {active_model}.{C_RESET}")
+            elif cmd == "/rm":
+                models = fetch_installed_models()
+                target = resolve_model_choice(arg, models) if arg else None
+                if target:
+                    ok, msg = delete_model(target)
+                    print(f"{C_GREEN if ok else C_RED}{msg}{C_RESET}")
+                    models = fetch_installed_models()
+                    if active_model == target:
+                        active_model = pick_default_model(models)
+                else:
+                    print("Usage: /rm <#|model_name> (see /list)")
+            elif cmd == "/info":
+                if active_model:
+                    run_nk_docker(["info", active_model])
+            elif cmd == "/diag":
+                print_diagnostics()
+            elif cmd == "/doctor":
+                run_doctor(arg or active_model)
+            elif cmd == "/recommend":
+                print_hardware_recommendations()
+            elif cmd == "/bench":
+                if active_model:
+                    run_benchmark(active_model, int(arg) if arg.isdigit() else 24)
+            elif cmd == "/tokens":
+                if arg.isdigit() and int(arg) > 0:
+                    max_tokens = int(arg)
+                    print(f"max_tokens = {max_tokens}")
+            elif cmd == "/steps":
+                if arg.isdigit() and int(arg) > 0:
+                    max_code_steps = int(arg)
+                    print(f"max_steps = {max_code_steps}")
+            elif cmd == "/temp":
+                try:
+                    temperature = float(arg)
+                    print(f"temperature = {temperature}")
+                except ValueError:
+                    pass
+            elif cmd == "/system":
+                custom_system = None if arg.lower() in ("off", "clear", "none") else (arg or custom_system)
+                print(f"System prompt: {custom_system or '(default)'}")
+            elif cmd == "/opencode":
+                print_opencode_config(active_model)
+            elif cmd in ("/yes", "/yolo"):
+                new_val = not (tools_exec.auto_approve_shell and tools_exec.auto_approve_web)
+                tools_exec.auto_approve_shell = new_val
+                tools_exec.auto_approve_web = new_val
+                state_s = f"{C_YELLOW}ON (auto-approving all shell & web calls){C_RESET}" if new_val else f"{C_GREEN}OFF (asking before shell & web calls){C_RESET}"
+                print(f"Auto-approve: {state_s}")
+            elif cmd in ("/web", "/serve"):
+                start_web_server()
+            elif cmd == "/stop":
+                stop_web_server()
+            else:
+                print(f"{C_RED}Unknown command '{cmd}'. Type /help.{C_RESET}")
+            continue
+
+        if not active_model:
+            print(f"{C_YELLOW}No model selected. Run /list or /pull first.{C_RESET}")
+            continue
+        if not ensure_server_running():
+            print(f"{C_RED}Could not connect to NulKast-LLM server at {SERVER_URL}.{C_RESET}")
+            continue
+
+        ctx.append("user", line)
+        sys_prompt = make_system_prompt()
+        tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
+        max_steps = max_code_steps if mode == "code" else 1
+        seen_reads: set[tuple[str, int, int]] = set()
+        try:
+            for _step in range(max_steps):
+                b = ctx.enforce_budget(
+                    sys_prompt,
+                    files_touched=tools_exec.files_touched,
+                    tool_overhead=tool_overhead,
+                )
+                if b["action"] != "none":
+                    details = []
+                    if b.get("shook"):
+                        details.append(f"shook {b['shook']}")
+                    if b.get("compacted"):
+                        details.append("compacted older")
+                    if b.get("trimmed"):
+                        details.append(f"trimmed {b['trimmed']} oversized tool output(s)")
+                    print(
+                        f"{C_YELLOW}[auto-budget] {b['tokens_before']} → {b['tokens_after']} est tok "
+                        f"({', '.join(details)}; full FTS5 history in SQLite){C_RESET}"
+                    )
+
+                req_messages = ctx.build_request_messages(sys_prompt)
+                is_final_step = mode == "code" and _step == max_steps - 1
+                if is_final_step:
+                    req_messages.append({
+                        "role": "user",
+                        "content": (
+                            "You have reached the tool-call budget for this turn. Do NOT invoke any more tools. "
+                            "Provide your complete, structured final answer now based on everything you inspected."
+                        ),
+                    })
+                elif mode == "code" and max_steps >= 6 and _step == max_steps - 3:
+                    req_messages.append({
+                        "role": "user",
+                        "content": (
+                            "Tool-call budget notice: 2 tool rounds remaining in this turn. "
+                            "Finish any pending edits and run tests to verify now."
+                        ),
+                    })
+                tools_param = AGENT_TOOLS if mode == "code" else None
+                text, tool_calls, perf, usage = stream_chat_completion(
+                    active_model, req_messages, tools_param, max_tokens, temperature
+                )
+                if usage.get("total_tokens"):
+                    ctx.last_prompt_tokens = int(usage["total_tokens"])
+                if perf:
+                    cached = perf.get("cached_prompt_tokens", 0)
+                    cache_tag = f" | cached: {cached} tok" if cached else ""
+                    print(
+                        f"{C_DIM}[prefill: {perf.get('prefill_tok_s', 0):.1f} tok/s{cache_tag} | "
+                        f"decode: {perf.get('decode_tok_s', 0):.1f} tok/s | ctx: {ctx.usage_pct(sys_prompt, tool_overhead=tool_overhead):.0f}%]{C_RESET}"
+                    )
+
+                if not tool_calls:
+                    ctx.append("assistant", text)
+                    break
+
+                ctx.append("assistant", text, tool_calls=tool_calls)
+                for tc in tool_calls:
+                    fn = tc.get("function", {})
+                    tname = fn.get("name", "")
+                    raw_args = fn.get("arguments", "{}")
+                    try:
+                        targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    except json.JSONDecodeError:
+                        targs = {}
+                    print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
+                    tpath = targs.get("path") if isinstance(targs, dict) else None
+                    if tname in ("edit_file", "write_file", "create_document") and tpath:
+                        seen_reads = {r for r in seen_reads if r[0] != str(tpath)}
+                    if tname == "read_file" and isinstance(targs, dict) and tpath:
+                        rk = (str(tpath), int(targs.get("start_line", 1)), int(targs.get("end_line", 0)))
+                        if rk in seen_reads:
+                            result = (
+                                f"Note: you already read {tpath} (start_line={rk[1]}) in this turn and the file has not changed. "
+                                "Do not re-read the same lines; proceed to apply edits with edit_file or verify with run_command."
+                            )
+                        else:
+                            seen_reads.add(rk)
+                            result = tools_exec.execute(tname, targs)
+                    else:
+                        result = tools_exec.execute(tname, targs)
+                    print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
+                    ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)
+        except TurnCancelled:
+            pass
+        except KeyboardInterrupt:
+            print(f"\n{C_YELLOW}[stopped via Ctrl-C — back to prompt]{C_RESET}")
+
+    try:
+        readline.write_history_file(HISTORY_FILE)
+    except Exception:
+        pass
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) == 1:
+        return run_repl()
+    is_repl, auto_yes, initial_model = parse_repl_flags(sys.argv[1:])
+    if is_repl:
+        return run_repl(auto_yes=auto_yes, initial_model=initial_model)
+    cmd = sys.argv[1]
+    if cmd == "serve":
+        start_web_server()
+        return 0
+    if cmd == "stop":
+        stop_web_server()
+        return 0
+    if cmd == "status":
+        print(f"{CONTAINER_NAME}: {'running (http://localhost:8205)' if container_running() else 'stopped'}")
+        return 0
+    if cmd == "opencode-config":
+        print_opencode_config()
+        return 0
+    if cmd == "diag":
+        ensure_server_running()
+        print_diagnostics()
+        return 0
+    if cmd == "doctor":
+        ensure_server_running()
+        run_doctor(sys.argv[2] if len(sys.argv) > 2 else None)
+        return 0
+    if cmd == "recommend":
+        ensure_server_running()
+        print_hardware_recommendations()
+        return 0
+    if cmd in ("rm", "delete"):
+        if len(sys.argv) < 3:
+            print("Usage: nk rm <#|model_name>")
+            return 1
+        models = fetch_installed_models()
+        target = resolve_model_choice(sys.argv[2], models) or sys.argv[2]
+        ok, msg = delete_model(target)
+        print(f"{C_GREEN if ok else C_RED}{msg}{C_RESET}")
+        return 0 if ok else 1
+    if cmd == "bench":
+        ensure_server_running()
+        models = fetch_installed_models()
+        target = sys.argv[2] if len(sys.argv) > 2 else pick_default_model(models, get_default_model())
+        if not target:
+            print("No model installed.")
+            return 1
+        n = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 24
+        run_benchmark(target, n)
+        return 0
+    return run_nk_docker(sys.argv[1:])

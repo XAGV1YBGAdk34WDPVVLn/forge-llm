@@ -171,6 +171,35 @@ AGENT_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": "Load full instructions for a named skill on demand.",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "Skill name from Available Skills"}},
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "spawn_agent",
+            "description": "Run an isolated subagent ('research' read-only, 'worker', or custom role) to keep noisy searches/builds out of main context and return a concise summary.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "Self-contained task & what to return"},
+                    "role": {"type": "string", "description": "Subagent role (default 'research')"},
+                    "readonly": {"type": "boolean", "description": "Override read-only restriction"},
+                    "model": {"type": "string", "description": "Optional installed model override"},
+                },
+                "required": ["task"],
+            },
+        },
+    },
 ]
 
 
@@ -306,11 +335,21 @@ def show_colored_diff(path_str: str, old: str, new: str) -> None:
 
 
 class WorkspaceTools:
-    def __init__(self, workspace: Path, auto_approve_shell: bool = False, context_manager=None) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        auto_approve_shell: bool = False,
+        auto_approve_web: bool | None = None,
+        context_manager=None,
+        skill_loader=None,
+        subagent_runner=None,
+    ) -> None:
         self.workspace = workspace.resolve()
         self.auto_approve_shell = auto_approve_shell
-        self.auto_approve_web = auto_approve_shell
+        self.auto_approve_web = auto_approve_shell if auto_approve_web is None else auto_approve_web
         self.context_manager = context_manager
+        self.skill_loader = skill_loader
+        self.subagent_runner = subagent_runner
         self.undo_stack: list[tuple[Path, str | None]] = []
         self.files_touched: list[str] = []
 
@@ -595,6 +634,21 @@ class WorkspaceTools:
                     return f"Turn #{raw_tid} not found in current session."
                 tag = f" ({turn['tool_name']} {turn['tool_path']})" if turn["tool_name"] else ""
                 return f"Turn #{turn['turn_id']} [{turn['role']}{tag}]:\n{turn['content']}"
+
+            if name == "load_skill":
+                if self.skill_loader is None:
+                    return "Skills registry not attached."
+                return self.skill_loader(str(args.get("name", "")))
+
+            if name == "spawn_agent":
+                if self.subagent_runner is None:
+                    return "Subagent runner not attached."
+                return self.subagent_runner(
+                    task=str(args.get("task", "")),
+                    role=str(args.get("role", "research") or "research"),
+                    readonly_override=args.get("readonly"),
+                    model_override=args.get("model"),
+                )
 
             return f"Unknown tool: {name}"
         except Exception as e:

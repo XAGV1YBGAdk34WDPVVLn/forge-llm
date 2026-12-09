@@ -1,0 +1,328 @@
+"""Docker container lifecycle and HTTP/SSE streaming client for NulKast-LLM server (:8205)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+from .config import (
+    BIN_PATH,
+    C_DIM,
+    C_GREEN,
+    C_RED,
+    C_RESET,
+    C_YELLOW,
+    CONTAINER_NAME,
+    PROJECT_DIR,
+    SERVER_URL,
+)
+from .terminal import EscCancelMonitor, TurnCancelled
+
+
+def container_running() -> bool:
+    res = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER_NAME],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0 and res.stdout.strip() == "true"
+
+
+def build_docker_cmd(nk_args: list[str], interactive: bool = True) -> list[str]:
+    use_tty = interactive and sys.stdin.isatty() and sys.stdout.isatty()
+    if container_running():
+        cmd = ["docker", "exec"]
+        if use_tty:
+            cmd.append("-it")
+        cmd.extend([CONTAINER_NAME, BIN_PATH, *nk_args])
+        return cmd
+    cmd = ["docker", "compose", "-f", str(PROJECT_DIR / "docker-compose.yml"), "run", "--rm"]
+    if not use_tty:
+        cmd.append("-T")
+    cmd.extend(["nk-dev", BIN_PATH, *nk_args])
+    return cmd
+
+
+def run_nk_docker(nk_args: list[str], interactive: bool = True) -> int:
+    return subprocess.run(build_docker_cmd(nk_args, interactive=interactive), cwd=PROJECT_DIR).returncode
+
+
+def start_web_server(quiet: bool = False) -> None:
+    if container_running():
+        if not quiet:
+            print(f"{C_GREEN}NulKast-LLM server already running at http://localhost:8205{C_RESET}")
+        return
+    subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
+    has_nvidia = subprocess.run(["nvidia-smi"], capture_output=True).returncode == 0
+    if has_nvidia:
+        proj = PROJECT_DIR.name.lower()
+        cmd = [
+            "docker", "run", "-d",
+            "--name", CONTAINER_NAME,
+            "--restart", "unless-stopped",
+            "-p", "8205:8205",
+            "-v", f"{PROJECT_DIR}:/workspace",
+            "-v", f"{proj}_nk-cargo-target:/workspace/target",
+            "-v", f"{proj}_nk-models:/data/models",
+            "-e", "NULKAST_HOST=0.0.0.0",
+            "-e", "NULKAST_PORT=8205",
+            "-e", "NULKAST_DATA_DIR=/data/models",
+            "-e", "NULKAST_WEB_DIR=/workspace/web",
+            "-e", "NULKAST_BACKEND=auto",
+            "--gpus", "all",
+            "nulkast-llm-dev:cpu",
+            "/workspace/target/release/nk", "serve",
+        ]
+    else:
+        cmd = [
+            "docker", "compose", "-f", str(PROJECT_DIR / "docker-compose.yml"),
+            "run", "-d", "--name", CONTAINER_NAME, "-p", "8205:8205",
+            "nk-dev", BIN_PATH, "serve", "--host", "0.0.0.0", "--port", "8205", "--web-dir", "web",
+        ]
+    res = subprocess.run(cmd, cwd=PROJECT_DIR, capture_output=True, text=True)
+    if not quiet:
+        if res.returncode == 0:
+            print(f"{C_GREEN}Started NulKast-LLM server at http://localhost:8205{C_RESET}")
+        else:
+            print(f"{C_RED}Failed to start server:{C_RESET} {res.stderr.strip()}")
+
+
+def stop_web_server() -> None:
+    subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
+    print(f"{C_YELLOW}Stopped {CONTAINER_NAME}.{C_RESET}")
+
+
+def ensure_server_running() -> bool:
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/health", timeout=1.5) as r:
+            if r.status == 200:
+                return True
+    except Exception:
+        pass
+    print(f"{C_DIM}Starting local NulKast-LLM server on {SERVER_URL}...{C_RESET}")
+    start_web_server(quiet=True)
+    for _ in range(20):
+        try:
+            with urllib.request.urlopen(f"{SERVER_URL}/api/health", timeout=1.0) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.25)
+    return False
+
+
+def delete_model(target: str) -> tuple[bool, str]:
+    """Delete an installed model (via live server API to free VRAM immediately, else Docker CLI)."""
+    try:
+        req = urllib.request.Request(
+            f"{SERVER_URL}/api/delete",
+            data=json.dumps({"name": target}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="DELETE",
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            res = json.loads(r.read().decode())
+        freed_mb = res.get("freed_bytes", 0) / (1024 * 1024)
+        vram_note = " (VRAM unloaded)" if res.get("unloaded_vram") else ""
+        return True, f"Removed {target} — freed {freed_mb:.1f} MiB{vram_note}"
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read().decode()).get("error", str(e))
+        except Exception:
+            err = str(e)
+        return False, f"Failed to remove '{target}': {err}"
+    except Exception:
+        rc = run_nk_docker(["rm", target], interactive=False)
+        return (rc == 0, f"Removed {target}" if rc == 0 else f"Failed to remove '{target}'")
+
+
+def fetch_installed_models() -> list[dict]:
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/tags", timeout=1.5) as r:
+            return json.loads(r.read().decode()).get("models", [])
+    except Exception:
+        return []
+
+
+def fetch_server_context_window() -> int | None:
+    """Query live server `max_seq` (loaded model) or `recommended_max_ctx` (hardware profile)."""
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/diagnostics", timeout=1.5) as r:
+            d = json.loads(r.read().decode())
+        lm = d.get("loaded_model")
+        if lm and lm.get("max_seq"):
+            return int(lm["max_seq"])
+    except Exception:
+        pass
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/hardware", timeout=1.5) as r:
+            hw = json.loads(r.read().decode())
+        if hw.get("recommended_max_ctx"):
+            return int(hw["recommended_max_ctx"])
+    except Exception:
+        pass
+    return None
+
+
+def stream_chat_completion(
+    model: str,
+    messages: list[dict],
+    tools: list[dict] | None,
+    max_tokens: int,
+    temperature: float,
+    quiet: bool = False,
+) -> tuple[str, list[dict], dict, dict]:
+    """Stream an OpenAI-compatible chat completion from :8205 with Esc/Ctrl-C cancellation."""
+    payload: dict = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": True,
+    }
+    if tools:
+        payload["tools"] = tools
+
+    req = urllib.request.Request(
+        f"{SERVER_URL}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    full_text = ""
+    tool_calls: list[dict] = []
+    perf: dict = {}
+    usage: dict = {}
+    finish_reason: str | None = None
+    in_think = False
+    status_shown = False
+
+    if not quiet:
+        sys.stdout.write(f"{C_DIM}⏳ Sending request to {model}... (Esc / Ctrl-C to stop){C_RESET}")
+        sys.stdout.flush()
+        status_shown = True
+
+    resp_holder: list = []
+
+    def _abort_stream() -> None:
+        if resp_holder:
+            r = resp_holder[0]
+            try:
+                if getattr(r, "fp", None) is not None and getattr(r.fp, "raw", None) is not None:
+                    sock = getattr(r.fp.raw, "_sock", None)
+                    if sock is not None:
+                        sock.shutdown(2)
+            except Exception:
+                pass
+
+    esc_mon = EscCancelMonitor(on_cancel=_abort_stream)
+    try:
+        with esc_mon:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                resp_holder.append(resp)
+                for raw_line in resp:
+                    if esc_mon.cancelled.is_set():
+                        raise TurnCancelled("Cancelled via Esc")
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if "nk_status" in obj:
+                        if not quiet:
+                            st = obj["nk_status"]
+                            phase = st.get("phase", "")
+                            if phase == "loading":
+                                sys.stdout.write(f"\r{C_DIM}⏳ Loading {model}...{' ' * 24}{C_RESET}")
+                            elif phase == "prefill":
+                                done = st.get("done", 0)
+                                total = st.get("total", 0)
+                                tps = st.get("tok_s", 0.0)
+                                eta = ((total - done) / tps) if tps > 0.1 else 0.0
+                                eta_s = f" (~{eta:.0f}s left)" if eta >= 1.0 else ""
+                                sys.stdout.write(
+                                    f"\r{C_DIM}⏳ Prefilling prompt: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{' ' * 12}{C_RESET}"
+                                )
+                            elif phase == "tool_call":
+                                tc_toks = st.get("tokens", 0)
+                                sys.stdout.write(
+                                    f"\r{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{' ' * 20}{C_RESET}"
+                                )
+                            sys.stdout.flush()
+                            status_shown = True
+                        continue
+                    if "error" in obj:
+                        if status_shown:
+                            sys.stdout.write("\r" + " " * 72 + "\r")
+                            status_shown = False
+                        print(f"{C_RED}Server error: {obj['error']}{C_RESET}")
+                        break
+                    if "nk_perf" in obj:
+                        perf = obj["nk_perf"]
+                    if "usage" in obj:
+                        usage = obj["usage"]
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    if choices[0].get("finish_reason"):
+                        finish_reason = choices[0]["finish_reason"]
+                    delta = choices[0].get("delta") or {}
+                    if delta.get("tool_calls"):
+                        tool_calls.extend(delta["tool_calls"])
+                    piece = delta.get("content") or ""
+                    if piece:
+                        full_text += piece
+                        if not quiet:
+                            if status_shown:
+                                sys.stdout.write("\r" + " " * 72 + "\r")
+                                status_shown = False
+                            if "<think>" in piece or "[THINK]" in piece:
+                                in_think = True
+                                sys.stdout.write(f"{C_DIM}")
+                            sys.stdout.write(piece)
+                            if "</think>" in piece or "[/THINK]" in piece:
+                                in_think = False
+                                sys.stdout.write(f"{C_RESET}\n")
+                            sys.stdout.flush()
+            if esc_mon.cancelled.is_set():
+                raise TurnCancelled("Cancelled via Esc")
+    except (KeyboardInterrupt, TurnCancelled) as exc:
+        _abort_stream()
+        if status_shown:
+            sys.stdout.write("\r" + " " * 72 + "\r")
+        if in_think:
+            sys.stdout.write(C_RESET)
+        reason = "Esc" if (isinstance(exc, TurnCancelled) or esc_mon.cancelled.is_set()) else "Ctrl-C"
+        print(f"\n{C_YELLOW}[stopped via {reason} — back to prompt]{C_RESET}")
+        raise TurnCancelled(reason) from None
+    except Exception:
+        if esc_mon.cancelled.is_set():
+            if status_shown:
+                sys.stdout.write("\r" + " " * 72 + "\r")
+            if in_think:
+                sys.stdout.write(C_RESET)
+            print(f"\n{C_YELLOW}[stopped via Esc — back to prompt]{C_RESET}")
+            raise TurnCancelled("Esc") from None
+        raise
+
+    if not quiet:
+        if status_shown:
+            sys.stdout.write("\r" + " " * 72 + "\r")
+        if in_think:
+            sys.stdout.write(C_RESET)
+        print()
+        if finish_reason == "length" and not tool_calls:
+            print(
+                f"{C_YELLOW}[truncated: hit max_tokens={max_tokens} — run /tokens {max_tokens * 2} or say 'continue']{C_RESET}"
+            )
+    return full_text, tool_calls, perf, usage

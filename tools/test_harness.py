@@ -361,6 +361,56 @@ def test_layer4_cli_and_workspace_tools() -> str:
         it_tq = iter(['"""', "first line", "second line", '"""'])
         assert nk_shell.read_multiline_input("> ", input_fn=lambda _: next(it_tq)) == "first line\nsecond line"
 
+        # Persistent default model selection (`~/.nk/config.json`)
+        cfg_file = ws / ".nk_test_cfg.json"
+        nk_shell.set_default_model("qwen4-35b-a3b:q4_k_m", config_path=cfg_file)
+        assert nk_shell.get_default_model(config_path=cfg_file) == "qwen4-35b-a3b:q4_k_m"
+        sample_models = [
+            {"name": "fast-9b", "vram_fit": "full_gpu"},
+            {"name": "qwen4-35b-a3b:q4_k_m", "vram_fit": "hybrid"},
+        ]
+        assert nk_shell.pick_default_model(sample_models, saved_default="qwen4-35b-a3b:q4_k_m") == "qwen4-35b-a3b:q4_k_m"
+        assert nk_shell.pick_default_model(sample_models, saved_default="deleted-model") == "fast-9b"
+
+        # Token-efficient lazy Skills & Subagents (`nk_cli.skills`, `nk_cli.subagent`)
+        from nk_cli.skills import AgentRegistry, SkillRegistry
+        from nk_cli.subagent import run_subagent, select_subagent_tools
+
+        nk_home = ws / ".nk_home"
+        sr = SkillRegistry(ws, nk_home=nk_home)
+        assert sr.prompt_index() == "", "Empty skill registry must add 0 tokens"
+        sr.create_skill("rust-perf", "SIMD and zero-alloc profiling checklist", body="## Checklist\n- Zero alloc decode", scope="global")
+        sr.create_skill("rust-perf", "Project override checklist", body="## Project\n- Run make qa", scope="project")
+        assert len(sr.list_skills()) == 1
+        assert "Project override checklist" in sr.prompt_index()
+        assert "Run make qa" not in sr.prompt_index(), "Skill body must stay lazy until load()"
+        assert "Run make qa" in sr.load("rust-perf")
+
+        ar = AgentRegistry(ws, nk_home=nk_home)
+        ar.create_agent("auditor", "Read-only security reviewer", readonly=True, scope="project")
+        assert ar.get("auditor") is not None and ar.get("auditor").readonly is True
+        ro_names = {t["function"]["name"] for t in select_subagent_tools(readonly=True)}
+        assert "read_file" in ro_names and "write_file" not in ro_names and "spawn_agent" not in ro_names
+
+        # Isolated subagent execution (mock completion: 1 tool call + 1 final summary)
+        calls = {"n": 0}
+        def _mock_complete(model, messages, tools, max_tokens, temperature, quiet=False):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return "", [{"function": {"name": "list_dir", "arguments": "{}"}}], {}, {"total_tokens": 50}
+            return "Found app.py and AGENTS.md cleanly.", [], {}, {"total_tokens": 90}
+
+        sub_out = run_subagent(
+            workspace=ws,
+            task="List top-level workspace files",
+            active_model="mock-model",
+            agent_registry=ar,
+            skill_registry=sr,
+            role="research",
+            completion_fn=_mock_complete,
+        )
+        assert "[Subagent:research Summary]" in sub_out and "Found app.py" in sub_out
+
     # CLI direct commands
     for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
