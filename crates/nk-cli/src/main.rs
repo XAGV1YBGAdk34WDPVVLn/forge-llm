@@ -1,5 +1,7 @@
 //! Unified NulKast-LLM CLI binary (`nk`).
 
+mod chat;
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -112,6 +114,16 @@ enum Commands {
         /// Repetitions per benchmark (after 1 warmup pass)
         #[arg(short = 'r', long, default_value_t = 3)]
         reps: usize,
+    },
+    /// Start an interactive native Rust chat REPL (zero Python dependency, instant startup)
+    Chat {
+        model: String,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 512)]
+        max_tokens: usize,
+        #[arg(short, long, default_value_t = 0.2)]
+        temperature: f32,
     },
     /// Start the OpenAI + Ollama-compatible HTTP server & local Web UI
     Serve {
@@ -370,6 +382,24 @@ async fn main() {
                 }
                 let (mean, std) = summarize(&scores);
                 println!("| {:<28} | {:>10} | {:>10.2} ± {:<6.2} t/s |", loaded.config.name, format!("tg{gen_tokens}"), mean, std);
+            }
+        }
+        Commands::Chat {
+            model,
+            system,
+            max_tokens,
+            temperature,
+        } => {
+            if let Err(e) = chat::run_native_chat(
+                &hub,
+                Arc::clone(&backend),
+                &model,
+                system,
+                max_tokens,
+                temperature,
+            ) {
+                eprintln!("Native chat failed: {e}");
+                std::process::exit(1);
             }
         }
         Commands::Serve { host, port, web_dir } => {
