@@ -350,6 +350,7 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert nk_shell.parse_repl_flags(["--yolo"]) == (True, True, None)
         assert nk_shell.parse_repl_flags(["--always-yes", "-m", "qwen4"]) == (True, True, "qwen4")
         assert nk_shell.parse_repl_flags(["diag"]) == (False, False, None)
+        assert nk_shell.parse_repl_flags(["doctor"]) == (False, False, None)
         assert nk_shell.parse_repl_flags(["bench", "qwen4"]) == (False, False, None)
 
     # CLI direct commands

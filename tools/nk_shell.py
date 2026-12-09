@@ -541,6 +541,170 @@ def run_benchmark(model: str, gen_tokens: int = 24) -> None:
         print(f"{C_RED}Benchmark failed: {e}{C_RESET}")
 
 
+def _sample_nvidia_smi() -> dict | None:
+    """Query live NVIDIA GPU telemetry via nvidia-smi (best-effort, returns None if unavailable)."""
+    fields = [
+        "name",
+        "pstate",
+        "power.draw",
+        "power.limit",
+        "clocks.gr",
+        "clocks.mem",
+        "memory.used",
+        "memory.total",
+        "utilization.gpu",
+    ]
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
+        if len(parts) < len(fields):
+            return None
+
+        def _f(val: str) -> float | None:
+            try:
+                return float(val)
+            except ValueError:
+                return None
+
+        return {
+            "name": parts[0],
+            "pstate": parts[1],
+            "power_draw_w": _f(parts[2]),
+            "power_limit_w": _f(parts[3]),
+            "clock_gr_mhz": _f(parts[4]),
+            "clock_mem_mhz": _f(parts[5]),
+            "mem_used_mb": _f(parts[6]),
+            "mem_total_mb": _f(parts[7]),
+            "util_gpu_pct": _f(parts[8]),
+        }
+    except Exception:
+        return None
+
+
+def _fetch_diagnostics() -> dict | None:
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/diagnostics", timeout=5) as r:
+            return json.loads(r.read().decode())
+    except Exception:
+        return None
+
+
+def run_doctor(model_arg: str | None = None) -> None:
+    """One-command diagnostic, under-load GPU telemetry, benchmark, and bottleneck report."""
+    print_diagnostics()
+    diag_before = _fetch_diagnostics() or {}
+    models = fetch_installed_models()
+    if models:
+        print(f"\n{C_BOLD}Installed Models ({len(models)}):{C_RESET}")
+        for i, m in enumerate(models, 1):
+            badge = format_vram_badge(m)
+            badge_s = f" {badge}" if badge else ""
+            print(f"  [{i}] {m['name']} {C_DIM}({m['size'] / 1048576:.1f} MiB){C_RESET}{badge_s}")
+
+    loaded_name = (diag_before.get("loaded_model") or {}).get("name")
+    target = (
+        (resolve_model_choice(model_arg, models) or model_arg)
+        if model_arg
+        else (loaded_name or pick_default_model(models))
+    )
+
+    peak_gpu: dict | None = None
+    if target:
+        stop_poll = threading.Event()
+        samples: list[dict] = []
+
+        def _poll_gpu() -> None:
+            while not stop_poll.is_set():
+                s = _sample_nvidia_smi()
+                if s:
+                    samples.append(s)
+                stop_poll.wait(0.35)
+
+        t = threading.Thread(target=_poll_gpu, daemon=True)
+        t.start()
+        print()
+        try:
+            run_benchmark(target, gen_tokens=32)
+        finally:
+            stop_poll.set()
+            t.join(timeout=2.0)
+        if samples:
+            peak_gpu = max(
+                samples,
+                key=lambda s: (s.get("util_gpu_pct") or -1.0, s.get("power_draw_w") or -1.0),
+            )
+    else:
+        print(f"\n{C_YELLOW}No model installed yet — skipping benchmark (run `nk recommend` to pull one).{C_RESET}")
+
+    if peak_gpu is None:
+        peak_gpu = _sample_nvidia_smi()
+
+    diag = _fetch_diagnostics() or diag_before
+    fs = diag.get("nkstream") or {}
+    be = diag.get("backend") or {}
+    gpu_ready = diag.get("gpu_readiness") or {}
+
+    if fs and not diag_before.get("nkstream"):
+        print(
+            f"\n{C_BOLD}Active Stream Layout:{C_RESET}\n"
+            f"  KV={fs.get('kv_format')} ({fs.get('kv_budget_mb')} MiB) | "
+            f"Tier-0 VRAM={fs.get('tier0_layers')}L | Tier-1 Ping-Pong={fs.get('tier1_streamed_layers')}L | "
+            f"VRAM free={fs.get('vram_free_mb')}/{fs.get('vram_total_mb')} MiB"
+        )
+
+    if peak_gpu:
+        pw = f"{peak_gpu['power_draw_w']:.1f}W" if peak_gpu["power_draw_w"] is not None else "n/a"
+        pl = f"{peak_gpu['power_limit_w']:.0f}W" if peak_gpu["power_limit_w"] is not None else "n/a"
+        cg = f"{peak_gpu['clock_gr_mhz']:.0f} MHz" if peak_gpu["clock_gr_mhz"] is not None else "n/a"
+        cm = f"{peak_gpu['clock_mem_mhz']:.0f} MHz" if peak_gpu["clock_mem_mhz"] is not None else "n/a"
+        mu = f"{peak_gpu['mem_used_mb']:.0f}" if peak_gpu["mem_used_mb"] is not None else "?"
+        mt = f"{peak_gpu['mem_total_mb']:.0f}" if peak_gpu["mem_total_mb"] is not None else "?"
+        ut = f"{peak_gpu['util_gpu_pct']:.0f}%" if peak_gpu["util_gpu_pct"] is not None else "n/a"
+        print(f"\n{C_BOLD}GPU Telemetry (peak under load):{C_RESET}")
+        print(f"  GPU    : {C_CYAN}{peak_gpu['name']}{C_RESET} | P-State: {peak_gpu['pstate']} | Util: {ut}")
+        print(f"  Power  : {pw} / {pl} | Clocks: {cg} core, {cm} mem | VRAM: {mu}/{mt} MiB")
+
+    warnings: list[str] = []
+    if str(be.get("device", "")).lower() == "cpu" and gpu_ready.get("nvidia_device"):
+        warnings.append(
+            "Backend fell back to CPU even though an NVIDIA GPU is visible inside the container — "
+            "run `docker logs nulkast-llm-ui --tail 25` to inspect the CUDA init message."
+        )
+    t1 = int(fs.get("tier1_streamed_layers") or 0)
+    if t1 > 0:
+        warnings.append(
+            f"Model is spilling {t1} layer(s) over PCIe (Tier-1 Ping-Pong), which throttles decode — "
+            "run `nk recommend` and pull a 100%-VRAM quant for full speed."
+        )
+    if peak_gpu and target:
+        pstate = str(peak_gpu.get("pstate") or "").upper()
+        pdraw = peak_gpu.get("power_draw_w")
+        plim = peak_gpu.get("power_limit_w")
+        cmem = peak_gpu.get("clock_mem_mhz")
+        if pstate == "P8" or (cmem is not None and cmem < 1000.0) or (
+            pdraw is not None and plim is not None and plim >= 40.0 and pdraw < 20.0
+        ):
+            warnings.append(
+                f"GPU stayed power/clock-throttled under load (P-State={pstate}, {pdraw or 0:.1f}W, "
+                f"mem={cmem or 0:.0f} MHz) — check AC adapter (avoid low-wattage USB-C docks) "
+                "and laptop Performance/Thermal profile."
+            )
+
+    print(f"\n{C_BOLD}Bottleneck Check:{C_RESET}")
+    if warnings:
+        for w in warnings:
+            print(f"  {C_YELLOW}⚠ {w}{C_RESET}")
+    else:
+        print(f"  {C_GREEN}✓ No obvious bottlenecks detected.{C_RESET}")
+
+
 def short_model_label(name: str | None) -> str:
     if not name:
         return "no-model"
@@ -575,7 +739,7 @@ def print_help() -> None:
   {C_CYAN}/undo{C_RESET}                 Revert the last file write/edit made by the agent
   {C_CYAN}/list{C_RESET} | {C_CYAN}/model <#|name>{C_RESET} List or switch active model
   {C_CYAN}/pull <spec>{C_RESET} | {C_CYAN}/rm <#>{C_RESET} Pull from Ollama/HF or remove model
-  {C_CYAN}/diag{C_RESET} | {C_CYAN}/bench [N]{C_RESET}    Live server/backend diagnostics & speed benchmark
+  {C_CYAN}/diag{C_RESET} | {C_CYAN}/bench [N]{C_RESET} | {C_CYAN}/doctor{C_RESET} Diagnostics, speed benchmark, or full GPU/bottleneck check
   {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} | {C_CYAN}/steps <N>{C_RESET} Tune max_tokens (4096), temp (0.6), tool steps (30)
   {C_CYAN}/opencode{C_RESET}             Print `opencode.json` config to connect OpenCode to NulKast-LLM
   {C_CYAN}/yes{C_RESET} | {C_CYAN}/yolo{C_RESET}          Toggle auto-approve for all shell/web tool calls (CLI: `nk -y`)
@@ -806,6 +970,8 @@ def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
                     run_nk_docker(["info", active_model])
             elif cmd == "/diag":
                 print_diagnostics()
+            elif cmd == "/doctor":
+                run_doctor(arg or active_model)
             elif cmd == "/recommend":
                 print_hardware_recommendations()
             elif cmd == "/bench":
@@ -1001,6 +1167,10 @@ def main() -> int:
     if cmd == "diag":
         ensure_server_running()
         print_diagnostics()
+        return 0
+    if cmd == "doctor":
+        ensure_server_running()
+        run_doctor(sys.argv[2] if len(sys.argv) > 2 else None)
         return 0
     if cmd == "recommend":
         ensure_server_running()
