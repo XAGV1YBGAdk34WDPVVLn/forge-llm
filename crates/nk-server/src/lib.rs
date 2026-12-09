@@ -86,11 +86,30 @@ impl ChatMessage {
     fn text_content(&self) -> String {
         match &self.content {
             serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Array(parts) => parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            serde_json::Value::Array(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+                        out.push(t.to_string());
+                    } else if p.get("type").and_then(|t| t.as_str()) == Some("image_url") {
+                        let url = p
+                            .get("image_url")
+                            .and_then(|iu| iu.get("url").and_then(|u| u.as_str()).or_else(|| iu.as_str()))
+                            .unwrap_or("");
+                        if let Ok(info) = nk_model::vision::inspect_image_url(url) {
+                            let dim_s = match (info.width, info.height) {
+                                (Some(w), Some(h)) => format!(" {w}x{h}"),
+                                _ => String::new(),
+                            };
+                            out.push(format!(
+                                "[image attached: {}{} ({} bytes)]",
+                                info.mime, dim_s, info.byte_len
+                            ));
+                        }
+                    }
+                }
+                out.join("\n")
+            }
             serde_json::Value::Null => String::new(),
             other => other.to_string(),
         }

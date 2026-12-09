@@ -4,6 +4,7 @@
 mod gpu_runtime;
 mod qwen4_runtime;
 pub mod speculative;
+pub mod vision;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
