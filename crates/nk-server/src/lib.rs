@@ -254,6 +254,29 @@ fn unix_secs() -> u64 {
         .as_secs()
 }
 
+/// Detect fatal, unrecoverable CUDA context faults (e.g. 700 ILLEGAL_ADDRESS, 719 LAUNCH_FAILED,
+/// 702 LAUNCH_TIMEOUT). Once triggered, every subsequent CUDA call in this process fails until
+/// restart, so we schedule a brief delayed exit allowing Docker `--restart unless-stopped` to
+/// self-heal a fresh CUDA context in <1s after the HTTP error response flushes to the client.
+fn is_fatal_cuda_context_fault(err: &str) -> bool {
+    err.contains("code 700")
+        || err.contains("code 702")
+        || err.contains("code 719")
+        || err.contains("ILLEGAL_ADDRESS")
+}
+
+fn maybe_self_heal_cuda_fault(err: &str) {
+    if is_fatal_cuda_context_fault(err) {
+        tracing::error!(
+            "Fatal CUDA context fault detected ({err}); exiting in 200ms so Docker restarts with a fresh GPU context."
+        );
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::process::exit(1);
+        });
+    }
+}
+
 fn get_or_load_model(
     state: &Arc<AppState>,
     model_name: &str,
@@ -940,6 +963,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 Ok(pair) => pair,
                 Err(e) => {
                     tracing::error!("openai_chat load error for {model_name}: {e}");
+                    maybe_self_heal_cuda_fault(&e);
                     let err_json = serde_json::json!({"error": {"message": e, "type": "server_error"}}).to_string();
                     let _ = tx.blocking_send(Ok(Event::default().data(err_json)));
                     return;
@@ -1232,6 +1256,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 }
                 Err(e) => {
                     tracing::error!("openai_chat generation error for {model_name}: {e}");
+                    maybe_self_heal_cuda_fault(&e.to_string());
                     let err_chunk = serde_json::json!({
                         "error": {"message": e.to_string(), "type": "invalid_request_error"}
                     });
@@ -1330,7 +1355,10 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             )
                 .into_response()
         }
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {"message": e}}))).into_response(),
+        Ok(Err(e)) => {
+            maybe_self_heal_cuda_fault(&e);
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {"message": e}}))).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": {"message": e.to_string()}}))).into_response(),
     }
 }

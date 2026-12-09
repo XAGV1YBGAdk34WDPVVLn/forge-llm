@@ -251,7 +251,8 @@ impl ModelConfig {
     }
 
     /// Recommend the largest safe context window tier (`4k`–`128k`) for the current hardware & model
-    /// without pushing a 100%-GPU model into Hybrid mode or starving Hybrid Tier-0 VRAM layers.
+    /// without pushing a 100%-GPU model into Hybrid mode, starving Hybrid Tier-0 VRAM layers,
+    /// or triggering WDDM/CUDA OOM/faults on 8–12 GB GPUs (e.g., RTX 3000 / 4060 / 4070).
     pub fn recommend_context_len(
         &self,
         free_vram_bytes: Option<usize>,
@@ -259,27 +260,40 @@ impl ModelConfig {
     ) -> usize {
         let native = self.native_max_seq_len.max(512);
         let kv_bpt = self.kv_bytes_per_token().max(1);
-        let reserve = 1024usize * 1024 * 1024; // 1 GiB headroom for activations/OS
-        let kv_budget = match free_vram_bytes {
+        let is_wsl_dxg = std::path::Path::new("/dev/dxg").exists();
+        let gib = 1024usize * 1024 * 1024;
+        let (kv_budget, hw_cap) = match free_vram_bytes {
             Some(free_vram) => {
-                if model_weight_bytes.saturating_add(reserve) < free_vram {
+                // Match gpu_runtime.rs: reserve 2 GiB on WSL2/WDDM or <= 12 GiB GPUs, 1 GiB otherwise.
+                let reserve = if is_wsl_dxg || free_vram <= 13 * gib { 2 * gib } else { gib };
+                let is_full_gpu = model_weight_bytes.saturating_add(reserve) < free_vram;
+                if is_full_gpu {
                     let headroom = free_vram - model_weight_bytes - reserve;
-                    ((headroom * 3) / 4).min(4usize * 1024 * 1024 * 1024)
+                    let budget = ((headroom * 3) / 4).min(4 * gib);
+                    let cap = if free_vram <= 9 * gib { 32_768 } else { 131_072 };
+                    (budget, cap)
                 } else {
-                    // Hybrid GPU+RAM: keep KV compact (~10% of VRAM, max 1.5 GiB) to maximize Tier-0 layers
-                    (free_vram / 10).min(1536usize * 1024 * 1024)
+                    // Hybrid GPU+RAM: keep KV compact (~10% of VRAM) and cap safely on 8-12 GiB GPUs
+                    let budget = (free_vram / 10).min(1536 * 1024 * 1024);
+                    let cap = if free_vram <= 9 * gib {
+                        16_384
+                    } else if free_vram <= 13 * gib {
+                        32_768
+                    } else {
+                        65_536
+                    };
+                    (budget, cap)
                 }
             }
             None => {
                 // CPU-only: cap KV at 1 GiB and <= 32k to keep CPU prefill responsive
-                1024usize * 1024 * 1024
+                (gib, 32_768)
             }
         };
-        let cpu_cap = if free_vram_bytes.is_none() { 32_768 } else { 131_072 };
         let tiers: [usize; 6] = [4_096, 8_192, 16_384, 32_768, 65_536, 131_072];
         let mut best = native.min(4_096);
         for &t in &tiers {
-            if t > native || t > cpu_cap {
+            if t > native || t > hw_cap {
                 break;
             }
             if t.saturating_mul(kv_bpt) <= kv_budget {
