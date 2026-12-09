@@ -81,7 +81,7 @@ class StatusBar:
             return
         self._rows, self._cols = size.lines, size.columns
         self._active = True
-        self._apply_scroll_region()
+        self._apply_scroll_region(place_cursor_inside=True)
         atexit.register(self.stop)
         if hasattr(signal, "SIGWINCH"):
             try:
@@ -109,8 +109,8 @@ class StatusBar:
                 pass
         with self._lock:
             try:
-                # Clear bottom bar, reset scroll region to full screen, park cursor cleanly.
-                sys.stdout.write(f"\x1b7\x1b[{self._rows};1H\x1b[2K\x1b[r\x1b8")
+                # Reset scroll region to full screen, clear bottom bar, and leave cursor on bottom row.
+                sys.stdout.write(f"\x1b[r\x1b[{self._rows};1H\x1b[2K")
                 sys.stdout.flush()
             except Exception:
                 pass
@@ -119,14 +119,20 @@ class StatusBar:
         size = shutil.get_terminal_size((80, 24))
         if size.lines >= 8 and size.columns >= 24:
             self._rows, self._cols = size.lines, size.columns
-            self._apply_scroll_region()
+            self._apply_scroll_region(place_cursor_inside=True)
             self.refresh()
 
-    def _apply_scroll_region(self) -> None:
+    def _apply_scroll_region(self, place_cursor_inside: bool = True) -> None:
         with self._lock:
             try:
-                # Set scroll region to rows 1..(H-1) and ensure cursor stays inside it.
-                sys.stdout.write(f"\x1b7\x1b[1;{self._rows - 1}r\x1b8")
+                # VT100/xterm rule: DECSTBM (`\x1b[1;H-1r`) resets cursor to (1,1).
+                # NEVER restore a pre-existing cursor that was on row H (outside the scroll region!),
+                # because printing `\n` below the bottom margin does NOT scroll and collapses all
+                # output onto a single line. Always park the cursor INSIDE rows 1..(H-1).
+                if place_cursor_inside:
+                    sys.stdout.write(f"\n\x1b[1;{self._rows - 1}r\x1b[{self._rows - 1};1H")
+                else:
+                    sys.stdout.write(f"\x1b[1;{self._rows - 1}r\x1b[{self._rows - 1};1H")
                 sys.stdout.flush()
             except Exception:
                 pass

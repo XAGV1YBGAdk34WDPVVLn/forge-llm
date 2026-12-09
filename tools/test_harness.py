@@ -477,6 +477,84 @@ def test_layer4_cli_and_workspace_tools() -> str:
         sb.finish_task("subagent:research")
         assert "ready" in sb.format_line(max_cols=80)
 
+        # Real PTY + VT100 DECSTBM regression test: cursor starting on bottom row (row 24)
+        # MUST be moved inside rows 1..23 so output scrolls normally instead of collapsing onto 1 line!
+        import fcntl
+        import os
+        import pty
+        import re as _re
+        import struct
+        import termios
+
+        m_fd, s_fd = pty.openpty()
+        fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        pty_code = (
+            "import sys; sys.path.insert(0, 'tools'); "
+            "from nk_cli.statusbar import StatusBar; "
+            "sb = StatusBar(enabled=True); sb.set_idle_info('m', 'code', 10.0); sb.start(); "
+            "[print(f'ROW_CHECK_{k}', flush=True) for k in range(1, 6)]; sb.stop()"
+        )
+        p_pty = subprocess.Popen(
+            [sys.executable, "-c", pty_code],
+            stdin=s_fd, stdout=s_fd, stderr=s_fd, close_fds=True, cwd=str(Path(__file__).resolve().parent.parent),
+        )
+        os.close(s_fd)
+        raw_pty = b""
+        while True:
+            try:
+                ch_b = os.read(m_fd, 4096)
+                if not ch_b:
+                    break
+                raw_pty += ch_b
+            except OSError:
+                break
+        os.close(m_fd)
+        p_pty.wait(timeout=5)
+        txt_pty = raw_pty.decode("utf-8", errors="replace")
+        scr = [[" "] * 80 for _ in range(24)]
+        rr, cc, top_m, bot_m, sv = 23, 0, 0, 23, (23, 0)
+        idx_p = 0
+        while idx_p < len(txt_pty):
+            ch_p = txt_pty[idx_p]
+            if ch_p == "\x1b":
+                if idx_p + 1 < len(txt_pty) and txt_pty[idx_p + 1] == "7":
+                    sv = (rr, cc); idx_p += 2; continue
+                if idx_p + 1 < len(txt_pty) and txt_pty[idx_p + 1] == "8":
+                    rr, cc = sv; idx_p += 2; continue
+                m_csi = _re.match(r"\x1b\[([0-9;]*)([A-Za-z])", txt_pty[idx_p:])
+                if m_csi:
+                    ps = [int(x) for x in m_csi.group(1).split(";") if x] if m_csi.group(1) else []
+                    cm_c = m_csi.group(2)
+                    if cm_c == "r":
+                        top_m = (ps[0] - 1) if len(ps) >= 1 else 0
+                        bot_m = (ps[1] - 1) if len(ps) >= 2 else 23
+                        rr, cc = 0, 0
+                    elif cm_c == "H":
+                        rr = max(0, min(23, (ps[0] - 1) if len(ps) >= 1 else 0))
+                        cc = max(0, min(79, (ps[1] - 1) if len(ps) >= 2 else 0))
+                    elif cm_c == "K":
+                        scr[rr] = [" "] * 80
+                    idx_p += len(m_csi.group(0))
+                    continue
+                idx_p += 1
+                continue
+            if ch_p == "\r":
+                cc = 0
+            elif ch_p == "\n":
+                if rr == bot_m:
+                    scr[top_m:bot_m] = scr[top_m + 1:bot_m + 1]
+                    scr[bot_m] = [" "] * 80
+                elif rr < 23:
+                    rr += 1
+            elif ch_p >= " " and cc < 80:
+                scr[rr][cc] = ch_p
+                cc += 1
+            idx_p += 1
+        scr_lines = ["".join(r_row).rstrip() for r_row in scr]
+        row_map = {k: i + 1 for i, ln in enumerate(scr_lines) for k in range(1, 6) if f"ROW_CHECK_{k}" in ln}
+        assert len(row_map) == 5 and len(set(row_map.values())) == 5, f"DECSTBM collapsed lines: {row_map}"
+        assert all(1 <= r <= 23 for r in row_map.values()), f"Output leaked into bottom bar: {row_map}"
+
     # CLI direct commands
     for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
