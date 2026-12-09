@@ -363,136 +363,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
-name = "forge-backend"
-version = "0.1.0"
-dependencies = [
- "forge-core",
-]
-
-[[package]]
-name = "forge-backend-cpu"
-version = "0.1.0"
-dependencies = [
- "forge-backend",
- "forge-core",
- "rayon",
-]
-
-[[package]]
-name = "forge-backend-cuda"
-version = "0.1.0"
-dependencies = [
- "forge-backend",
- "forge-core",
-]
-
-[[package]]
-name = "forge-backend-vulkan"
-version = "0.1.0"
-dependencies = [
- "forge-backend",
- "forge-core",
-]
-
-[[package]]
-name = "forge-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "forge-backend",
- "forge-backend-cpu",
- "forge-backend-cuda",
- "forge-backend-vulkan",
- "forge-core",
- "forge-gguf",
- "forge-hub",
- "forge-model",
- "forge-safetensors",
- "forge-server",
- "forge-tokenizer",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "forge-core"
-version = "0.1.0"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "forge-gguf"
-version = "0.1.0"
-dependencies = [
- "forge-core",
- "memmap2",
-]
-
-[[package]]
-name = "forge-hub"
-version = "0.1.0"
-dependencies = [
- "forge-core",
- "forge-gguf",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
-]
-
-[[package]]
-name = "forge-model"
-version = "0.1.0"
-dependencies = [
- "forge-backend",
- "forge-core",
- "forge-gguf",
- "forge-tokenizer",
-]
-
-[[package]]
-name = "forge-safetensors"
-version = "0.1.0"
-dependencies = [
- "forge-core",
- "forge-gguf",
- "memmap2",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "forge-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "forge-backend",
- "forge-core",
- "forge-hub",
- "forge-model",
- "futures-core",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "forge-tokenizer"
-version = "0.1.0"
-dependencies = [
- "forge-core",
- "minijinja",
- "minijinja-contrib",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -985,6 +855,136 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nk-backend"
+version = "0.1.0"
+dependencies = [
+ "nk-core",
+]
+
+[[package]]
+name = "nk-backend-cpu"
+version = "0.1.0"
+dependencies = [
+ "nk-backend",
+ "nk-core",
+ "rayon",
+]
+
+[[package]]
+name = "nk-backend-cuda"
+version = "0.1.0"
+dependencies = [
+ "nk-backend",
+ "nk-core",
+]
+
+[[package]]
+name = "nk-backend-vulkan"
+version = "0.1.0"
+dependencies = [
+ "nk-backend",
+ "nk-core",
+]
+
+[[package]]
+name = "nk-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nk-backend",
+ "nk-backend-cpu",
+ "nk-backend-cuda",
+ "nk-backend-vulkan",
+ "nk-core",
+ "nk-gguf",
+ "nk-hub",
+ "nk-model",
+ "nk-safetensors",
+ "nk-server",
+ "nk-tokenizer",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "nk-core"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "nk-gguf"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "nk-core",
+]
+
+[[package]]
+name = "nk-hub"
+version = "0.1.0"
+dependencies = [
+ "nk-core",
+ "nk-gguf",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "nk-model"
+version = "0.1.0"
+dependencies = [
+ "nk-backend",
+ "nk-core",
+ "nk-gguf",
+ "nk-tokenizer",
+]
+
+[[package]]
+name = "nk-safetensors"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "nk-core",
+ "nk-gguf",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nk-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-core",
+ "nk-backend",
+ "nk-core",
+ "nk-hub",
+ "nk-model",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "nk-tokenizer"
+version = "0.1.0"
+dependencies = [
+ "minijinja",
+ "minijinja-contrib",
+ "nk-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

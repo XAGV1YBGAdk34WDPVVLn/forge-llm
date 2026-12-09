@@ -1,0 +1,18 @@
+[package]
+name = "nk-backend-vulkan"
+description = "Cross-vendor Vulkan/SPIR-V compute shader backend for Intel, AMD, and NVIDIA GPUs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+vulkan = []
+
+[dependencies]
+nk-core.workspace = true
+nk-backend.workspace = true

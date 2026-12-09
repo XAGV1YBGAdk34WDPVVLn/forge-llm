@@ -32,7 +32,7 @@ fixtures/perf_ledger.db
 .agents/
 AGENTS.md
 CLAUDE.md
-FORGE.md
+NULKAST.md
 
 # Editor & OS files
 .vscode/

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ForgeLLM — Local Rust Inference Hub</title>
+  <title>NulKast-LLM — Local Rust Inference Hub</title>
   <style>
     :root {
       --bg: #0d1017; --card: #151a24; --card2: #1b2230; --border: #283142;
@@ -98,7 +98,7 @@
 </head>
 <body>
   <header>
-    <div><strong>ForgeLLM</strong> <span id="health" class="muted">connecting...</span></div>
+    <div><strong>NulKast-LLM</strong> <span id="health" class="muted">connecting...</span></div>
     <nav class="nav">
       <button class="tab active" data-tab="discover">Model Explorer</button>
       <button class="tab" data-tab="jobs" id="jobsTabBtn">Jobs (<span id="jobsCount">0</span>)</button>
@@ -547,7 +547,7 @@
             if (payload === '[DONE]') continue;
             try {
               const obj = JSON.parse(payload);
-              if (obj.forge_perf) perf = obj.forge_perf;
+              if (obj.nk_perf) perf = obj.nk_perf;
               const delta = obj.choices?.[0]?.delta?.content;
               if (delta) $('output').textContent += delta;
             } catch {}

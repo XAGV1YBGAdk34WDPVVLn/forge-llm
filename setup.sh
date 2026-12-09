@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# ForgeLLM One-Command Auto-Detecting Setup Script
+# NulKast-LLM One-Command Auto-Detecting Setup Script
 # Detects CPU SIMD, NVIDIA CUDA (nvidia-container-toolkit), and Vulkan (/dev/dri),
-# builds ForgeLLM inside Docker (zero host Rust/CUDA toolchain needed),
-# starts the OpenAI/Ollama server + Web UI on :8205, and installs the `forge` CLI.
+# builds NulKast-LLM inside Docker (zero host Rust/CUDA toolchain needed),
+# starts the OpenAI/Ollama server + Web UI on :8205, and installs the `nk` CLI.
 #
 # Usage:
 #   ./setup.sh            # Auto-detect best backend (CUDA -> Vulkan -> CPU)
@@ -20,8 +20,8 @@ cd "$REPO_DIR"
 MODE="auto"
 CHECK_ONLY=0
 AUTO_YES=0
-PORT="${FORGE_PORT:-8205}"
-CONTAINER_NAME="forge-llm-ui"
+PORT="${NULKAST_PORT:-8205}"
+CONTAINER_NAME="nulkast-llm-ui"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -50,12 +50,12 @@ CYAN='\033[36m'
 RED='\033[31m'
 RESET='\033[0m'
 
-info()  { printf "${CYAN}[forge-setup]${RESET} %s\n" "$*"; }
+info()  { printf "${CYAN}[nk-setup]${RESET} %s\n" "$*"; }
 ok()    { printf "${GREEN}[  OK  ]${RESET} %s\n" "$*"; }
 warn()  { printf "${YELLOW}[ WARN ]${RESET} %s\n" "$*"; }
 err()   { printf "${RED}[ERROR ]${RESET} %s\n" "$*" >&2; }
 
-printf "\n${BOLD}ForgeLLM Setup & Hardware Auto-Detection${RESET}\n"
+printf "\n${BOLD}NulKast-LLM Setup & Hardware Auto-Detection${RESET}\n"
 printf "${DIM}Workspace: %s${RESET}\n\n" "$REPO_DIR"
 
 # 1. Prerequisites
@@ -213,15 +213,15 @@ if [[ $CHECK_ONLY -eq 1 ]]; then
 fi
 
 # 4. Build Docker dev image & native release binary
-info "Building Docker toolchain image (forge-dev)..."
-docker compose build forge-dev >/dev/null
+info "Building Docker toolchain image (nk-dev)..."
+docker compose build nk-dev >/dev/null
 ok "Docker toolchain image ready"
 
-info "Compiling native-optimized ForgeLLM release binary inside Docker..."
-docker compose run --rm -e RUSTFLAGS="-C target-cpu=native" forge-dev cargo build --release --bin forge
-ok "Release binary compiled (target/release/forge)"
+info "Compiling native-optimized NulKast-LLM release binary inside Docker..."
+docker compose run --rm -e RUSTFLAGS="-C target-cpu=native" nk-dev cargo build --release --bin nk
+ok "Release binary compiled (target/release/nk)"
 
-# 5. Start / Recreate ForgeLLM Server Container
+# 5. Start / Recreate NulKast-LLM Server Container
 DOCKER_GPU_ARGS=()
 BACKEND_ENV="auto"
 if [[ "$SELECTED" == "cuda" ]]; then
@@ -235,13 +235,13 @@ else
   BACKEND_ENV="cpu"
 fi
 
-info "Starting ForgeLLM server container (${CONTAINER_NAME}) on http://localhost:${PORT}..."
+info "Starting NulKast-LLM server container (${CONTAINER_NAME}) on http://localhost:${PORT}..."
 docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
 # Ensure named volumes exist (match docker-compose.yml volume naming)
 COMPOSE_PROJ="$(basename "$REPO_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
-MODELS_VOL="${COMPOSE_PROJ}_forge-models"
-TARGET_VOL="${COMPOSE_PROJ}_forge-cargo-target"
+MODELS_VOL="${COMPOSE_PROJ}_nk-models"
+TARGET_VOL="${COMPOSE_PROJ}_nk-cargo-target"
 
 docker run -d \
   --name "$CONTAINER_NAME" \
@@ -250,20 +250,20 @@ docker run -d \
   -v "${REPO_DIR}:/workspace" \
   -v "${TARGET_VOL}:/workspace/target" \
   -v "${MODELS_VOL}:/data/models" \
-  -e FORGE_HOST=0.0.0.0 \
-  -e FORGE_PORT=8205 \
-  -e FORGE_DATA_DIR=/data/models \
-  -e FORGE_WEB_DIR=/workspace/web \
-  -e FORGE_BACKEND="$BACKEND_ENV" \
+  -e NULKAST_HOST=0.0.0.0 \
+  -e NULKAST_PORT=8205 \
+  -e NULKAST_DATA_DIR=/data/models \
+  -e NULKAST_WEB_DIR=/workspace/web \
+  -e NULKAST_BACKEND="$BACKEND_ENV" \
   "${DOCKER_GPU_ARGS[@]}" \
-  forge-llm-dev:cpu \
-  /workspace/target/release/forge serve >/dev/null
+  nulkast-llm-dev:cpu \
+  /workspace/target/release/nk serve >/dev/null
 
-# 6. Install `forge` CLI symlink into ~/.local/bin
+# 6. Install `nk` CLI symlink into ~/.local/bin
 mkdir -p "$HOME/.local/bin"
-chmod +x "$REPO_DIR/tools/forge_shell.py"
-ln -sfn "$REPO_DIR/tools/forge_shell.py" "$HOME/.local/bin/forge"
-ok "Installed 'forge' CLI -> $HOME/.local/bin/forge"
+chmod +x "$REPO_DIR/tools/nk_shell.py"
+ln -sfn "$REPO_DIR/tools/nk_shell.py" "$HOME/.local/bin/nk"
+ok "Installed 'nk' CLI -> $HOME/.local/bin/nk"
 
 if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
   warn "$HOME/.local/bin is not in your PATH. Add this line to ~/.bashrc or ~/.zshrc:"
@@ -285,14 +285,14 @@ if [[ $READY -ne 1 ]]; then
   err "Server did not respond on :${PORT}. Check logs: docker logs ${CONTAINER_NAME}"
   exit 1
 fi
-ok "ForgeLLM server is live at http://localhost:${PORT}"
+ok "NulKast-LLM server is live at http://localhost:${PORT}"
 
 printf "\n"
-"$REPO_DIR/tools/forge_shell.py" diag || true
+"$REPO_DIR/tools/nk_shell.py" diag || true
 printf "\n"
-"$REPO_DIR/tools/forge_shell.py" recommend || true
+"$REPO_DIR/tools/nk_shell.py" recommend || true
 printf "\n${BOLD}Quickstart:${RESET}\n"
 printf "  Web UI          : ${CYAN}http://localhost:%s${RESET}\n" "$PORT"
-printf "  Interactive CLI : ${GREEN}forge${RESET}\n"
-printf "  Diagnostics     : ${GREEN}forge diag${RESET}  |  Hardware Advisor: ${GREEN}forge recommend${RESET}  |  Bench: ${GREEN}forge bench${RESET}\n"
-printf "  OpenCode Setup  : ${GREEN}forge opencode-config${RESET}\n\n"
+printf "  Interactive CLI : ${GREEN}nk${RESET}\n"
+printf "  Diagnostics     : ${GREEN}nk diag${RESET}  |  Hardware Advisor: ${GREEN}nk recommend${RESET}  |  Bench: ${GREEN}nk bench${RESET}\n"
+printf "  OpenCode Setup  : ${GREEN}nk opencode-config${RESET}\n\n"

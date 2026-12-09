@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/forge-core",
-    "crates/forge-gguf",
-    "crates/forge-safetensors",
-    "crates/forge-tokenizer",
-    "crates/forge-backend",
-    "crates/forge-backend-cpu",
-    "crates/forge-backend-cuda",
-    "crates/forge-backend-vulkan",
-    "crates/forge-model",
-    "crates/forge-hub",
-    "crates/forge-server",
-    "crates/forge-cli",
+    "crates/nk-core",
+    "crates/nk-gguf",
+    "crates/nk-safetensors",
+    "crates/nk-tokenizer",
+    "crates/nk-backend",
+    "crates/nk-backend-cpu",
+    "crates/nk-backend-cuda",
+    "crates/nk-backend-vulkan",
+    "crates/nk-model",
+    "crates/nk-hub",
+    "crates/nk-server",
+    "crates/nk-cli",
 ]
 
 [workspace.package]
@@ -34,17 +34,17 @@ chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
 # Internal crates
-forge-core = { path = "crates/forge-core" }
-forge-gguf = { path = "crates/forge-gguf" }
-forge-safetensors = { path = "crates/forge-safetensors" }
-forge-tokenizer = { path = "crates/forge-tokenizer" }
-forge-backend = { path = "crates/forge-backend" }
-forge-backend-cpu = { path = "crates/forge-backend-cpu" }
-forge-backend-cuda = { path = "crates/forge-backend-cuda" }
-forge-backend-vulkan = { path = "crates/forge-backend-vulkan" }
-forge-model = { path = "crates/forge-model" }
-forge-hub = { path = "crates/forge-hub" }
-forge-server = { path = "crates/forge-server" }
+nk-core = { path = "crates/nk-core" }
+nk-gguf = { path = "crates/nk-gguf" }
+nk-safetensors = { path = "crates/nk-safetensors" }
+nk-tokenizer = { path = "crates/nk-tokenizer" }
+nk-backend = { path = "crates/nk-backend" }
+nk-backend-cpu = { path = "crates/nk-backend-cpu" }
+nk-backend-cuda = { path = "crates/nk-backend-cuda" }
+nk-backend-vulkan = { path = "crates/nk-backend-vulkan" }
+nk-model = { path = "crates/nk-model" }
+nk-hub = { path = "crates/nk-hub" }
+nk-server = { path = "crates/nk-server" }
 
 # Minimal, audited external dependencies
 thiserror = "2"

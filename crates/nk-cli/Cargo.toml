@@ -1,0 +1,36 @@
+[package]
+name = "nk-cli"
+description = "Unified NulKast-LLM CLI binary (pull, run, serve, list, rm, info, convert, quantize, bench)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nk"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cuda = []
+vulkan = ["dep:nk-backend-vulkan", "nk-backend-vulkan/vulkan"]
+
+[dependencies]
+nk-core.workspace = true
+nk-gguf.workspace = true
+nk-safetensors.workspace = true
+nk-tokenizer.workspace = true
+nk-backend.workspace = true
+nk-backend-cpu.workspace = true
+nk-backend-cuda.workspace = true
+nk-backend-vulkan = { workspace = true, optional = true }
+nk-model.workspace = true
+nk-hub.workspace = true
+nk-server.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

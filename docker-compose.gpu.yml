@@ -6,11 +6,11 @@
 #   - Host NVIDIA driver installed (nvidia-smi works)
 #   - nvidia-container-toolkit installed and configured (`sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`)
 #
-# Without this override, ForgeLLM runs automatically on optimized multi-threaded CPU SIMD
+# Without this override, NulKast-LLM runs automatically on optimized multi-threaded CPU SIMD
 # with batched GEMM prefill and automatic KV/SSM prefix caching (zero configuration required).
 
 services:
-  forge-server:
+  nk-server:
     devices:
       - /dev/dri:/dev/dri
     deploy:

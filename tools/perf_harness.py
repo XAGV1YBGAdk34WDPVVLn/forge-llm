@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ForgeLLM SQLite WAL Performance & Regression Ledger.
+"""NulKast-LLM SQLite WAL Performance & Regression Ledger.
 
 Tracks prefill tok/s, decode tok/s, TTFT, VRAM usage, and effective memory
 bandwidth (GB/s) across CPU SIMD, CUDA (sm_120), and Vulkan backends.
@@ -101,7 +101,7 @@ def cmd_check_regression(backend: str, model: str, quant: str, threshold_pct: fl
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="ForgeLLM Performance Ledger")
+    p = argparse.ArgumentParser(description="NulKast-LLM Performance Ledger")
     sub = p.add_subparsers(dest="cmd", required=True)
     rec = sub.add_parser("record")
     rec.add_argument("--backend", required=True)

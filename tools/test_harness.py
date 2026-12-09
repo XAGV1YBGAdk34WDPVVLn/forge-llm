@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ForgeLLM 5-Layer Automated Test Harness.
+"""NulKast-LLM 5-Layer Automated Test Harness.
 
 Zero external dependencies (Python 3 stdlib only).
 Validates architecture invariants, Rust unit/SIMD parity, live HTTP/SSE/OpenAI/Ollama
@@ -21,9 +21,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
-import forge_context  # noqa: E402
-import forge_shell  # noqa: E402
-import forge_tools  # noqa: E402
+import nk_context  # noqa: E402
+import nk_shell  # noqa: E402
+import nk_tools  # noqa: E402
 
 SERVER_URL = "http://127.0.0.1:8205"
 
@@ -38,7 +38,7 @@ def run_step(name: str, fn) -> tuple[bool, str, float]:
 
 
 def test_layer1_arch_qa() -> str:
-    res = subprocess.run(["python3", str(ROOT / "tools/forge_dev.py"), "qa"], capture_output=True, text=True)
+    res = subprocess.run(["python3", str(ROOT / "tools/nk_dev.py"), "qa"], capture_output=True, text=True)
     if res.returncode != 0:
         raise AssertionError(res.stdout + res.stderr)
     data = json.loads(res.stdout)
@@ -48,7 +48,7 @@ def test_layer1_arch_qa() -> str:
 
 def test_layer2_rust_tests() -> str:
     res = subprocess.run(
-        ["docker", "compose", "run", "--rm", "forge-dev", "bash", "-c",
+        ["docker", "compose", "run", "--rm", "nk-dev", "bash", "-c",
          "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings"],
         cwd=ROOT,
         capture_output=True,
@@ -62,7 +62,7 @@ def test_layer2_rust_tests() -> str:
 def test_layer3_http_and_sse() -> str:
     # Basic endpoints
     with urllib.request.urlopen(f"{SERVER_URL}/", timeout=5) as r:
-        assert r.status == 200 and "ForgeLLM" in r.read().decode()
+        assert r.status == 200 and "NulKast-LLM" in r.read().decode()
     with urllib.request.urlopen(f"{SERVER_URL}/api/diagnostics", timeout=5) as r:
         diag = json.loads(r.read().decode())
         assert diag["status"] == "ok" and diag["backend"]["threads"] >= 1
@@ -85,7 +85,7 @@ def test_layer3_http_and_sse() -> str:
         data=json.dumps({
             "model": model_id,
             "messages": [{"role": "user", "content": "Say hi in 2 words."}],
-            "tools": forge_tools.AGENT_TOOLS[:2],
+            "tools": nk_tools.AGENT_TOOLS[:2],
             "max_tokens": 12,
             "temperature": 0.0,
             "stream": True,
@@ -110,7 +110,7 @@ def test_layer3_http_and_sse() -> str:
                 saw_done = True
                 break
             obj = json.loads(payload)
-            if obj.get("forge_status", {}).get("phase") == "prefill":
+            if obj.get("nk_status", {}).get("phase") == "prefill":
                 saw_prefill = True
             if (obj.get("choices") or [{}])[0].get("delta", {}).get("content"):
                 saw_token = True
@@ -124,7 +124,7 @@ def test_layer3_http_and_sse() -> str:
 def test_layer4_cli_and_workspace_tools() -> str:
     with tempfile.TemporaryDirectory() as td:
         ws = Path(td)
-        wt = forge_tools.WorkspaceTools(ws, auto_approve_shell=True)
+        wt = nk_tools.WorkspaceTools(ws, auto_approve_shell=True)
 
         # Security: path traversal & non-HTTP web_fetch schemes MUST be blocked
         esc = wt.execute("read_file", {"path": "../../etc/passwd"})
@@ -163,7 +163,7 @@ def test_layer4_cli_and_workspace_tools() -> str:
             wf_html = wt.execute("web_fetch", {"url": f"http://127.0.0.1:{port}/page"})
             assert "Hello World" in wf_html and "<style>" not in wf_html, wf_html
             # Verify jq fallback shim directly (works identically even if host lacks `jq`)
-            shim_dir = forge_tools._build_jq_shim_dir()
+            shim_dir = nk_tools._build_jq_shim_dir()
             shim_res = subprocess.run(
                 [f"{shim_dir}/jq", "-r", ".market_data.market_cap.usd"],
                 input=json.dumps({"market_data": {"market_cap": {"usd": 176001226239}}}),
@@ -190,18 +190,18 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert not (ws / "docs/report.html").exists(), "Undo failed"
 
         # Repo map + pinned rules
-        (ws / "FORGE.md").write_text("Never delete prod DB.", encoding="utf-8")
-        rmap = forge_context.build_repo_map(ws)
+        (ws / "NULKAST.md").write_text("Never delete prod DB.", encoding="utf-8")
+        rmap = nk_context.build_repo_map(ws)
         assert "src/app.py" in rmap and "compute" in rmap, f"Repo map missed symbol: {rmap}"
-        rules = forge_context.load_project_rules(ws)
+        rules = nk_context.load_project_rules(ws)
         assert rules and "Never delete prod DB" in rules, rules
 
         # Multi-tier compaction: prefix-pinning, WorkingSet dedup, structured 7-section handoff, FTS5 recall
         db_path = ws / "sessions.db"
-        cm = forge_context.ContextManager(ws, db_path=db_path, context_window=600, reserve_tokens=150, keep_recent_msgs=2)
-        wt_ctx = forge_tools.WorkspaceTools(ws, auto_approve_shell=True, context_manager=cm)
+        cm = nk_context.ContextManager(ws, db_path=db_path, context_window=600, reserve_tokens=150, keep_recent_msgs=2)
+        wt_ctx = nk_tools.WorkspaceTools(ws, auto_approve_shell=True, context_manager=cm)
         sid = cm.session_id
-        sys_prompt = "You are Forge, a concise local coding agent."
+        sys_prompt = "You are NulKast, a concise local coding agent."
 
         # Dynamic context sync
         cm.sync_context_window(16384)
@@ -273,7 +273,7 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert "UNIQUE_NEEDLE_9942" in exact, f"read_turn missed verbatim content: {exact}"
 
         # Non-destructive resume + structured state persistence + export
-        cm2 = forge_context.ContextManager(ws, db_path=db_path, keep_recent_msgs=2)
+        cm2 = nk_context.ContextManager(ws, db_path=db_path, keep_recent_msgs=2)
         assert cm2.resume_session(sid) and cm2.compaction_summary is not None
         assert any("Never commit" in c for c in cm2.structured_state["constraints"])
         exported = cm2.export_markdown(ws / "export.md")
@@ -294,7 +294,7 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert f"{m_next.group(1)}:" in md_p2, f"Pagination failed: {md_p2[:120]}"
 
         # 5-file parallel burst (~73KB inside keep_recent_msgs=6) MUST stay strictly under 16K budget!
-        cm_burst = forge_context.ContextManager(
+        cm_burst = nk_context.ContextManager(
             ws, db_path=ws / "burst.db", context_window=16384, reserve_tokens=2048, keep_recent_msgs=6
         )
         cm_burst.append("user", "audit the code in this folder")
@@ -326,7 +326,7 @@ def test_layer4_cli_and_workspace_tools() -> str:
         hint_err = wt.execute("edit_file", {"path": "src/app.py", "target": "def compute():\n    wrong = 99", "replacement": "x"})
         assert "Hint: similar text appears around line 1" in hint_err, f"Missing edit_file hint: {hint_err}"
 
-        cm_page = forge_context.ContextManager(ws, db_path=ws / "page.db", context_window=4096, keep_recent_msgs=2)
+        cm_page = nk_context.ContextManager(ws, db_path=ws / "page.db", context_window=4096, keep_recent_msgs=2)
         cm_page.append("tool", "File: app.py (lines 1-149 of 896)\n1: first_chunk_marker", tool_name="read_file", tool_path="app.py")
         cm_page.append("tool", "File: app.py (lines 150-278 of 896)\n150: second_chunk_marker", tool_name="read_file", tool_path="app.py")
         assert "first_chunk_marker" in cm_page.active_messages[0]["content"], "Disjoint paginated read was erroneously superseded!"
@@ -344,16 +344,16 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert "Dead code bug in scanner.py:185" in (cm_page.compaction_summary or "")
 
         # REPL flag parsing (`-y` / `--yes` / `--yolo` / `--always-yes`, `-m`, and subcommand pass-through)
-        import forge_shell
-        assert forge_shell.parse_repl_flags(["-y"]) == (True, True, None)
-        assert forge_shell.parse_repl_flags(["--yes"]) == (True, True, None)
-        assert forge_shell.parse_repl_flags(["--yolo"]) == (True, True, None)
-        assert forge_shell.parse_repl_flags(["--always-yes", "-m", "qwen4"]) == (True, True, "qwen4")
-        assert forge_shell.parse_repl_flags(["diag"]) == (False, False, None)
-        assert forge_shell.parse_repl_flags(["bench", "qwen4"]) == (False, False, None)
+        import nk_shell
+        assert nk_shell.parse_repl_flags(["-y"]) == (True, True, None)
+        assert nk_shell.parse_repl_flags(["--yes"]) == (True, True, None)
+        assert nk_shell.parse_repl_flags(["--yolo"]) == (True, True, None)
+        assert nk_shell.parse_repl_flags(["--always-yes", "-m", "qwen4"]) == (True, True, "qwen4")
+        assert nk_shell.parse_repl_flags(["diag"]) == (False, False, None)
+        assert nk_shell.parse_repl_flags(["bench", "qwen4"]) == (False, False, None)
 
     # CLI direct commands
-    for cmd in [["forge", "status"], ["forge", "diag"], ["forge", "opencode-config"]]:
+    for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         assert r.returncode == 0, f"{cmd} failed: {r.stderr}"
     return "WorkspaceTools, char-cap pagination, 73KB parallel-burst budget, /shake, /compact, FTS5 & CLI PASS"
@@ -379,8 +379,8 @@ def test_layer5_bench() -> str:
 def test_layer6_live_agent_e2e(all_models: bool = False) -> str:
     """Live E2E 2-turn tool-calling + Jinja + prefix-cache + budget-cap test against installed models."""
     sys.path.insert(0, str(ROOT / "tools"))
-    import forge_context
-    import forge_tools
+    import nk_context
+    import nk_tools
 
     with urllib.request.urlopen(f"{SERVER_URL}/v1/models", timeout=5) as r:
         models = [m["id"] for m in json.loads(r.read().decode()).get("data", [])]
@@ -393,22 +393,22 @@ def test_layer6_live_agent_e2e(all_models: bool = False) -> str:
         ws = Path(td)
         (ws / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
         (ws / "HUGE.md").write_text("\n".join(f"line {i}: " + ("doc " * 60) for i in range(180)), encoding="utf-8")
-        wt = forge_tools.WorkspaceTools(ws, auto_approve_shell=True)
+        wt = nk_tools.WorkspaceTools(ws, auto_approve_shell=True)
         sys_p = (
-            f"You are Forge, a concise coding agent in `{ws}`. "
+            f"You are NulKast, a concise coding agent in `{ws}`. "
             "When asked to inspect code in this workspace, immediately use your tools (list_dir, read_file)."
         )
-        tool_oh = forge_context.estimate_tokens(json.dumps(forge_tools.AGENT_TOOLS, separators=(",", ":"))) + 160
+        tool_oh = nk_context.estimate_tokens(json.dumps(nk_tools.AGENT_TOOLS, separators=(",", ":"))) + 160
 
         for model_id in targets:
-            cm = forge_context.ContextManager(ws, db_path=ws / "e2e.db", context_window=16384)
+            cm = nk_context.ContextManager(ws, db_path=ws / "e2e.db", context_window=16384)
             cm.append("user", "Inspect the files in this directory and tell me what app.py does.")
             req1 = urllib.request.Request(
                 f"{SERVER_URL}/v1/chat/completions",
                 data=json.dumps({
                     "model": model_id,
                     "messages": cm.build_request_messages(sys_p),
-                    "tools": forge_tools.AGENT_TOOLS,
+                    "tools": nk_tools.AGENT_TOOLS,
                     "max_tokens": 256,
                     "temperature": 0.1,
                     "stream": False,
@@ -435,7 +435,7 @@ def test_layer6_live_agent_e2e(all_models: bool = False) -> str:
                 data=json.dumps({
                     "model": model_id,
                     "messages": cm.build_request_messages(sys_p),
-                    "tools": forge_tools.AGENT_TOOLS,
+                    "tools": nk_tools.AGENT_TOOLS,
                     "max_tokens": 192,
                     "temperature": 0.1,
                     "stream": False,
@@ -444,7 +444,7 @@ def test_layer6_live_agent_e2e(all_models: bool = False) -> str:
             )
             with urllib.request.urlopen(req2, timeout=180) as r:
                 r2 = json.loads(r.read().decode())
-            perf2 = r2.get("forge_perf") or {}
+            perf2 = r2.get("nk_perf") or {}
             usage2 = r2.get("usage") or {}
             max_seq = lm.get("max_seq", 16384)
             assert perf2.get("cached_prompt_tokens", 0) > 0, f"{model_id} missed prefix cache on Turn 2: {perf2}"
@@ -458,7 +458,7 @@ def test_layer6_live_agent_e2e(all_models: bool = False) -> str:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="ForgeLLM 6-Layer Automated Test Harness")
+    p = argparse.ArgumentParser(description="NulKast-LLM 6-Layer Automated Test Harness")
     p.add_argument("--skip-rust", action="store_true", help="Skip Docker cargo test/clippy layer")
     p.add_argument("--with-bench", action="store_true", help="Include live /api/bench speed gate")
     p.add_argument("--with-agent", action="store_true", help="Include live 2-turn Jinja tool-calling E2E agent gate")

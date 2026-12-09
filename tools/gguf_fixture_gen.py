@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic GGUF v3 & Quantized Block Fixture Generator for ForgeLLM.
+"""Deterministic GGUF v3 & Quantized Block Fixture Generator for NulKast-LLM.
 
 Generates tiny (<32KB), spec-compliant GGUF v3 binary files and golden numerical
 test vectors (F32, F16, Q8_0, Q4_0) so unit tests and cross-backend parity tests
@@ -108,11 +108,11 @@ def write_tiny_llama_gguf(out_path: Path) -> dict:
     rng = random.Random(42)
     dim = 32
     vocab = 16
-    tokens = ["<bos>", "<eos>", "hello", "world", "forge", "llm", "rust", "cuda", "vulkan", "simd", " ", "!", ".", "?", "a", "b"]
+    tokens = ["<bos>", "<eos>", "hello", "world", "nulkast", "llm", "rust", "cuda", "vulkan", "simd", " ", "!", ".", "?", "a", "b"]
 
     kvs = [
         pack_kv_str("general.architecture", "llama"),
-        pack_kv_str("general.name", "forge-tiny-fixture"),
+        pack_kv_str("general.name", "nk-tiny-fixture"),
         pack_kv_u32("general.alignment", DEFAULT_ALIGNMENT),
         pack_kv_u32("llama.block_count", 1),
         pack_kv_u32("llama.embedding_length", dim),
@@ -237,7 +237,7 @@ def write_quant_vectors(out_path: Path) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate deterministic ForgeLLM GGUF & quantization fixtures")
+    parser = argparse.ArgumentParser(description="Generate deterministic NulKast-LLM GGUF & quantization fixtures")
     parser.add_argument("--out-dir", type=Path, default=Path("fixtures"))
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)

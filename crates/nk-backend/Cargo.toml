@@ -1,0 +1,13 @@
+[package]
+name = "nk-backend"
+description = "Hardware abstraction layer: ComputeBackend trait, DeviceBuffer, and kernel dispatch."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nk-core.workspace = true

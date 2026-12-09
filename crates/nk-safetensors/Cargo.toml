@@ -1,0 +1,17 @@
+[package]
+name = "nk-safetensors"
+description = "Zero-copy Safetensors reader and Hugging Face to GGUF converter/quantizer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nk-core.workspace = true
+nk-gguf.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true

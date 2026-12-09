@@ -1,0 +1,22 @@
+[package]
+name = "nk-server"
+description = "Axum async server implementing OpenAI /v1/*, Ollama /api/*, WebSocket telemetry, and local Web UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nk-core.workspace = true
+nk-model.workspace = true
+nk-hub.workspace = true
+nk-backend.workspace = true
+axum.workspace = true
+futures-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

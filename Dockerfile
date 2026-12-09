@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# ForgeLLM Multi-Stage Docker Toolchain
+# NulKast-LLM Multi-Stage Docker Toolchain
 # Targets:
 #   - dev-cpu : Fast Rust 1.85 builder/tester (CPU SIMD, unit tests, clippy)
 #   - dev-gpu : CUDA 12.8 (Blackwell sm_120) + Vulkan SPIR-V + Rust 1.85
@@ -35,20 +35,20 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/workspace/target \
-    cargo build --release --bin forge && \
-    cp /workspace/target/release/forge /usr/local/bin/forge
+    cargo build --release --bin nk && \
+    cp /workspace/target/release/nk /usr/local/bin/nk
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libvulkan1 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=builder-cpu /usr/local/bin/forge /usr/local/bin/forge
-COPY web /srv/forge/web
-ENV FORGE_HOST=0.0.0.0 \
-    FORGE_PORT=8205 \
-    FORGE_DATA_DIR=/data/models \
-    FORGE_WEB_DIR=/srv/forge/web
+COPY --from=builder-cpu /usr/local/bin/nk /usr/local/bin/nk
+COPY web /srv/nulkast/web
+ENV NULKAST_HOST=0.0.0.0 \
+    NULKAST_PORT=8205 \
+    NULKAST_DATA_DIR=/data/models \
+    NULKAST_WEB_DIR=/srv/nulkast/web
 VOLUME ["/data/models"]
 EXPOSE 8205
-ENTRYPOINT ["/usr/local/bin/forge"]
+ENTRYPOINT ["/usr/local/bin/nk"]
 CMD ["serve"]

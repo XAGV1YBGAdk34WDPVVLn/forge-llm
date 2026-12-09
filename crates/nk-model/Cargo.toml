@@ -1,0 +1,16 @@
+[package]
+name = "nk-model"
+description = "Modular Transformer architectures (Llama, Qwen2, Mistral, Gemma, Phi3), Paged KV Cache, and Sampler."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nk-core.workspace = true
+nk-gguf.workspace = true
+nk-tokenizer.workspace = true
+nk-backend.workspace = true

@@ -1,31 +1,31 @@
 services:
-  forge-dev:
+  nk-dev:
     build:
       context: .
       target: dev-cpu
-    image: forge-llm-dev:cpu
+    image: nulkast-llm-dev:cpu
     working_dir: /workspace
     volumes:
       - .:/workspace
-      - forge-cargo-registry:/usr/local/cargo/registry
-      - forge-cargo-target:/workspace/target
-      - forge-models:/data/models
+      - nk-cargo-registry:/usr/local/cargo/registry
+      - nk-cargo-target:/workspace/target
+      - nk-models:/data/models
     environment:
       - RUST_LOG=info
-      - FORGE_DATA_DIR=/data/models
+      - NULKAST_DATA_DIR=/data/models
 
-  forge-dev-gpu:
+  nk-dev-gpu:
     build:
       context: .
       target: dev-gpu
-    image: forge-llm-dev:gpu
+    image: nulkast-llm-dev:gpu
     profiles: ["gpu"]
     working_dir: /workspace
     volumes:
       - .:/workspace
-      - forge-cargo-registry:/usr/local/cargo/registry
-      - forge-cargo-target-gpu:/workspace/target
-      - forge-models:/data/models
+      - nk-cargo-registry:/usr/local/cargo/registry
+      - nk-cargo-target-gpu:/workspace/target
+      - nk-models:/data/models
     devices:
       - /dev/dri:/dev/dri
     deploy:
@@ -38,26 +38,26 @@ services:
     environment:
       - RUST_LOG=info
       - CUDA_ARCH=sm_120
-      - FORGE_DATA_DIR=/data/models
+      - NULKAST_DATA_DIR=/data/models
 
-  forge-server:
+  nk-server:
     build:
       context: .
       target: runtime
-    image: forge-llm:latest
+    image: nulkast-llm:latest
     profiles: ["serve"]
     ports:
       - "8205:8205"
     volumes:
-      - forge-models:/data/models
+      - nk-models:/data/models
     environment:
-      - FORGE_HOST=0.0.0.0
-      - FORGE_PORT=8205
-      - FORGE_DATA_DIR=/data/models
+      - NULKAST_HOST=0.0.0.0
+      - NULKAST_PORT=8205
+      - NULKAST_DATA_DIR=/data/models
     restart: unless-stopped
 
 volumes:
-  forge-cargo-registry:
-  forge-cargo-target:
-  forge-cargo-target-gpu:
-  forge-models:
+  nk-cargo-registry:
+  nk-cargo-target:
+  nk-cargo-target-gpu:
+  nk-models:
