@@ -52,16 +52,20 @@ cd nulkast-llm
 # Optional: preview detected hardware (CPU SIMD, NVIDIA CUDA, Vulkan /dev/dri) with zero changes
 ./setup.sh --check
 
-# Auto-detect best backend, build inside Docker, start server on :8205, and install `nk` CLI
+# 1-shot full setup: detect GPU/CPU, build in Docker, start :8205, install `nk`, AND auto-download best coding LLM
+./setup.sh --auto-model -y
+
+# Or set up without auto-downloading a model (pick manually later via `nk recommend` / `nk pull`)
 ./setup.sh
 ```
 
 | Hardware | Mode | Command | Notes |
 |---|---|---|---|
-| **Auto-detect** (recommended) | Auto | `./setup.sh` (or `make setup`) | Picks CUDA → Vulkan → CPU gracefully |
-| **NVIDIA GPU** (RTX 30/40/50 / Blackwell) | CUDA | `./setup.sh --cuda` | Offers automatic `nvidia-container-toolkit` install on Ubuntu/Debian/WSL2 (`-y` for non-interactive) |
-| **AMD / Intel / DRI** | Vulkan | `./setup.sh --vulkan` | Passes `/dev/dri` into Docker |
-| **Any x86_64 / ARM64 CPU** | CPU SIMD | `./setup.sh --cpu` | Automatic AVX2+FMA+F16C, batched GEMM prefill, automatic prefix caching |
+| **1-Shot Full Setup** (recommended) | Auto + Model | `./setup.sh --auto-model -y` | Auto-detects GPU/CPU, configures PATH, and downloads the #1 recommended coding LLM for your VRAM/RAM (skips if already installed) |
+| **Auto-detect** (no model pull) | Auto | `./setup.sh` (or `make setup`) | Picks CUDA → Vulkan → CPU gracefully |
+| **NVIDIA GPU** (RTX 30/40/50 / Blackwell) | CUDA | `./setup.sh --cuda --auto-model -y` | Auto-installs `nvidia-container-toolkit` on Ubuntu/Debian/WSL2 |
+| **AMD / Intel / DRI** | Vulkan | `./setup.sh --vulkan --auto-model` | Passes `/dev/dri` into Docker |
+| **Any x86_64 / ARM64 CPU** | CPU SIMD | `./setup.sh --cpu --auto-model` | Automatic AVX2+FMA+F16C, batched GEMM prefill, automatic prefix caching |
 
 When setup completes:
 - **Web UI:** `http://localhost:8205`

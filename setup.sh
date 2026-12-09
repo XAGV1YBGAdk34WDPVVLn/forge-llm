@@ -5,12 +5,14 @@
 # starts the OpenAI/Ollama server + Web UI on :8205, and installs the `nk` CLI.
 #
 # Usage:
-#   ./setup.sh            # Auto-detect best backend (CUDA -> Vulkan -> CPU)
-#   ./setup.sh --check    # Dry-run hardware & Docker readiness report only
-#   ./setup.sh --cuda     # Force NVIDIA CUDA passthrough (offers to install nvidia-container-toolkit)
-#   ./setup.sh --cuda -y  # Same, auto-confirming nvidia-container-toolkit installation
-#   ./setup.sh --vulkan   # Force Vulkan (/dev/dri) passthrough
-#   ./setup.sh --cpu      # Force CPU-only SIMD mode
+#   ./setup.sh                    # Auto-detect best backend (CUDA -> Vulkan -> CPU)
+#   ./setup.sh --auto-model -y    # 1-shot: full setup + auto-pick & download best coding LLM
+#   ./setup.sh --model <spec> -y  # 1-shot: full setup + download a specific model
+#   ./setup.sh --check            # Dry-run hardware & Docker readiness report only
+#   ./setup.sh --cuda             # Force NVIDIA CUDA passthrough (offers nvidia-container-toolkit)
+#   ./setup.sh --cuda -y          # Same, auto-confirming nvidia-container-toolkit installation
+#   ./setup.sh --vulkan           # Force Vulkan (/dev/dri) passthrough
+#   ./setup.sh --cpu              # Force CPU-only SIMD mode
 
 set -euo pipefail
 
@@ -20,6 +22,8 @@ cd "$REPO_DIR"
 MODE="auto"
 CHECK_ONLY=0
 AUTO_YES=0
+AUTO_MODEL=0
+EXPLICIT_MODEL=""
 PORT="${NULKAST_PORT:-8205}"
 CONTAINER_NAME="nulkast-llm-ui"
 
@@ -31,8 +35,23 @@ while [[ $# -gt 0 ]]; do
     --cpu)    MODE="cpu"; shift ;;
     --check)  CHECK_ONLY=1; shift ;;
     -y|--yes) AUTO_YES=1; shift ;;
+    --auto-model|--pull|--install-model) AUTO_MODEL=1; shift ;;
+    --model)
+      if [[ $# -lt 2 ]]; then
+        echo "Option --model requires a model spec argument." >&2
+        exit 1
+      fi
+      AUTO_MODEL=1
+      EXPLICIT_MODEL="$2"
+      shift 2
+      ;;
+    --model=*)
+      AUTO_MODEL=1
+      EXPLICIT_MODEL="${1#*=}"
+      shift
+      ;;
     -h|--help)
-      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -266,8 +285,21 @@ ln -sfn "$REPO_DIR/tools/nk_shell.py" "$HOME/.local/bin/nk"
 ok "Installed 'nk' CLI -> $HOME/.local/bin/nk"
 
 if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
-  warn "$HOME/.local/bin is not in your PATH. Add this line to ~/.bashrc or ~/.zshrc:"
-  printf "  export PATH=\"\$HOME/.local/bin:\$PATH\"\n"
+  if [[ $AUTO_YES -eq 1 ]]; then
+    for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+      if [[ -f "$rc" ]] && ! grep -q '\.local/bin' "$rc" 2>/dev/null; then
+        printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"
+        ok "Added ~/.local/bin to $rc"
+      fi
+    done
+    if [[ ! -f "$HOME/.bashrc" && ! -f "$HOME/.zshrc" ]]; then
+      printf 'export PATH="$HOME/.local/bin:$PATH"\n' >> "$HOME/.bashrc"
+      ok "Created ~/.bashrc with ~/.local/bin in PATH"
+    fi
+  else
+    warn "$HOME/.local/bin is not in your PATH. Add this line to ~/.bashrc or ~/.zshrc:"
+    printf "  export PATH=\"\$HOME/.local/bin:\$PATH\"\n"
+  fi
 fi
 
 # 7. Wait for server health
@@ -291,8 +323,61 @@ printf "\n"
 "$REPO_DIR/tools/nk_shell.py" diag || true
 printf "\n"
 "$REPO_DIR/tools/nk_shell.py" recommend || true
+
+# 8. Optional 1-Shot Auto-Model Selection & Download (--auto-model / --model <spec>)
+if [[ $AUTO_MODEL -eq 1 ]]; then
+  printf "\n"
+  PICKED_INFO="$(
+    NULKAST_URL="http://127.0.0.1:${PORT}" EXPLICIT_MODEL="$EXPLICIT_MODEL" python3 - <<'PY'
+import json, os, sys, urllib.request
+
+base = os.environ["NULKAST_URL"]
+explicit = os.environ.get("EXPLICIT_MODEL", "").strip()
+try:
+    with urllib.request.urlopen(f"{base}/api/tags", timeout=5) as r:
+        installed = {m["name"] for m in json.loads(r.read().decode()).get("models", [])}
+except Exception:
+    installed = set()
+
+if explicit:
+    status = "installed" if explicit in installed else "pull"
+    print(f"{status}\t{explicit}\tExplicitly requested model")
+    sys.exit(0)
+
+try:
+    with urllib.request.urlopen(f"{base}/api/hardware", timeout=5) as r:
+        hw = json.loads(r.read().decode())
+except Exception as e:
+    print(f"error\t\tFailed to query /api/hardware: {e}")
+    sys.exit(0)
+
+recs = hw.get("recommendations") or []
+if not recs:
+    print("error\t\tNo model recommendations returned by /api/hardware")
+    sys.exit(0)
+
+top = recs[0]
+spec = top.get("pull", "").strip()
+role = f"{top.get('role', 'Recommended Coder')} ({top.get('size_gb', '?')} GiB · {top.get('tier', 'auto')})"
+status = "installed" if spec in installed else "pull"
+print(f"{status}\t{spec}\t{role}")
+PY
+  )"
+  IFS=$'\t' read -r PICK_STATUS PICK_MODEL PICK_DESC <<< "$PICKED_INFO"
+  if [[ "$PICK_STATUS" == "installed" ]]; then
+    ok "Best coding model already installed: ${PICK_MODEL} (${PICK_DESC})"
+  elif [[ "$PICK_STATUS" == "pull" && -n "$PICK_MODEL" ]]; then
+    info "Auto-selected best coding model for this hardware: ${PICK_DESC}"
+    info "Downloading ${PICK_MODEL}..."
+    NULKAST_URL="http://127.0.0.1:${PORT}" "$REPO_DIR/tools/nk_shell.py" pull "$PICK_MODEL"
+    ok "Downloaded & verified ${PICK_MODEL}"
+  else
+    warn "Auto-model selection skipped: ${PICK_DESC:-unknown error}"
+  fi
+fi
+
 printf "\n${BOLD}Quickstart:${RESET}\n"
 printf "  Web UI          : ${CYAN}http://localhost:%s${RESET}\n" "$PORT"
-printf "  Interactive CLI : ${GREEN}nk${RESET}\n"
+printf "  Interactive CLI : ${GREEN}nk${RESET}  (or ${GREEN}nk -y${RESET} for auto-approve)\n"
 printf "  Diagnostics     : ${GREEN}nk diag${RESET}  |  Hardware Advisor: ${GREEN}nk recommend${RESET}  |  Bench: ${GREEN}nk bench${RESET}\n"
 printf "  OpenCode Setup  : ${GREEN}nk opencode-config${RESET}\n\n"
