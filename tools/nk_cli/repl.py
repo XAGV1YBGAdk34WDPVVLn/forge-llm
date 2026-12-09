@@ -17,7 +17,9 @@ from .client import (
     ensure_server_running,
     fetch_installed_models,
     fetch_server_context_window,
+    fetch_server_ctx_info,
     run_nk_docker,
+    set_server_ctx,
     start_web_server,
     stop_web_server,
     stream_chat_completion,
@@ -34,11 +36,15 @@ from .config import (
     CONTAINER_NAME,
     HISTORY_FILE,
     SERVER_URL,
+    format_ctx_short,
     format_vram_badge,
+    get_ctx_setting,
     get_default_model,
     get_verbose,
+    parse_ctx_value,
     pick_default_model,
     resolve_model_choice,
+    set_ctx_setting,
     set_default_model,
     set_verbose,
     short_model_label,
@@ -63,7 +69,7 @@ def print_help() -> None:
   {C_CYAN}/mode code|ask{C_RESET}        Switch between coding/doc agent (`code`) and pure chat (`ask`)
   {C_CYAN}/shake{C_RESET}                Salience-aware observation masking (zero LLM cost, keeps turn IDs)
   {C_CYAN}/compact [--llm]{C_RESET}      Prefix-pinned 7-section handoff compaction (fast default, or --llm)
-  {C_CYAN}/ctx{C_RESET}                  Inspect live context budget, WorkingSet dedup, and FTS5 recall stats
+  {C_CYAN}/ctx [auto|32k|N]{C_RESET}     Inspect or set context window (`auto` recommends per-model VRAM limit)
   {C_CYAN}/history <query>{C_RESET}      Search lossless SQLite FTS5 session transcript (incl. compacted turns)
   {C_CYAN}/turn <id>{C_RESET}            Read exact verbatim text of any earlier turn by ID
   {C_CYAN}/btw <question>{C_RESET}       Ask an isolated side question without polluting session context
@@ -94,6 +100,7 @@ def parse_repl_options(argv: list[str]) -> dict | None:
     continue_last = False
     resume_target: str | None = None
     verbose_override: bool | None = None
+    ctx_override: str | None = None
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -125,6 +132,12 @@ def parse_repl_options(argv: list[str]) -> dict | None:
         elif a.startswith("--model="):
             initial_model = a.split("=", 1)[1]
             i += 1
+        elif a == "--ctx" and i + 1 < len(argv):
+            ctx_override = argv[i + 1]
+            i += 2
+        elif a.startswith("--ctx="):
+            ctx_override = a.split("=", 1)[1]
+            i += 1
         else:
             return None
     return {
@@ -133,6 +146,7 @@ def parse_repl_options(argv: list[str]) -> dict | None:
         "continue_last": continue_last,
         "resume_target": resume_target,
         "verbose": verbose_override,
+        "ctx": ctx_override,
     }
 
 
@@ -308,6 +322,7 @@ def run_repl(
     continue_last: bool = False,
     resume_target: str | None = None,
     verbose: bool | None = None,
+    ctx_override: str | None = None,
 ) -> int:
     try:
         if HISTORY_FILE.exists():
@@ -340,14 +355,27 @@ def run_repl(
     prior_brief = "" if ctx.active_messages else ctx.recent_workspace_brief()
 
     ensure_server_running()
-    srv_ctx = fetch_server_context_window()
-    if srv_ctx:
-        ctx.sync_context_window(srv_ctx)
     models = fetch_installed_models()
     saved_default = get_default_model()
     active_model: str | None = (
         resolve_model_choice(initial_model, models) if initial_model else None
     ) or pick_default_model(models, saved_default=saved_default)
+
+    # Apply persisted or CLI `--ctx` preference (`None` = auto-recommended per model & VRAM).
+    desired_ctx: int | None = get_ctx_setting()
+    if ctx_override is not None:
+        ok_c, parsed_c, err_c = parse_ctx_value(ctx_override)
+        if ok_c:
+            desired_ctx = parsed_c
+            set_ctx_setting(desired_ctx)
+        elif err_c:
+            print(f"{C_YELLOW}{err_c}{C_RESET}")
+    ok_set, ctx_info = set_server_ctx(desired_ctx, active_model)
+    if not ok_set or not ctx_info:
+        ctx_info = fetch_server_ctx_info(active_model)
+    srv_ctx = ctx_info.get("active_max_seq") or fetch_server_context_window(active_model)
+    if srv_ctx:
+        ctx.sync_context_window(int(srv_ctx))
     mode = "code"
     verbose_state: list[bool] = [get_verbose() if verbose is None else verbose]
     max_tokens = 4096
@@ -396,7 +424,7 @@ def run_repl(
 
     n_skills = len(skills.list_skills())
     n_custom_agents = sum(1 for a in agents.list_agents() if a.scope != "builtin")
-    meta_tags = [f"{workspace}", f"session {ctx.session_id}", f"ctx={ctx.context_window}"]
+    meta_tags = [f"{workspace}", f"session {ctx.session_id}"]
     if n_skills:
         meta_tags.append(f"{n_skills} skills")
     if n_custom_agents:
@@ -413,7 +441,14 @@ def run_repl(
     badge_s = f" {badge}" if badge else ""
     auto_s = f" | {C_YELLOW}AUTO-YES (-y){C_RESET}" if auto_yes else ""
     verb_s = "verbose" if verbose_state[0] else "compact"
-    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Mode: {C_GREEN}{mode}{C_RESET} ({verb_s}){auto_s} | {C_DIM}Ctrl-O verbose · Esc stops · /help{C_RESET}")
+    ctx_mode_lbl = ctx_info.get("ctx_mode") or ("auto" if desired_ctx is None else "manual")
+    rec_ctx = ctx_info.get("recommended_max_seq")
+    ctx_short = format_ctx_short(ctx.context_window)
+    if ctx_mode_lbl == "manual" and rec_ctx and int(rec_ctx) != ctx.context_window:
+        ctx_badge = f"{C_CYAN}{ctx_short}{C_RESET} {C_DIM}(manual, rec {format_ctx_short(int(rec_ctx))}){C_RESET}"
+    else:
+        ctx_badge = f"{C_CYAN}{ctx_short}{C_RESET} {C_DIM}({ctx_mode_lbl}){C_RESET}"
+    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Ctx: {ctx_badge} | Mode: {C_GREEN}{mode}{C_RESET} ({verb_s}){auto_s} | {C_DIM}Ctrl-O verbose · Esc stops · /help{C_RESET}")
 
     def make_system_prompt() -> str:
         base = custom_system or (
@@ -524,14 +559,62 @@ def run_repl(
                     f"(saved ~{res['saved_tokens']} tok)."
                 )
             elif cmd == "/ctx":
-                st = ctx.stats(make_system_prompt())
-                print(
-                    f"{C_BOLD}Context & Compaction Status{C_RESET} (session {C_CYAN}{st['session_id']}{C_RESET})\n"
-                    f"  Window   : {st['used_tokens']}/{st['context_window']} tok ({st['usage_pct']}%, reserve={st['reserve_tokens']})\n"
-                    f"  Active   : {st['active_messages']} msgs | {st['compactions']} compactions | Prefix-Pinned=ON\n"
-                    f"  Memory   : {st['raw_turns_indexed']} raw turns in SQLite {'FTS5' if st['fts5_enabled'] else 'LIKE'} | "
-                    f"WorkingSet={st['working_set_files']} files (~{st['dedup_saved_tokens']} tok deduped)"
-                )
+                sub = arg.strip()
+                if sub.startswith("set "):
+                    sub = sub[4:].strip()
+                if sub:
+                    ok_c, parsed_c, err_c = parse_ctx_value(sub)
+                    if not ok_c:
+                        print(f"{C_RED}{err_c}{C_RESET}")
+                    else:
+                        set_ctx_setting(parsed_c)
+                        ok_s, new_info = set_server_ctx(parsed_c, active_model)
+                        if not ok_s:
+                            print(f"{C_RED}Failed to update server context: {new_info.get('error', 'unknown')}{C_RESET}")
+                        else:
+                            ctx_info = new_info
+                            new_seq = int(new_info.get("active_max_seq") or (parsed_c or ctx.context_window))
+                            ctx.sync_context_window(new_seq)
+                            mode_s = new_info.get("ctx_mode", "auto" if parsed_c is None else "manual")
+                            rec_s = new_info.get("recommended_max_seq")
+                            nat_s = new_info.get("native_max_seq")
+                            kv_kb = new_info.get("kv_kb_per_tok")
+                            kv_note = f", ~{(new_seq * kv_kb) / 1024.0:.0f} MiB KV" if kv_kb else ""
+                            rec_note = f", recommended={format_ctx_short(int(rec_s))}" if rec_s else ""
+                            nat_note = f", model_max={format_ctx_short(int(nat_s))}" if nat_s else ""
+                            reload_note = " (model will reload on next turn)" if new_info.get("unloaded") else ""
+                            print(
+                                f"Context window -> {C_GREEN}{format_ctx_short(new_seq)} ({new_seq:,} tok, {mode_s}){C_RESET}"
+                                f" {C_DIM}[saved{kv_note}{rec_note}{nat_note}]{reload_note}{C_RESET}"
+                            )
+                else:
+                    live_info = fetch_server_ctx_info(active_model) or ctx_info
+                    if live_info.get("active_max_seq"):
+                        ctx.sync_context_window(int(live_info["active_max_seq"]))
+                    st = ctx.stats(make_system_prompt())
+                    mode_s = live_info.get("ctx_mode", "auto")
+                    rec_s = live_info.get("recommended_max_seq")
+                    nat_s = live_info.get("native_max_seq")
+                    kv_kb = live_info.get("kv_kb_per_tok")
+                    kv_line = ""
+                    if rec_s or nat_s or kv_kb:
+                        parts = [f"mode={mode_s}"]
+                        if rec_s:
+                            parts.append(f"recommended={format_ctx_short(int(rec_s))} ({int(rec_s):,})")
+                        if nat_s:
+                            parts.append(f"model_max={format_ctx_short(int(nat_s))} ({int(nat_s):,})")
+                        if kv_kb:
+                            parts.append(f"KV≈{(st['context_window'] * kv_kb) / 1024.0:.0f} MiB ({kv_kb:.1f} KiB/tok)")
+                        kv_line = f"\n  Limit    : {' | '.join(parts)}"
+                    print(
+                        f"{C_BOLD}Context & Compaction Status{C_RESET} (session {C_CYAN}{st['session_id']}{C_RESET})\n"
+                        f"  Window   : {st['used_tokens']}/{st['context_window']} tok ({st['usage_pct']}%, reserve={st['reserve_tokens']})"
+                        f"{kv_line}\n"
+                        f"  Active   : {st['active_messages']} msgs | {st['compactions']} compactions | Prefix-Pinned=ON\n"
+                        f"  Memory   : {st['raw_turns_indexed']} raw turns in SQLite {'FTS5' if st['fts5_enabled'] else 'LIKE'} | "
+                        f"WorkingSet={st['working_set_files']} files (~{st['dedup_saved_tokens']} tok deduped)\n"
+                        f"  {C_DIM}Change with `/ctx set 32k` or `/ctx auto` (persisted in ~/.nk/config.json).{C_RESET}"
+                    )
             elif cmd == "/history":
                 if not arg:
                     print("Usage: /history <query> (full-text search across raw & compacted turns)")
@@ -628,10 +711,15 @@ def run_repl(
                 if chosen:
                     active_model = chosen
                     set_default_model(active_model)
-                    srv_ctx = fetch_server_context_window()
+                    ctx_info = fetch_server_ctx_info(active_model) or ctx_info
+                    srv_ctx = ctx_info.get("active_max_seq") or fetch_server_context_window(active_model)
                     if srv_ctx:
-                        ctx.sync_context_window(srv_ctx)
-                    print(f"Active model -> {C_GREEN}{active_model}{C_RESET} {C_DIM}(saved as default, ctx={ctx.context_window}){C_RESET}")
+                        ctx.sync_context_window(int(srv_ctx))
+                    c_mode = ctx_info.get("ctx_mode", "auto")
+                    print(
+                        f"Active model -> {C_GREEN}{active_model}{C_RESET} "
+                        f"{C_DIM}(saved as default, ctx={format_ctx_short(ctx.context_window)} {c_mode}){C_RESET}"
+                    )
                 else:
                     print(f"Active model: {active_model or 'none'} {C_DIM}(default: {get_default_model() or 'auto'}){C_RESET}")
             elif cmd == "/pull":
@@ -847,6 +935,7 @@ def main() -> int:
             continue_last=bool(opts["continue_last"]),
             resume_target=opts["resume_target"],
             verbose=opts["verbose"],
+            ctx_override=opts["ctx"],
         )
     cmd = sys.argv[1]
     if cmd == "serve":

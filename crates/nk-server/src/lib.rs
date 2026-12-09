@@ -69,6 +69,8 @@ pub struct AppState {
     pub jobs: Mutex<Vec<PullJob>>,
     pub next_job_id: AtomicU64,
     pub last_perf: Mutex<Option<LastPerf>>,
+    /// Runtime context window override (`None` = auto-recommended per model & VRAM).
+    pub max_ctx_override: Mutex<Option<usize>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,8 +261,10 @@ fn get_or_load_model(
         *guard = None;
     }
     let path = state.hub.resolve(model_name).map_err(|e| e.to_string())?;
+    let ctx_override = state.max_ctx_override.lock().ok().and_then(|g| *g);
     let model = Arc::new(
-        TransformerModel::load_path(&path, Arc::clone(&state.backend)).map_err(|e| e.to_string())?,
+        TransformerModel::load_path_with_ctx(&path, Arc::clone(&state.backend), ctx_override)
+            .map_err(|e| e.to_string())?,
     );
     let cache = Arc::new(Mutex::new(ModelSessionCache::new(&model)));
     let mut guard = state.loaded.lock().map_err(|e| e.to_string())?;
@@ -387,7 +391,10 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     "heads": m.config.n_heads,
                     "kv_heads": m.config.n_kv_heads,
                     "vocab": m.config.vocab_size,
-                    "max_seq": m.config.max_seq_len
+                    "max_seq": m.config.max_seq_len,
+                    "native_max_seq": m.config.native_max_seq_len,
+                    "recommended_max_seq": m.config.recommended_max_seq_len,
+                    "kv_kb_per_tok": (m.config.kv_bytes_per_token() as f64) / 1024.0
                 });
                 // Non-blocking `try_lock` so `/api/diagnostics` always returns in <1ms even during active generation!
                 let pc = match loaded.cache.try_lock() {
@@ -471,6 +478,8 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "installed_models": installed_count,
             "active_jobs": active_jobs,
             "loaded_model": loaded_info,
+            "ctx_mode": if state.max_ctx_override.lock().ok().and_then(|g| *g).is_some() { "manual" } else { "auto" },
+            "max_ctx_override": state.max_ctx_override.lock().ok().and_then(|g| *g),
             "last_perf": last_perf
         })),
     )
@@ -1348,12 +1357,130 @@ async fn ollama_generate(State(state): State<Arc<AppState>>, Json(req): Json<Oll
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct CtxConfigQuery {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CtxConfigUpdate {
+    /// `None` (JSON `null`) resets to `"auto"`; `Some(n)` sets an explicit token cap (`>= 512`).
+    max_ctx: Option<usize>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+fn compute_ctx_info(state: &AppState, model_hint: Option<&str>) -> serde_json::Value {
+    let ctx_override = state.max_ctx_override.lock().ok().and_then(|g| *g);
+    let ctx_mode = if ctx_override.is_some() { "manual" } else { "auto" };
+
+    // 1. Check currently loaded model first
+    if let Ok(guard) = state.loaded.lock()
+        && let Some(ref loaded) = *guard
+        && model_hint.is_none_or(|h| h == loaded.name)
+    {
+        let c = &loaded.model.config;
+        return serde_json::json!({
+            "ctx_mode": ctx_mode,
+            "max_ctx_override": ctx_override,
+            "model": loaded.name,
+            "active_max_seq": c.max_seq_len,
+            "native_max_seq": c.native_max_seq_len,
+            "recommended_max_seq": c.recommended_max_seq_len,
+            "kv_kb_per_tok": (c.kv_bytes_per_token() as f64) / 1024.0,
+            "loaded": true,
+        });
+    }
+
+    // 2. Peek GGUF metadata (zero weight load, <1ms) if a model name was requested
+    if let Some(name) = model_hint
+        && let Ok(path) = state.hub.resolve(name)
+        && let Ok(peek) = nk_model::peek_context_info(&path, state.backend.as_ref(), ctx_override)
+    {
+        return serde_json::json!({
+            "ctx_mode": ctx_mode,
+            "max_ctx_override": ctx_override,
+            "model": name,
+            "active_max_seq": peek.active_max_seq,
+            "native_max_seq": peek.native_max_seq,
+            "recommended_max_seq": peek.recommended_max_seq,
+            "kv_kb_per_tok": (peek.kv_bytes_per_tok as f64) / 1024.0,
+            "loaded": false,
+        });
+    }
+
+    serde_json::json!({
+        "ctx_mode": ctx_mode,
+        "max_ctx_override": ctx_override,
+        "loaded": false,
+    })
+}
+
+async fn get_ctx_config(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<CtxConfigQuery>,
+) -> Json<serde_json::Value> {
+    Json(compute_ctx_info(&state, q.model.as_deref()))
+}
+
+async fn set_ctx_config(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CtxConfigUpdate>,
+) -> impl IntoResponse {
+    if let Some(n) = req.max_ctx
+        && n < 512
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "max_ctx must be >= 512 (or null for auto)"})),
+        )
+            .into_response();
+    }
+    let prev = {
+        let mut guard = match state.max_ctx_override.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response();
+            }
+        };
+        let p = *guard;
+        *guard = req.max_ctx;
+        p
+    };
+    let mut unloaded = false;
+    if prev != req.max_ctx {
+        // Unload cached model so next request reloads with the updated context window.
+        if let Ok(_lg) = state.load_lock.lock()
+            && let Ok(mut g) = state.loaded.lock()
+            && g.is_some()
+        {
+            *g = None;
+            unloaded = true;
+        }
+    }
+    let mut info = compute_ctx_info(&state, req.model.as_deref());
+    if let Some(obj) = info.as_object_mut() {
+        obj.insert("unloaded".into(), serde_json::json!(unloaded));
+    }
+    (StatusCode::OK, Json(info)).into_response()
+}
+
 pub async fn serve(
     addr: SocketAddr,
     hub: ModelHub,
     backend: Arc<dyn ComputeBackend>,
     web_dir: PathBuf,
 ) -> std::io::Result<()> {
+    let initial_ctx_override = std::env::var("NULKAST_MAX_CTX")
+        .ok()
+        .filter(|v| !v.eq_ignore_ascii_case("auto"))
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 512);
     let state = Arc::new(AppState {
         hub,
         backend,
@@ -1363,12 +1490,14 @@ pub async fn serve(
         jobs: Mutex::new(Vec::new()),
         next_job_id: AtomicU64::new(1),
         last_perf: Mutex::new(None),
+        max_ctx_override: Mutex::new(initial_ctx_override),
     });
 
     let app = Router::new()
         .route("/", get(index_ui))
         .route("/api/health", get(health))
         .route("/api/diagnostics", get(diagnostics))
+        .route("/api/config/ctx", get(get_ctx_config).post(set_ctx_config))
         .route("/api/hardware", get(hardware_advisor))
         .route("/api/bench", post(bench_model))
         .route("/api/unload", post(unload_model))

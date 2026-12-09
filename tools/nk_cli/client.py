@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .config import (
@@ -148,8 +149,50 @@ def fetch_installed_models() -> list[dict]:
         return []
 
 
-def fetch_server_context_window() -> int | None:
-    """Query live server `max_seq` (loaded model) or `recommended_max_ctx` (hardware profile)."""
+def fetch_server_ctx_info(model: str | None = None) -> dict:
+    """Query `/api/config/ctx` for active, recommended, native context window and KV cost."""
+    qs = f"?model={urllib.parse.quote(model)}" if model else ""
+    try:
+        with urllib.request.urlopen(f"{SERVER_URL}/api/config/ctx{qs}", timeout=1.5) as r:
+            data = json.loads(r.read().decode())
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def set_server_ctx(max_ctx: int | None, model: str | None = None) -> tuple[bool, dict]:
+    """Update runtime context window on `nk-server` (`None` = auto) without restarting Docker."""
+    payload: dict = {"max_ctx": max_ctx}
+    if model:
+        payload["model"] = model
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{SERVER_URL}/api/config/ctx",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as r:
+            data = json.loads(r.read().decode())
+            return True, data if isinstance(data, dict) else {}
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read().decode())
+        except Exception:
+            err = {"error": str(e)}
+        return False, err
+    except Exception as e:
+        return False, {"error": str(e)}
+
+
+def fetch_server_context_window(model: str | None = None) -> int | None:
+    """Query live server `max_seq` (loaded/peeked model) or `recommended_max_ctx`."""
+    info = fetch_server_ctx_info(model)
+    if info.get("active_max_seq"):
+        return int(info["active_max_seq"])
     try:
         with urllib.request.urlopen(f"{SERVER_URL}/api/diagnostics", timeout=1.5) as r:
             d = json.loads(r.read().decode())

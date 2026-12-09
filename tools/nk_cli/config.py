@@ -74,6 +74,48 @@ def set_verbose(enabled: bool, config_path: Path | None = None) -> None:
     save_config({"verbose": bool(enabled)}, config_path)
 
 
+def parse_ctx_value(raw: str) -> tuple[bool, int | None, str | None]:
+    """Parse a user context value (`'auto'`, `'32k'`, `'65536'`) -> `(ok, int_or_none_for_auto, err)`."""
+    s = (raw or "").strip().lower()
+    if not s or s == "auto":
+        return True, None, None
+    mult = 1
+    if s.endswith("k"):
+        mult = 1024
+        s = s[:-1].strip()
+    try:
+        val = int(float(s) * mult) if "." in s else int(s) * mult
+    except ValueError:
+        return False, None, f"Invalid context value '{raw}' (use e.g. `auto`, `16k`, `32k`, `64k`, or `32768`)."
+    if val < 512:
+        return False, None, f"Context length must be >= 512 tokens (got {val})."
+    return True, val, None
+
+
+def format_ctx_short(tokens: int | None) -> str:
+    if not tokens or tokens <= 0:
+        return "auto"
+    if tokens % 1024 == 0:
+        return f"{tokens // 1024}k"
+    return str(tokens)
+
+
+def get_ctx_setting(config_path: Path | None = None) -> int | None:
+    """Return persisted context override (`None` means `'auto'`, the default)."""
+    val = load_config(config_path).get("ctx")
+    if val is None or val == "auto":
+        return None
+    try:
+        n = int(val)
+        return n if n >= 512 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def set_ctx_setting(max_ctx: int | None, config_path: Path | None = None) -> None:
+    save_config({"ctx": "auto" if max_ctx is None else int(max_ctx)}, config_path)
+
+
 def format_vram_badge(model_info: dict) -> str:
     fit = model_info.get("vram_fit", "")
     if fit == "full_gpu":

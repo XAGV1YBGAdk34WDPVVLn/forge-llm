@@ -39,6 +39,9 @@ pub struct ModelConfig {
     pub rot_dim: usize,
     pub vocab_size: usize,
     pub max_seq_len: usize,
+    pub native_max_seq_len: usize,
+    pub recommended_max_seq_len: usize,
+    pub n_attn_layers: usize,
     pub rms_eps: f32,
     pub rope_freq_base: f32,
     pub neox_rope: bool,
@@ -111,15 +114,29 @@ impl ModelConfig {
             .get_u32(&format!("{arch_name}.rope.dimension_count"))
             .map(|v| v as usize)
             .unwrap_or(head_dim);
+        let native_max_seq_len = gguf
+            .get_u32(&format!("{arch_name}.context_length"))
+            .map(|v| v as usize)
+            .unwrap_or(4096);
+        let n_attn_layers = if matches!(arch, ModelArch::Qwen35 | ModelArch::Qwen4Exp) {
+            let mut cnt = 0usize;
+            for l in 0..n_layers {
+                if gguf.tensors.contains_key(&format!("blk.{l}.attn_q.weight")) {
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 { cnt } else { n_layers }
+        } else {
+            n_layers
+        };
         let ctx_cap = std::env::var("NULKAST_MAX_CTX")
             .ok()
+            .filter(|v| !v.eq_ignore_ascii_case("auto"))
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 512)
             .unwrap_or(16_384);
-        let max_seq_len = gguf
-            .get_u32(&format!("{arch_name}.context_length"))
-            .map(|v| (v as usize).min(ctx_cap))
-            .unwrap_or(4096);
+        let max_seq_len = native_max_seq_len.min(ctx_cap);
+        let recommended_max_seq_len = max_seq_len;
         let rms_eps = gguf
             .get_f32(&format!("{arch_name}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-5);
@@ -197,6 +214,9 @@ impl ModelConfig {
             rot_dim,
             vocab_size,
             max_seq_len,
+            native_max_seq_len,
+            recommended_max_seq_len,
+            n_attn_layers,
             rms_eps,
             rope_freq_base,
             neox_rope,
@@ -219,6 +239,52 @@ impl ModelConfig {
         self.ssm_group_count * self.ssm_state_size * 2 + self.ssm_inner_size
     }
 
+    /// Exact `Q8_0` KV-cache bytes consumed per token across all full-attention layers.
+    #[inline]
+    pub fn kv_bytes_per_token(&self) -> usize {
+        self.n_attn_layers
+            .saturating_mul(self.n_kv_heads * self.head_dim * 2 + self.n_kv_heads * 8)
+    }
+
+    /// Recommend the largest safe context window tier (`4k`–`128k`) for the current hardware & model
+    /// without pushing a 100%-GPU model into Hybrid mode or starving Hybrid Tier-0 VRAM layers.
+    pub fn recommend_context_len(
+        &self,
+        free_vram_bytes: Option<usize>,
+        model_weight_bytes: usize,
+    ) -> usize {
+        let native = self.native_max_seq_len.max(512);
+        let kv_bpt = self.kv_bytes_per_token().max(1);
+        let reserve = 1024usize * 1024 * 1024; // 1 GiB headroom for activations/OS
+        let kv_budget = match free_vram_bytes {
+            Some(free_vram) => {
+                if model_weight_bytes.saturating_add(reserve) < free_vram {
+                    let headroom = free_vram - model_weight_bytes - reserve;
+                    ((headroom * 3) / 4).min(4usize * 1024 * 1024 * 1024)
+                } else {
+                    // Hybrid GPU+RAM: keep KV compact (~10% of VRAM, max 1.5 GiB) to maximize Tier-0 layers
+                    (free_vram / 10).min(1536usize * 1024 * 1024)
+                }
+            }
+            None => {
+                // CPU-only: cap KV at 1 GiB and <= 32k to keep CPU prefill responsive
+                1024usize * 1024 * 1024
+            }
+        };
+        let cpu_cap = if free_vram_bytes.is_none() { 32_768 } else { 131_072 };
+        let tiers: [usize; 6] = [4_096, 8_192, 16_384, 32_768, 65_536, 131_072];
+        let mut best = native.min(4_096);
+        for &t in &tiers {
+            if t > native || t > cpu_cap {
+                break;
+            }
+            if t.saturating_mul(kv_bpt) <= kv_budget {
+                best = t;
+            }
+        }
+        best.max(native.min(512))
+    }
+
     #[inline]
     pub fn rope_params(&self, n_heads: usize, pos: usize, is_query: bool) -> RopeParams {
         RopeParams {
@@ -235,6 +301,41 @@ impl ModelConfig {
             attn_temp_scale: if is_query { self.attn_temp_scale } else { 0.0 },
         }
     }
+}
+
+/// Lightweight (<1ms, zero weight load) context window & KV-cache estimate for a GGUF file.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextPeekInfo {
+    pub active_max_seq: usize,
+    pub native_max_seq: usize,
+    pub recommended_max_seq: usize,
+    pub kv_bytes_per_tok: usize,
+}
+
+/// Inspect a GGUF file's metadata to compute its recommended and effective context window
+/// without allocating or uploading model weights.
+pub fn peek_context_info<P: AsRef<std::path::Path>>(
+    path: P,
+    backend: &dyn ComputeBackend,
+    max_ctx_override: Option<usize>,
+) -> Result<ContextPeekInfo> {
+    let gguf = GgufFile::open(path)?;
+    let cfg = ModelConfig::from_gguf(&gguf)?;
+    let free_vram = backend
+        .as_gpu()
+        .and_then(|g| g.vram_info().ok())
+        .map(|(free, _)| free);
+    let weight_bytes: usize = gguf.tensors.values().map(|t| t.byte_len).sum();
+    let rec = cfg.recommend_context_len(free_vram, weight_bytes);
+    let eff = max_ctx_override
+        .unwrap_or(rec)
+        .clamp(cfg.native_max_seq_len.min(512), cfg.native_max_seq_len);
+    Ok(ContextPeekInfo {
+        active_max_seq: eff,
+        native_max_seq: cfg.native_max_seq_len,
+        recommended_max_seq: rec,
+        kv_bytes_per_tok: cfg.kv_bytes_per_token(),
+    })
 }
 
 #[derive(Debug)]
@@ -803,12 +904,41 @@ fn softplus(x: f32) -> f32 {
 
 impl TransformerModel {
     pub fn load_path<P: AsRef<std::path::Path>>(path: P, backend: Arc<dyn ComputeBackend>) -> Result<Self> {
+        Self::load_path_with_ctx(path, backend, None)
+    }
+
+    pub fn load_path_with_ctx<P: AsRef<std::path::Path>>(
+        path: P,
+        backend: Arc<dyn ComputeBackend>,
+        max_ctx_override: Option<usize>,
+    ) -> Result<Self> {
         let gguf = GgufFile::open(path)?;
-        Self::load(gguf, backend)
+        Self::load_with_ctx(gguf, backend, max_ctx_override)
     }
 
     pub fn load(gguf: GgufFile, backend: Arc<dyn ComputeBackend>) -> Result<Self> {
-        let config = ModelConfig::from_gguf(&gguf)?;
+        Self::load_with_ctx(gguf, backend, None)
+    }
+
+    pub fn load_with_ctx(
+        gguf: GgufFile,
+        backend: Arc<dyn ComputeBackend>,
+        max_ctx_override: Option<usize>,
+    ) -> Result<Self> {
+        let mut config = ModelConfig::from_gguf(&gguf)?;
+        let free_vram = backend
+            .as_gpu()
+            .and_then(|g| g.vram_info().ok())
+            .map(|(free, _)| free);
+        let weight_bytes: usize = gguf.tensors.values().map(|t| t.byte_len).sum();
+        config.recommended_max_seq_len = config.recommend_context_len(free_vram, weight_bytes);
+        let env_ctx = std::env::var("NULKAST_MAX_CTX")
+            .ok()
+            .filter(|v| !v.eq_ignore_ascii_case("auto"))
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 512);
+        let requested = max_ctx_override.or(env_ctx).unwrap_or(config.recommended_max_seq_len);
+        config.max_seq_len = requested.clamp(config.native_max_seq_len.min(512), config.native_max_seq_len);
 
         let vocab = gguf
             .get_str_array("tokenizer.ggml.tokens")
