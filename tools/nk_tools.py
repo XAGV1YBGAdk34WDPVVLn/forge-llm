@@ -145,12 +145,13 @@ AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "search_history",
-            "description": "Search earlier or compacted turns from this session's lossless SQLite FTS5 log.",
+            "description": "Search earlier or compacted turns from SQLite FTS5 (current session, or prior workspace sessions via all_sessions=true).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Keywords, symbol name, error string, or file path"},
                     "limit": {"type": "integer", "description": "Max hits (default 6)"},
+                    "all_sessions": {"type": "boolean", "description": "Search across all prior sessions in this workspace"},
                 },
                 "required": ["query"],
             },
@@ -610,13 +611,19 @@ class WorkspaceTools:
             if name == "search_history":
                 if self.context_manager is None:
                     return "Session history store not attached."
-                hits = self.context_manager.search_history(args.get("query", ""), limit=int(args.get("limit", 6)))
+                hits = self.context_manager.search_history(
+                    args.get("query", ""),
+                    limit=int(args.get("limit", 6)),
+                    all_sessions=bool(args.get("all_sessions", False)),
+                )
                 if not hits:
                     return "No matching turns in session history."
                 lines = []
                 for h in hits:
                     tag = f" {h['tool_name']}({h['tool_path']})" if h["tool_name"] else ""
-                    lines.append(f"[turn #{h['turn_id']} | {h['role']}{tag}] {h['snippet']}")
+                    sid = h.get("session_id")
+                    sid_tag = f" sess={sid}" if (sid and sid != self.context_manager.session_id) else ""
+                    lines.append(f"[turn #{h['turn_id']}{sid_tag} | {h['role']}{tag}] {h['snippet']}")
                 return "\n".join(lines)
 
             if name == "read_turn":

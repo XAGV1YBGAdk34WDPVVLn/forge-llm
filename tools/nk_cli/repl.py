@@ -67,8 +67,8 @@ def print_help() -> None:
   {C_CYAN}/map{C_RESET}                  Print Aider-style compact structural repo map of this workspace
   {C_CYAN}/skills{C_RESET} | {C_CYAN}/skill <name|new>{C_RESET} List, inspect, or create lazy-loaded SKILL.md skills
   {C_CYAN}/agents{C_RESET} | {C_CYAN}/agent <role> <task>{C_RESET} List, create, or run isolated subagents (`research`, `worker`, custom)
-  {C_CYAN}/sessions{C_RESET} | {C_CYAN}/resume <id>{C_RESET} List or resume persisted SQLite WAL sessions
-  {C_CYAN}/new{C_RESET} | {C_CYAN}/export <file>{C_RESET} Start fresh session or export full raw transcript to Markdown
+  {C_CYAN}/sessions{C_RESET} | {C_CYAN}/continue{C_RESET} | {C_CYAN}/resume [#|id]{C_RESET} List, continue last, or pick a persisted SQLite WAL session
+  {C_CYAN}/new{C_RESET} | {C_CYAN}/export <file>{C_RESET} Start fresh session (retains recent workspace brief) or export Markdown
   {C_CYAN}/undo{C_RESET}                 Revert the last file write/edit made by the agent
   {C_CYAN}/list{C_RESET} | {C_CYAN}/model <#|name>{C_RESET} List or switch active model (saved as default in `~/.nk/config.json`)
   {C_CYAN}/pull <spec>{C_RESET} | {C_CYAN}/rm <#>{C_RESET} Pull from Ollama/HF or remove model
@@ -80,15 +80,33 @@ def print_help() -> None:
   {C_DIM}Multi-line input: end a line with `\\` to continue, or wrap blocks in `\"\"\"` ... `\"\"\"`.{C_RESET}""")
 
 
-def parse_repl_flags(argv: list[str]) -> tuple[bool, bool, str | None]:
-    """Parse REPL-only flags (`-y`/`--yes`/`--yolo`/`--always-yes`, `-m`/`--model <name>`)."""
+def parse_repl_options(argv: list[str]) -> dict | None:
+    """Parse REPL startup flags (`-y`/`--yes`/`--yolo`, `-m`/`--model`, `-c`/`--continue`, `-r`/`--resume [id|#]`).
+
+    Returns a dict of REPL options, or `None` if `argv` is a non-REPL subcommand (e.g. `diag`, `doctor`).
+    """
     auto_yes = False
     initial_model: str | None = None
+    continue_last = False
+    resume_target: str | None = None
     i = 0
     while i < len(argv):
         a = argv[i]
         if a in ("-y", "--yes", "--yolo", "--always-yes"):
             auto_yes = True
+            i += 1
+        elif a in ("-c", "--continue"):
+            continue_last = True
+            i += 1
+        elif a in ("-r", "--resume"):
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                resume_target = argv[i + 1]
+                i += 2
+            else:
+                resume_target = ""  # interactive picker
+                i += 1
+        elif a.startswith("--resume="):
+            resume_target = a.split("=", 1)[1]
             i += 1
         elif a in ("-m", "--model") and i + 1 < len(argv):
             initial_model = argv[i + 1]
@@ -97,8 +115,71 @@ def parse_repl_flags(argv: list[str]) -> tuple[bool, bool, str | None]:
             initial_model = a.split("=", 1)[1]
             i += 1
         else:
-            return False, False, None
-    return True, auto_yes, initial_model
+            return None
+    return {
+        "auto_yes": auto_yes,
+        "initial_model": initial_model,
+        "continue_last": continue_last,
+        "resume_target": resume_target,
+    }
+
+
+def parse_repl_flags(argv: list[str]) -> tuple[bool, bool, str | None]:
+    """Backward-compatible wrapper returning `(is_repl, auto_yes, initial_model)`."""
+    opts = parse_repl_options(argv)
+    if opts is None:
+        return False, False, None
+    return True, bool(opts["auto_yes"]), opts["initial_model"]
+
+
+def _resolve_and_resume_session(
+    ctx: ContextManager,
+    target: str | None = None,
+    interactive_pick: bool = False,
+) -> tuple[bool, str]:
+    """Resume a session by ID, 1-based index, latest workspace session, or interactive picker."""
+    stub_id = ctx.session_id
+    recent = [
+        s for s in ctx.list_sessions(limit=12, workspace_only=True, non_empty_only=True)
+        if s["id"] != stub_id
+    ]
+    if not recent and not target:
+        return False, "No prior non-empty sessions found for this workspace."
+
+    chosen_id: str | None = None
+    if target:
+        t = target.strip()
+        if t.isdigit():
+            idx = int(t) - 1
+            if 0 <= idx < len(recent):
+                chosen_id = recent[idx]["id"]
+        else:
+            chosen_id = t
+    elif interactive_pick:
+        print(f"{C_BOLD}Recent Sessions in This Workspace:{C_RESET}")
+        for i, s in enumerate(recent[:10], 1):
+            day = (s["updated_at"] or "")[:16].replace("T", " ")
+            print(f"  [{i}] {C_CYAN}{s['id']}{C_RESET} {C_DIM}({day}, {s['messages']} msgs){C_RESET} {s['title']}")
+        try:
+            pick = input(f"Select session [1-{min(10, len(recent))}, default=1, q=cancel]: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            return False, "Cancelled."
+        if pick.lower() in ("q", "quit", "cancel"):
+            return False, "Cancelled."
+        if not pick:
+            chosen_id = recent[0]["id"]
+        elif pick.isdigit() and 1 <= int(pick) <= min(10, len(recent)):
+            chosen_id = recent[int(pick) - 1]["id"]
+        else:
+            chosen_id = pick
+    else:
+        chosen_id = recent[0]["id"] if recent else None
+
+    if chosen_id and ctx.resume_session(chosen_id):
+        if stub_id != chosen_id:
+            ctx.delete_if_empty(stub_id)
+        return True, f"Resumed session {C_GREEN}{ctx.session_id}{C_RESET} ({len(ctx.active_messages)} active msgs)."
+    return False, f"Session '{chosen_id or target}' not found."
 
 
 def _handle_skill_cmd(arg: str, skills: SkillRegistry) -> None:
@@ -178,7 +259,12 @@ def _handle_agent_cmd(
         pass
 
 
-def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
+def run_repl(
+    auto_yes: bool = False,
+    initial_model: str | None = None,
+    continue_last: bool = False,
+    resume_target: str | None = None,
+) -> int:
     try:
         if HISTORY_FILE.exists():
             readline.read_history_file(HISTORY_FILE)
@@ -190,6 +276,20 @@ def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
     skills = SkillRegistry(workspace)
     agents = AgentRegistry(workspace)
     pinned_rules = load_project_rules(workspace)
+
+    resumed_msg: str | None = None
+    if continue_last:
+        ok, msg = _resolve_and_resume_session(ctx, target=None, interactive_pick=False)
+        resumed_msg = msg if ok else f"{C_DIM}{msg} Starting fresh session.{C_RESET}"
+    elif resume_target is not None:
+        ok, msg = _resolve_and_resume_session(
+            ctx,
+            target=resume_target or None,
+            interactive_pick=(resume_target == ""),
+        )
+        resumed_msg = msg if ok else f"{C_YELLOW}{msg} Starting fresh session.{C_RESET}"
+
+    prior_brief = "" if ctx.active_messages else ctx.recent_workspace_brief()
 
     ensure_server_running()
     srv_ctx = fetch_server_context_window()
@@ -244,6 +344,10 @@ def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
     if n_custom_agents:
         meta_tags.append(f"{n_custom_agents} custom agents")
     print(f"{C_BOLD}NulKast-LLM Agent{C_RESET} {C_DIM}({' | '.join(meta_tags)}){C_RESET}")
+    if resumed_msg:
+        print(resumed_msg)
+    elif prior_brief:
+        print(f"{C_DIM}Prior workspace sessions detected — use `nk -c` / `/continue` to resume, or ask naturally (FTS5 recall active).{C_RESET}")
     if pinned_rules:
         print(f"{C_DIM}Pinned project rules loaded (survives compaction).{C_RESET}")
     active_meta = next((m for m in models if m["name"] == active_model), {})
@@ -269,6 +373,8 @@ def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
         parts = [base]
         if pinned_rules:
             parts.append(pinned_rules)
+        if prior_brief:
+            parts.append(prior_brief)
         if mode == "code":
             skill_idx = skills.prompt_index()
             if skill_idx:
@@ -401,20 +507,28 @@ def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
             elif cmd == "/agent":
                 _handle_agent_cmd(arg, agents, skills, workspace, active_model, tools_exec, ctx)
             elif cmd == "/sessions":
-                for s in ctx.list_sessions():
+                for idx, s in enumerate(ctx.list_sessions(limit=15, workspace_only=True, non_empty_only=True), 1):
                     mark = f"{C_GREEN}*{C_RESET}" if s["id"] == ctx.session_id else " "
-                    print(f" {mark} {C_CYAN}{s['id']}{C_RESET} | msgs={s['messages']:3d} cmp={s['compactions']} | {s['title']}")
+                    print(f" {mark} [{idx}] {C_CYAN}{s['id']}{C_RESET} | msgs={s['messages']:3d} cmp={s['compactions']} | {s['title']}")
+            elif cmd in ("/continue", "/c"):
+                ok, msg = _resolve_and_resume_session(ctx, target=arg or None, interactive_pick=False)
+                if ok:
+                    prior_brief = ""
+                print(msg)
             elif cmd == "/resume":
-                if arg and ctx.resume_session(arg):
-                    print(f"Resumed session {C_GREEN}{ctx.session_id}{C_RESET} ({len(ctx.active_messages)} active msgs).")
-                else:
-                    print("Usage: /resume <session_id> (see /sessions)")
+                ok, msg = _resolve_and_resume_session(ctx, target=arg or None, interactive_pick=(not arg))
+                if ok:
+                    prior_brief = ""
+                print(msg)
             elif cmd == "/export":
                 out_p = Path(arg) if arg else workspace / f"nk-session-{ctx.session_id}.md"
                 n = ctx.export_markdown(out_p)
                 print(f"Exported {n} raw messages to {out_p}")
             elif cmd == "/new":
+                old_id = ctx.session_id
                 sid = ctx.new_session()
+                ctx.delete_if_empty(old_id)
+                prior_brief = ctx.recent_workspace_brief()
                 print(f"Started fresh session {C_GREEN}{sid}{C_RESET}")
             elif cmd == "/undo":
                 print(tools_exec.undo_last())
@@ -601,6 +715,7 @@ def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
         except KeyboardInterrupt:
             print(f"\n{C_YELLOW}[stopped via Ctrl-C — back to prompt]{C_RESET}")
 
+    ctx.delete_if_empty(ctx.session_id)
     try:
         readline.write_history_file(HISTORY_FILE)
     except Exception:
@@ -611,9 +726,14 @@ def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
 def main() -> int:
     if len(sys.argv) == 1:
         return run_repl()
-    is_repl, auto_yes, initial_model = parse_repl_flags(sys.argv[1:])
-    if is_repl:
-        return run_repl(auto_yes=auto_yes, initial_model=initial_model)
+    opts = parse_repl_options(sys.argv[1:])
+    if opts is not None:
+        return run_repl(
+            auto_yes=bool(opts["auto_yes"]),
+            initial_model=opts["initial_model"],
+            continue_last=bool(opts["continue_last"]),
+            resume_target=opts["resume_target"],
+        )
     cmd = sys.argv[1]
     if cmd == "serve":
         start_web_server()

@@ -419,6 +419,31 @@ def test_layer4_cli_and_workspace_tools() -> str:
         )
         assert "[Subagent:research Summary]" in sub_out and "Found app.py" in sub_out
 
+        # Continue / resume flags + fresh-session cross-session continuity & FTS5 recall
+        from nk_cli.repl import parse_repl_options
+
+        assert parse_repl_options(["-c"])["continue_last"] is True
+        assert parse_repl_options(["--continue", "-y"])["auto_yes"] is True
+        assert parse_repl_options(["-r"])["resume_target"] == ""
+        assert parse_repl_options(["-r", "1"])["resume_target"] == "1"
+        assert parse_repl_options(["--resume=abc123"])["resume_target"] == "abc123"
+        assert parse_repl_options(["doctor"]) is None
+
+        cm_fresh = nk_context.ContextManager(ws, db_path=db_path)
+        latest = cm_fresh.latest_workspace_session()
+        assert latest is not None and latest["id"] == sid, f"Expected latest session {sid}, got {latest}"
+        brief = cm_fresh.recent_workspace_brief()
+        assert sid in brief and "src/app.py" in brief, f"Missing prior session brief: {brief}"
+        # Fresh session auto-falls back to workspace-wide FTS5 history & can read_turn() from prior session!
+        cross_hits = cm_fresh.search_history("UNIQUE_NEEDLE_9942")
+        assert cross_hits and cross_hits[0]["turn_id"] == t_first_read, f"Cross-session FTS5 failed: {cross_hits}"
+        cross_turn = cm_fresh.read_turn(t_first_read)
+        assert cross_turn and "UNIQUE_NEEDLE_9942" in cross_turn["content"]
+        # Empty session stub cleanup
+        stub_sid = cm_fresh.session_id
+        cm_fresh.delete_if_empty(stub_sid)
+        assert all(s["id"] != stub_sid for s in cm_fresh.list_sessions())
+
     # CLI direct commands
     for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)

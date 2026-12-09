@@ -82,11 +82,19 @@ When setup completes:
 You can browse and 1-click pull models in the Web UI (**Model Explorer** tab at `http://localhost:8205`), or use the `nk` CLI directly from any terminal:
 
 ```bash
-# Launch interactive coding & chat agent REPL (auto-prefers 100%-GPU models)
+# Launch interactive coding & chat agent REPL (auto-prefers saved default or 100%-GPU model)
 nk
+
+# Continue the most recent session for this workspace (`-c` / `--continue`)
+nk -c
+
+# Pick from recent workspace sessions interactively (defaults to latest), or resume by # / ID
+nk -r
+nk -r 1
 
 # Launch REPL with auto-approve enabled for shell & web tool calls (`-y` / `--yes` / `--yolo`)
 nk -y
+nk -y -c
 
 # Launch REPL directly with a specific installed model (by name or list index)
 nk -m <#|model_name>
@@ -136,8 +144,8 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 | `/history <query>`, `/turn <id>` | Search or read exact verbatim turns from lossless SQLite FTS5 session history |
 | `/btw <question>` | Ask an isolated side-question without polluting main conversation history |
 | `/undo` | Revert the most recent file write/edit made by the agent |
-| `/sessions`, `/resume <id>` | List or resume persistent SQLite WAL sessions (`~/.nk_sessions.db`) |
-| `/new`, `/export [path]` | Start a fresh session or export the full raw transcript to Markdown |
+| `/sessions`, `/continue`, `/resume [#\|id]` | List, continue last, or pick a persisted SQLite WAL session (`~/.nk_sessions.db`) |
+| `/new`, `/export [path]` | Start a fresh session (retains recent workspace brief + cross-session FTS5 recall) or export Markdown |
 | `/tokens <N>`, `/temp <T>`, `/steps <N>` | Tune `max_tokens` (default `4096`), `temperature` (default `0.6`), and max tool steps (default `30`) |
 | `/system <prompt \| clear>` | Set a custom system prompt or reset to default (`clear`/`off`/`none`) |
 | `/yes`, `/yolo` | Toggle auto-approve for all shell & web tool calls mid-session (CLI flag: `nk -y`) |

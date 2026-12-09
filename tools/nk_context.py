@@ -303,18 +303,33 @@ class ContextManager:
             )
         return self.session_id
 
-    def list_sessions(self, limit: int = 15) -> list[dict]:
+    def list_sessions(
+        self,
+        limit: int = 15,
+        workspace_only: bool = False,
+        non_empty_only: bool = False,
+    ) -> list[dict]:
+        where_clauses: list[str] = []
+        q_params: list = []
+        if workspace_only:
+            where_clauses.append("s.workspace = ?")
+            q_params.append(self.workspace)
+        if non_empty_only:
+            where_clauses.append("(SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) > 0")
+        where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        q_params.append(limit)
         with self._conn() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT s.id, s.workspace, s.updated_at, s.title,
                        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS msg_cnt,
                        (SELECT COUNT(*) FROM compactions c WHERE c.session_id = s.id) AS cmp_cnt
                 FROM sessions s
+                {where_sql}
                 ORDER BY s.updated_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                tuple(q_params),
             ).fetchall()
         return [
             {
@@ -327,6 +342,58 @@ class ContextManager:
             }
             for r in rows
         ]
+
+    def latest_workspace_session(self, exclude_current: bool = True) -> dict | None:
+        """Return the most recent non-empty session for the current workspace."""
+        for s in self.list_sessions(limit=10, workspace_only=True, non_empty_only=True):
+            if exclude_current and s["id"] == self.session_id:
+                continue
+            return s
+        return None
+
+    def delete_if_empty(self, session_id: str) -> None:
+        """Remove an unused 0-message session stub (e.g. when immediately resuming another session)."""
+        with self._conn() as conn:
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)
+            ).fetchone()[0]
+            if cnt == 0:
+                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+    def recent_workspace_brief(self, limit: int = 3, max_chars: int = 480) -> str:
+        """Ultra-compact pointer (~35-60 tokens) to recent non-empty sessions in this workspace.
+
+        Injected once into immutable `messages[0]` for fresh sessions so the agent knows what was
+        done previously and can drill in via `search_history(query, all_sessions=true)` on demand.
+        Returns "" if there are no prior sessions in this workspace (0 tokens).
+        """
+        prior = [
+            s for s in self.list_sessions(limit=limit + 2, workspace_only=True, non_empty_only=True)
+            if s["id"] != self.session_id
+        ][:limit]
+        if not prior:
+            return ""
+        lines = ["# Recent Workspace Sessions (call `search_history(query, all_sessions=true)` if referencing prior work)"]
+        used = len(lines[0])
+        with self._conn() as conn:
+            for s in prior:
+                frows = conn.execute(
+                    """
+                    SELECT DISTINCT tool_path FROM messages
+                    WHERE session_id = ? AND tool_path IS NOT NULL AND tool_path != ''
+                    ORDER BY id DESC LIMIT 3
+                    """,
+                    (s["id"],),
+                ).fetchall()
+                files = [r[0] for r in frows if r[0]]
+                file_tag = f" [files: {', '.join(files)}]" if files else ""
+                day = (s["updated_at"] or "")[:10]
+                entry = f"- {s['id']} ({day}, {s['messages']} msgs): {s['title'][:70]}{file_tag}"
+                if used + len(entry) + 1 > max_chars:
+                    break
+                lines.append(entry)
+                used += len(entry) + 1
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     def resume_session(self, session_id: str) -> bool:
         with self._conn() as conn:
@@ -514,45 +581,82 @@ class ContextManager:
             self.working_set[tool_path] = {"turn_id": turn_id, "action": tool_name}
         return turn_id
 
-    def search_history(self, query: str, limit: int = 6) -> list[dict]:
-        """Lossless FTS5 search across the ENTIRE raw session history (even compacted turns)."""
+    def search_history(self, query: str, limit: int = 6, all_sessions: bool = False) -> list[dict]:
+        """Lossless FTS5 search across raw session history (current session, or all sessions in this workspace)."""
         q = query.strip()
         if not q:
             return []
         limit = max(1, min(20, int(limit)))
-        with self._conn() as conn:
-            rows = []
-            if self._fts_enabled:
-                fts_q = _sanitize_fts_query(q)
-                if fts_q:
-                    try:
+
+        def _query_scope(scope_all: bool) -> list:
+            with self._conn() as conn:
+                rows = []
+                if self._fts_enabled:
+                    fts_q = _sanitize_fts_query(q)
+                    if fts_q:
+                        try:
+                            if scope_all:
+                                rows = conn.execute(
+                                    """
+                                    SELECT m.id, m.role, m.tool_name, m.tool_path,
+                                           snippet(messages_fts, 2, '[', ']', '...', 24) AS snip,
+                                           m.created_at, m.session_id
+                                    FROM messages_fts
+                                    JOIN messages m ON m.id = messages_fts.rowid
+                                    JOIN sessions s ON s.id = m.session_id
+                                    WHERE s.workspace = ? AND messages_fts MATCH ?
+                                    ORDER BY bm25(messages_fts), m.id DESC
+                                    LIMIT ?
+                                    """,
+                                    (self.workspace, fts_q, limit),
+                                ).fetchall()
+                            else:
+                                rows = conn.execute(
+                                    """
+                                    SELECT m.id, m.role, m.tool_name, m.tool_path,
+                                           snippet(messages_fts, 2, '[', ']', '...', 24) AS snip,
+                                           m.created_at, m.session_id
+                                    FROM messages_fts
+                                    JOIN messages m ON m.id = messages_fts.rowid
+                                    WHERE messages_fts.session_id = ? AND messages_fts MATCH ?
+                                    ORDER BY bm25(messages_fts), m.id DESC
+                                    LIMIT ?
+                                    """,
+                                    (self.session_id, fts_q, limit),
+                                ).fetchall()
+                        except sqlite3.OperationalError:
+                            rows = []
+                if not rows:
+                    like = f"%{q}%"
+                    if scope_all:
                         rows = conn.execute(
                             """
-                            SELECT m.id, m.role, m.tool_name, m.tool_path,
-                                   snippet(messages_fts, 2, '[', ']', '...', 24) AS snip,
-                                   m.created_at
-                            FROM messages_fts
-                            JOIN messages m ON m.id = messages_fts.rowid
-                            WHERE messages_fts.session_id = ? AND messages_fts MATCH ?
-                            ORDER BY bm25(messages_fts), m.id DESC
+                            SELECT m.id, m.role, m.tool_name, m.tool_path, substr(m.content, 1, 240), m.created_at, m.session_id
+                            FROM messages m
+                            JOIN sessions s ON s.id = m.session_id
+                            WHERE s.workspace = ? AND (m.content LIKE ? OR COALESCE(m.tool_path, '') LIKE ?)
+                            ORDER BY m.id DESC
                             LIMIT ?
                             """,
-                            (self.session_id, fts_q, limit),
+                            (self.workspace, like, like, limit),
                         ).fetchall()
-                    except sqlite3.OperationalError:
-                        rows = []
-            if not rows:
-                like = f"%{q}%"
-                rows = conn.execute(
-                    """
-                    SELECT id, role, tool_name, tool_path, substr(content, 1, 240), created_at
-                    FROM messages
-                    WHERE session_id = ? AND (content LIKE ? OR COALESCE(tool_path, '') LIKE ?)
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    (self.session_id, like, like, limit),
-                ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            """
+                            SELECT id, role, tool_name, tool_path, substr(content, 1, 240), created_at, session_id
+                            FROM messages
+                            WHERE session_id = ? AND (content LIKE ? OR COALESCE(tool_path, '') LIKE ?)
+                            ORDER BY id DESC
+                            LIMIT ?
+                            """,
+                            (self.session_id, like, like, limit),
+                        ).fetchall()
+                return rows
+
+        rows = _query_scope(all_sessions)
+        # If current session has no hits (e.g. brand-new fresh session), auto-fallback to workspace history.
+        if not rows and not all_sessions:
+            rows = _query_scope(True)
         return [
             {
                 "turn_id": r[0],
@@ -561,17 +665,28 @@ class ContextManager:
                 "tool_path": r[3] or "",
                 "snippet": r[4],
                 "created_at": r[5],
+                "session_id": r[6],
             }
             for r in rows
         ]
 
     def read_turn(self, turn_id: int, max_chars: int = 3000, offset: int = 0) -> dict | None:
-        """Exact lossless drill-down into any specific turn stored in SQLite WAL (with optional offset)."""
+        """Exact lossless drill-down into any turn stored in SQLite WAL (current or prior workspace session)."""
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT id, role, content, tool_name, tool_path, created_at FROM messages WHERE session_id = ? AND id = ?",
                 (self.session_id, int(turn_id)),
             ).fetchone()
+            if not row:
+                row = conn.execute(
+                    """
+                    SELECT m.id, m.role, m.content, m.tool_name, m.tool_path, m.created_at
+                    FROM messages m
+                    JOIN sessions s ON s.id = m.session_id
+                    WHERE s.workspace = ? AND m.id = ?
+                    """,
+                    (self.workspace, int(turn_id)),
+                ).fetchone()
         if not row:
             return None
         content = row[2]
