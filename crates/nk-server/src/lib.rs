@@ -183,6 +183,8 @@ struct OpenAiChatReq {
     seed: Option<u64>,
     #[serde(default)]
     stop: Option<StopSeq>,
+    #[serde(default)]
+    response_format: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -897,6 +899,11 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     let req_min_p = req.min_p;
     let seed = req.seed.unwrap_or(42);
     let stop = req.stop.map(StopSeq::into_vec).unwrap_or_default();
+    let json_mode = req
+        .response_format
+        .as_ref()
+        .and_then(|rf| rf.get("type").and_then(|t| t.as_str()))
+        .is_some_and(|t| matches!(t, "json_object" | "json_schema"));
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let tools_owned = req.tools.clone();
     let allowed_tools = tool_names_from_defs(req.tools.as_deref());
@@ -953,6 +960,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 seed,
                 stop,
                 cancel: Some(Arc::clone(&cancel)),
+                json_mode,
                 ..Default::default()
             };
             let prefilled_think = prompt.ends_with("<think>");
@@ -1234,6 +1242,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             min_p,
             seed,
             stop,
+            json_mode,
             ..Default::default()
         };
         let prefilled_think = prompt.ends_with("<think>");

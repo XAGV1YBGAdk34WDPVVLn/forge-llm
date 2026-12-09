@@ -894,6 +894,8 @@ pub struct SamplerConfig {
     pub stop: Vec<String>,
     /// Optional cooperative cancellation flag (set on HTTP/SSE disconnect to abort prefill/decode in <50ms).
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Constrain token sampling with an incremental RFC 8259 JSON grammar (`response_format: json_object/json_schema`).
+    pub json_mode: bool,
 }
 
 impl Default for SamplerConfig {
@@ -907,6 +909,7 @@ impl Default for SamplerConfig {
             seed: 42,
             stop: Vec::new(),
             cancel: None,
+            json_mode: false,
         }
     }
 }
@@ -2153,6 +2156,11 @@ impl TransformerModel {
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Relaxed))
         };
+        let mut json_grammar = if sampler_cfg.json_mode {
+            Some(grammar::JsonGrammarState::new())
+        } else {
+            None
+        };
         let mut sampler = Sampler::new(sampler_cfg);
         let mut history = prompt_tokens.clone();
 
@@ -2241,11 +2249,17 @@ impl TransformerModel {
                     cancelled = true;
                     break;
                 }
+                if let Some(ref g) = json_grammar {
+                    g.mask_logits(&self.tokenizer, &mut logits);
+                }
                 let next_id = sampler.sample(&mut logits, &history);
                 if self.tokenizer.is_stop_token(next_id) {
                     break;
                 }
                 let piece = self.tokenizer.decode_token(next_id);
+                if let Some(ref mut g) = json_grammar {
+                    g.feed_str(&piece);
+                }
                 full_text.push_str(&piece);
                 if let Some(matched) = stop_seqs.iter().find(|s| !s.is_empty() && full_text.ends_with(s.as_str())) {
                     full_text.truncate(full_text.len() - matched.len());
@@ -2378,8 +2392,14 @@ impl TransformerModel {
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Relaxed))
         };
-        let use_gpu_greedy =
-            sampler_cfg.temperature <= 1e-5 && (sampler_cfg.repeat_penalty - 1.0).abs() <= 1e-4;
+        let mut json_grammar = if sampler_cfg.json_mode {
+            Some(grammar::JsonGrammarState::new())
+        } else {
+            None
+        };
+        let use_gpu_greedy = !sampler_cfg.json_mode
+            && sampler_cfg.temperature <= 1e-5
+            && (sampler_cfg.repeat_penalty - 1.0).abs() <= 1e-4;
         let mut greedy_next_id = 0u32;
         let mut sampler = Sampler::new(sampler_cfg);
         let mut history = prompt_tokens.to_vec();
@@ -2458,12 +2478,18 @@ impl TransformerModel {
                 let next_id = if use_gpu_greedy {
                     greedy_next_id
                 } else {
+                    if let Some(ref g) = json_grammar {
+                        g.mask_logits(&self.tokenizer, &mut logits);
+                    }
                     sampler.sample(&mut logits, &history)
                 };
                 if self.tokenizer.is_stop_token(next_id) {
                     break;
                 }
                 let piece = self.tokenizer.decode_token(next_id);
+                if let Some(ref mut g) = json_grammar {
+                    g.feed_str(&piece);
+                }
                 full_text.push_str(&piece);
                 if let Some(matched) = stop_seqs.iter().find(|s| !s.is_empty() && full_text.ends_with(s.as_str())) {
                     full_text.truncate(full_text.len() - matched.len());
