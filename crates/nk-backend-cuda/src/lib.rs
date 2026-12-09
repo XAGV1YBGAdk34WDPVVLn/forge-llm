@@ -449,6 +449,7 @@ struct CudaState {
     use_mmq: bool,
     use_dp4a: bool,
     use_cuda_graphs: bool,
+    sync_each_launch: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -488,7 +489,12 @@ impl CudaState {
             return Ok(*ptr);
         }
         if *ptr != 0 {
-            // SAFETY: `*ptr` was allocated by `cuMemAlloc_v2` in this context.
+            // SAFETY: Context is bound and `compute_stream` is valid; drains in-flight kernels before `cuMemFree`.
+            Self::check(
+                unsafe { (self.api.cu_stream_synchronize)(self.compute_stream) },
+                "cuStreamSynchronize(ensure_buf)",
+            )?;
+            // SAFETY: `*ptr` was allocated by `cuMemAlloc_v2` in this context and no kernels reference it.
             let _ = unsafe { (self.api.cu_mem_free)(*ptr) };
             *ptr = 0;
             *cap = 0;
@@ -590,7 +596,15 @@ impl CudaState {
                 )
             },
             name,
-        )
+        )?;
+        if self.sync_each_launch && !self.capturing_dev_pos {
+            // SAFETY: Context is bound and `compute_stream` is valid; diagnostic sync when `NULKAST_CUDA_SYNC=1`.
+            Self::check(
+                unsafe { (self.api.cu_stream_synchronize)(self.compute_stream) },
+                name,
+            )?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1381,6 +1395,9 @@ impl CudaBackend {
             "cuMemAllocHost(decode_x)",
         )?;
 
+        let sync_each_launch = std::env::var("NULKAST_CUDA_SYNC")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let state = CudaState {
             api,
             ctx,
@@ -1435,6 +1452,7 @@ impl CudaBackend {
             use_mmq,
             use_dp4a,
             use_cuda_graphs,
+            sync_each_launch,
         };
 
         Ok(Self {
@@ -1697,24 +1715,34 @@ impl GpuBackend for CudaBackend {
         }
         let st = self.state.lock().map_err(|_| NkError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
-        let bytes = std::mem::size_of_val(dst);
-        // SAFETY: `src` holds at least `bytes`; copy & synchronize ONLY `compute_stream`.
-        CudaState::check(
-            unsafe {
-                (st.api.cu_memcpy_dtoh_async)(
-                    dst.as_mut_ptr() as *mut c_void,
-                    src.0,
-                    bytes,
-                    st.compute_stream,
-                )
-            },
-            "cuMemcpyDtoHAsync",
-        )?;
-        // SAFETY: Synchronizes `compute_stream` so `dst` is ready on host.
-        CudaState::check(
-            unsafe { (st.api.cu_stream_synchronize)(st.compute_stream) },
-            "cuStreamSynchronize",
-        )
+        // Chunk large pageable DtoH transfers at 2 MiB so WSL2 `/dev/dxg` WDDM ring never faults
+        // with CUDA_ERROR_ILLEGAL_ADDRESS (700) on 8-32 MiB KV checkpoint downloads.
+        const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+        let total_bytes = std::mem::size_of_val(dst);
+        let base_ptr = dst.as_mut_ptr() as *mut u8;
+        let mut off = 0usize;
+        while off < total_bytes {
+            let len = (total_bytes - off).min(CHUNK_BYTES);
+            // SAFETY: `src + off` and `base_ptr + off` hold at least `len` valid bytes.
+            CudaState::check(
+                unsafe {
+                    (st.api.cu_memcpy_dtoh_async)(
+                        base_ptr.add(off) as *mut c_void,
+                        src.0 + off as u64,
+                        len,
+                        st.compute_stream,
+                    )
+                },
+                "cuMemcpyDtoHAsync",
+            )?;
+            // SAFETY: Synchronizes `compute_stream` so each chunk completes before next pageable DMA.
+            CudaState::check(
+                unsafe { (st.api.cu_stream_synchronize)(st.compute_stream) },
+                "cuStreamSynchronize",
+            )?;
+            off += len;
+        }
+        Ok(())
     }
 
     fn download_bytes(&self, src: DeviceBuf, dst: &mut [u8]) -> Result<()> {
@@ -1723,23 +1751,32 @@ impl GpuBackend for CudaBackend {
         }
         let st = self.state.lock().map_err(|_| NkError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
-        // SAFETY: `src` holds at least `dst.len()` bytes; copy & sync `compute_stream`.
-        CudaState::check(
-            unsafe {
-                (st.api.cu_memcpy_dtoh_async)(
-                    dst.as_mut_ptr() as *mut c_void,
-                    src.0,
-                    dst.len(),
-                    st.compute_stream,
-                )
-            },
-            "cuMemcpyDtoHAsync(bytes)",
-        )?;
-        // SAFETY: Synchronizes `compute_stream` so `dst` is ready on host.
-        CudaState::check(
-            unsafe { (st.api.cu_stream_synchronize)(st.compute_stream) },
-            "cuStreamSynchronize",
-        )
+        // Chunk large pageable DtoH transfers at 2 MiB so WSL2 `/dev/dxg` WDDM ring never faults
+        // with CUDA_ERROR_ILLEGAL_ADDRESS (700) on large Qwen4 KV checkpoint downloads.
+        const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+        let mut off = 0usize;
+        while off < dst.len() {
+            let len = (dst.len() - off).min(CHUNK_BYTES);
+            // SAFETY: `src + off` and `dst[off..off + len]` hold at least `len` valid bytes.
+            CudaState::check(
+                unsafe {
+                    (st.api.cu_memcpy_dtoh_async)(
+                        dst.as_mut_ptr().add(off) as *mut c_void,
+                        src.0 + off as u64,
+                        len,
+                        st.compute_stream,
+                    )
+                },
+                &format!("cuMemcpyDtoHAsync(bytes src={:#x} off={off} len={len} total={})", src.0, dst.len()),
+            )?;
+            // SAFETY: Synchronizes `compute_stream` so each chunk completes before next pageable DMA.
+            CudaState::check(
+                unsafe { (st.api.cu_stream_synchronize)(st.compute_stream) },
+                "cuStreamSynchronize",
+            )?;
+            off += len;
+        }
+        Ok(())
     }
 
     fn copy_d2d_f32(

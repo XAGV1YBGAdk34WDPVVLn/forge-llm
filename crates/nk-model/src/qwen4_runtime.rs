@@ -2598,7 +2598,10 @@ fn forward_qwen4_batch(
             .iter()
             .all(|l| matches!(l.moe, MoeStorage::Tier1Host { .. }))
     });
-    if batch == 1 && !prof && compute_logits && gpu.supports_cuda_graphs() && all_t1_after {
+    // Use CUDA Graphs for dense short-context decode (`!need_any_sparse_qsa`).
+    // For sparse QSA (>2048 tokens), eager dispatch runs at ~20+ tok/s (CPU Tier-1 MoE bound)
+    // and avoids intermittent WSL2/CUDA Graph `code 700` faults on 16k-64k contexts.
+    if batch == 1 && !prof && !need_any_sparse_qsa && compute_logits && gpu.supports_cuda_graphs() && all_t1_after {
         if !st.graph_captured
             || st.graph_is_greedy != gpu_greedy
             || st.graph_is_sparse != need_any_sparse_qsa

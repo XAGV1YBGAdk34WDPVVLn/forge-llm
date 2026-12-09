@@ -8617,7 +8617,7 @@ extern "C" __global__ void qsa_select_blocks_f32(
                 }
             }
             if (lane == 0) {
-                out_row[s] = bi;
+                out_row[s] = (bi < n_vis) ? bi : 0;
                 if (bi < n_vis) sc_row[bi] = -INFINITY;
             }
         }
