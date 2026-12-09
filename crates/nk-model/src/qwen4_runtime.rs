@@ -2401,7 +2401,9 @@ fn capture_decode_graphs(
         .max(mcfg.ssm_qkv_dim())
         .max(mcfg.ssm_inner_size)
         .max(mcfg.n_heads * mcfg.head_dim)
-        .max(qcfg.exp_ff);
+        .max(qcfg.exp_ff)
+        .max(qcfg.shexp_ff)
+        .max(mcfg.hidden_dim);
     gpu.graph_prepare_scratch(max_cols, mcfg.n_heads, mcfg.head_dim)?;
 
     let n_layers = qw.layers.len();

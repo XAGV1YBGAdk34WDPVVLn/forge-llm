@@ -678,7 +678,10 @@ async fn bench_model(State(state): State<Arc<AppState>>, Json(req): Json<BenchRe
 
     match res {
         Ok(Ok(val)) => (StatusCode::OK, Json(val)).into_response(),
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+        Ok(Err(e)) => {
+            maybe_self_heal_cuda_fault(&e);
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     }
 }
@@ -1398,7 +1401,10 @@ async fn ollama_chat(State(state): State<Arc<AppState>>, Json(req): Json<OllamaC
             })),
         )
             .into_response(),
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+        Ok(Err(e)) => {
+            maybe_self_heal_cuda_fault(&e);
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     }
 }
@@ -1436,7 +1442,10 @@ async fn ollama_generate(State(state): State<Arc<AppState>>, Json(req): Json<Oll
             })),
         )
             .into_response(),
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+        Ok(Err(e)) => {
+            maybe_self_heal_cuda_fault(&e);
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     }
 }

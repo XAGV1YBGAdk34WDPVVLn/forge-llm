@@ -708,6 +708,34 @@ impl GpuSessionState {
         let conv_hist_len = cfg.ssm_conv_kernel.saturating_sub(1) * ssm_qkv_dim;
         let state_len = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
 
+        struct AllocGuard<'a> {
+            gpu: &'a dyn GpuBackend,
+            bufs: Vec<DeviceBuf>,
+        }
+        impl<'a> AllocGuard<'a> {
+            fn bytes(&mut self, n: usize) -> Option<DeviceBuf> {
+                let b = self.gpu.alloc_bytes(n).ok()?;
+                self.bufs.push(b);
+                Some(b)
+            }
+            fn f32(&mut self, n: usize) -> Option<DeviceBuf> {
+                let b = self.gpu.alloc_f32(n).ok()?;
+                self.bufs.push(b);
+                Some(b)
+            }
+            fn disarm(mut self) {
+                self.bufs.clear();
+            }
+        }
+        impl Drop for AllocGuard<'_> {
+            fn drop(&mut self) {
+                for &b in &self.bufs {
+                    let _ = self.gpu.free_buf(b);
+                }
+            }
+        }
+
+        let mut ag = AllocGuard { gpu, bufs: Vec::with_capacity(cfg.n_layers * 5 + 16) };
         let mut kv = Vec::with_capacity(cfg.n_layers);
         let mut kv_imp = Vec::with_capacity(cfg.n_layers);
         let mut ssm = Vec::with_capacity(cfg.n_layers);
@@ -723,12 +751,12 @@ impl GpuSessionState {
                         has_gated_q = true;
                     }
                     kv.push(Some(GpuKvQ8Layer {
-                        k_q8: gpu.alloc_bytes(cfg.max_seq_len * kv_dim).ok()?,
-                        k_scale: gpu.alloc_f32(cfg.max_seq_len * cfg.n_kv_heads).ok()?,
-                        v_q8: gpu.alloc_bytes(cfg.max_seq_len * kv_dim).ok()?,
-                        v_scale: gpu.alloc_f32(cfg.max_seq_len * cfg.n_kv_heads).ok()?,
+                        k_q8: ag.bytes(cfg.max_seq_len * kv_dim)?,
+                        k_scale: ag.f32(cfg.max_seq_len * cfg.n_kv_heads)?,
+                        v_q8: ag.bytes(cfg.max_seq_len * kv_dim)?,
+                        v_scale: ag.f32(cfg.max_seq_len * cfg.n_kv_heads)?,
                     }));
-                    kv_imp.push(Some(gpu.alloc_f32(cfg.max_seq_len).ok()?));
+                    kv_imp.push(Some(ag.f32(cfg.max_seq_len)?));
                     ssm.push(None);
                 }
                 LayerMixer::DeltaNet(_) => {
@@ -736,9 +764,9 @@ impl GpuSessionState {
                     kv.push(None);
                     kv_imp.push(None);
                     ssm.push(Some(GpuDeltaNetState {
-                        conv_hist: gpu.alloc_f32(conv_hist_len).ok()?,
+                        conv_hist: ag.f32(conv_hist_len)?,
                         conv_hist_len,
-                        state: gpu.alloc_f32(state_len).ok()?,
+                        state: ag.f32(state_len)?,
                         state_len,
                     }));
                 }
@@ -746,7 +774,7 @@ impl GpuSessionState {
         }
 
         let b = MAX_GPU_TILE;
-        Some(Self {
+        let state = Self {
             backend: Arc::clone(&model.backend),
             max_seq: cfg.max_seq_len,
             kv_dim,
@@ -754,27 +782,29 @@ impl GpuSessionState {
             kv,
             kv_imp,
             ssm,
-            d_x: gpu.alloc_f32(b * cfg.dim).ok()?,
-            d_xb: gpu.alloc_f32(b * cfg.dim).ok()?,
-            d_xb2: gpu.alloc_f32(b * cfg.dim).ok()?,
-            d_q_raw: if has_gated_q { gpu.alloc_f32(b * q_dim * 2).ok()? } else { DeviceBuf::NULL },
-            d_q: if has_attn { gpu.alloc_f32(b * q_dim).ok()? } else { DeviceBuf::NULL },
-            d_q_gate: if has_gated_q { gpu.alloc_f32(b * q_dim).ok()? } else { DeviceBuf::NULL },
-            d_k: if has_attn { gpu.alloc_f32(b * kv_dim).ok()? } else { DeviceBuf::NULL },
-            d_v: if has_attn { gpu.alloc_f32(b * kv_dim).ok()? } else { DeviceBuf::NULL },
-            d_attn_out: if has_attn { gpu.alloc_f32(b * q_dim).ok()? } else { DeviceBuf::NULL },
-            d_ffn_gate: gpu.alloc_f32(b * cfg.hidden_dim).ok()?,
-            d_ffn_up: gpu.alloc_f32(b * cfg.hidden_dim).ok()?,
-            d_ssm_qkv_gate: if has_ssm { gpu.alloc_f32(b * ssm_qkv_gate_dim).ok()? } else { DeviceBuf::NULL },
-            d_ssm_ba: if has_ssm { gpu.alloc_f32(b * cfg.ssm_time_step_rank * 2).ok()? } else { DeviceBuf::NULL },
-            d_ssm_conv: if has_ssm { gpu.alloc_f32(b * ssm_qkv_dim).ok()? } else { DeviceBuf::NULL },
-            d_ssm_out: if has_ssm { gpu.alloc_f32(b * cfg.ssm_inner_size).ok()? } else { DeviceBuf::NULL },
-            d_logits: gpu.alloc_f32(cfg.vocab_size).ok()?,
+            d_x: ag.f32(b * cfg.dim)?,
+            d_xb: ag.f32(b * cfg.dim)?,
+            d_xb2: ag.f32(b * cfg.dim)?,
+            d_q_raw: if has_gated_q { ag.f32(b * q_dim * 2)? } else { DeviceBuf::NULL },
+            d_q: if has_attn { ag.f32(b * q_dim)? } else { DeviceBuf::NULL },
+            d_q_gate: if has_gated_q { ag.f32(b * q_dim)? } else { DeviceBuf::NULL },
+            d_k: if has_attn { ag.f32(b * kv_dim)? } else { DeviceBuf::NULL },
+            d_v: if has_attn { ag.f32(b * kv_dim)? } else { DeviceBuf::NULL },
+            d_attn_out: if has_attn { ag.f32(b * q_dim)? } else { DeviceBuf::NULL },
+            d_ffn_gate: ag.f32(b * cfg.hidden_dim)?,
+            d_ffn_up: ag.f32(b * cfg.hidden_dim)?,
+            d_ssm_qkv_gate: if has_ssm { ag.f32(b * ssm_qkv_gate_dim)? } else { DeviceBuf::NULL },
+            d_ssm_ba: if has_ssm { ag.f32(b * cfg.ssm_time_step_rank * 2)? } else { DeviceBuf::NULL },
+            d_ssm_conv: if has_ssm { ag.f32(b * ssm_qkv_dim)? } else { DeviceBuf::NULL },
+            d_ssm_out: if has_ssm { ag.f32(b * cfg.ssm_inner_size)? } else { DeviceBuf::NULL },
+            d_logits: ag.f32(cfg.vocab_size)?,
             host_x: vec![0.0f32; b * cfg.dim],
             system_checkpoint: None,
             decode_graph_short: None,
             decode_graph_splitk: None,
-        })
+        };
+        ag.disarm();
+        Some(state)
     }
 
     pub(crate) fn clear(&mut self) -> Result<()> {

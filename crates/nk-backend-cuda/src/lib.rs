@@ -2952,8 +2952,9 @@ impl GpuBackend for CudaBackend {
     fn graph_prepare_scratch(&self, max_cols: usize, n_heads: usize, head_dim: usize) -> Result<()> {
         let mut st = self.state.lock().map_err(|_| NkError::Backend("CUDA mutex poisoned".into()))?;
         st.bind_ctx()?;
-        // Pre-allocate `d_x_q8` and `d_splitk` BEFORE graph capture (cuMemAlloc is illegal during capture!).
-        let q8_bytes = max_cols.div_ceil(32) * 36;
+        // Pre-allocate `d_x_q8` and `d_splitk` BEFORE graph capture (cuMemAlloc is illegal during capture,
+        // and reallocating later would free pointers baked into captured graphs!).
+        let q8_bytes = (max_cols.div_ceil(32) * 36).max(64 * 1024);
         let mut p_q8 = st.d_x_q8;
         let mut cap_q8 = st.d_x_q8_cap;
         st.ensure_buf(&mut p_q8, &mut cap_q8, q8_bytes)?;
@@ -2961,7 +2962,7 @@ impl GpuBackend for CudaBackend {
         st.d_x_q8_cap = cap_q8;
 
         let slots = n_heads * 16;
-        let sk_bytes = slots * (4 + 4 + head_dim * 4);
+        let sk_bytes = (slots * (4 + 4 + head_dim * 4)).max(256 * 1024);
         let mut p_sk = st.d_splitk;
         let mut cap_sk = st.d_splitk_cap;
         st.ensure_buf(&mut p_sk, &mut cap_sk, sk_bytes)?;
