@@ -2,6 +2,7 @@
 //! KV/SSM State Cache, and Sampler. Zero heap allocations inside `forward_token()` via `ScratchArena`.
 
 mod gpu_runtime;
+pub mod grammar;
 mod qwen4_runtime;
 pub mod speculative;
 pub mod vision;
