@@ -1,0 +1,68 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufVec { float vec_data[]; };
+
+layout(push_constant) uniform PC {
+    uint v_off;
+    uint batch;
+    uint n_heads;
+    uint head_dim;
+    uint rot_dim;
+    uint start_pos;
+    float freq_base;
+    uint neox;
+    float yarn_factor;
+    uint yarn_orig_ctx;
+    float yarn_beta_fast;
+    float yarn_beta_slow;
+    float attn_temp_scale;
+} pc;
+
+const float TWO_PI = 6.283185307179586;
+
+void main() {
+    uint half_rot = pc.rot_dim / 2u;
+    uint total_pairs = pc.batch * pc.n_heads * half_rot;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total_pairs) return;
+
+    uint pair_i = idx % half_rot;
+    uint tmp = idx / half_rot;
+    uint h = tmp % pc.n_heads;
+    uint t = tmp / pc.n_heads;
+
+    uint pos = pc.start_pos + t;
+    float inv_freq = pow(pc.freq_base, -float(2u * pair_i) / float(pc.rot_dim));
+
+    // YaRN NTK-by-parts scaling
+    float mscale = 1.0;
+    if (pc.yarn_factor > 1.0 && pc.yarn_orig_ctx > 0u) {
+        float low = float(pc.rot_dim) * log(float(pc.yarn_orig_ctx) / (pc.yarn_beta_fast * TWO_PI)) / (2.0 * log(pc.freq_base));
+        float high = float(pc.rot_dim) * log(float(pc.yarn_orig_ctx) / (pc.yarn_beta_slow * TWO_PI)) / (2.0 * log(pc.freq_base));
+        float ramp = clamp((float(pair_i) - low) / max(high - low, 0.001), 0.0, 1.0);
+        inv_freq = inv_freq * ((1.0 - ramp) + ramp / pc.yarn_factor);
+        mscale = 0.1 * log(pc.yarn_factor) + 1.0;
+    }
+
+    // Mistral-3 / Llama-4 dynamic Q temperature scale
+    float temp_scale = 1.0;
+    if (pc.attn_temp_scale > 0.0 && pc.yarn_orig_ctx > 0u) {
+        float bucket = floor(float(pos) / float(pc.yarn_orig_ctx));
+        temp_scale = 1.0 + pc.attn_temp_scale * log(bucket + 1.0);
+    }
+
+    float angle = float(pos) * inv_freq;
+    float c = cos(angle) * mscale * temp_scale;
+    float s = sin(angle) * mscale * temp_scale;
+
+    uint head_base = pc.v_off + (t * pc.n_heads + h) * pc.head_dim;
+    uint i0 = (pc.neox != 0u) ? (head_base + pair_i) : (head_base + 2u * pair_i);
+    uint i1 = (pc.neox != 0u) ? (head_base + pair_i + half_rot) : (head_base + 2u * pair_i + 1u);
+
+    float v0 = vec_data[i0];
+    float v1 = vec_data[i1];
+    vec_data[i0] = v0 * c - v1 * s;
+    vec_data[i1] = v0 * s + v1 * c;
+}

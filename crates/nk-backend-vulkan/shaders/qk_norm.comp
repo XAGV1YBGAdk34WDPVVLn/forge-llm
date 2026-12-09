@@ -1,0 +1,49 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufX { float x_data[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { float w_data[]; };
+
+layout(push_constant) uniform PC {
+    uint x_off;
+    uint w_off;
+    uint total_heads;
+    uint head_dim;
+    float eps;
+} pc;
+
+shared float smem[16];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= pc.total_heads) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = pc.x_off + h * pc.head_dim;
+
+    float ss = 0.0;
+    for (uint i = tid; i < pc.head_dim; i += 128u) {
+        float v = x_data[base + i];
+        ss += v * v;
+    }
+    float sg_sum = subgroupAdd(ss);
+    if (subgroupElect()) {
+        smem[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+            total += smem[g];
+        }
+        smem[0] = inversesqrt(total / float(pc.head_dim) + pc.eps);
+    }
+    barrier();
+
+    float scale = smem[0];
+    for (uint i = tid; i < pc.head_dim; i += 128u) {
+        x_data[base + i] = x_data[base + i] * scale * w_data[pc.w_off + i];
+    }
+}

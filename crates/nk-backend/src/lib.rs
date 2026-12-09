@@ -92,6 +92,21 @@ pub struct GpuDeltaNetParams {
 /// - Hadamard-Rotated `Q8_0` KV Cache + Tiled FlashAttention (`gpu_attn_gqa_q8`)
 /// - Dual-stream async ping-pong layer streaming over PCIe (`copy_stream` overlapped with `compute_stream`)
 pub trait GpuBackend: Send + Sync {
+    /// Returns whether this GPU backend supports `dtype` in `gpu_matvec_raw`.
+    fn supports_dtype(&self, dt: nk_core::DType) -> bool {
+        matches!(
+            dt,
+            nk_core::DType::F32
+                | nk_core::DType::F16
+                | nk_core::DType::Q8_0
+                | nk_core::DType::Q4_0
+                | nk_core::DType::Q3K
+                | nk_core::DType::Q4K
+                | nk_core::DType::Q5K
+                | nk_core::DType::Q6K
+        )
+    }
+
     /// Returns `(free_vram_bytes, total_vram_bytes)`.
     fn vram_info(&self) -> Result<(usize, usize)>;
 

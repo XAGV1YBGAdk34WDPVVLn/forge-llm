@@ -14,6 +14,17 @@ RUN rustup component add clippy rustfmt
 ENV CARGO_TERM_COLOR=always
 CMD ["cargo", "test", "--workspace"]
 
+FROM rust:slim-trixie AS dev-vulkan
+WORKDIR /workspace
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config ca-certificates python3 sqlite3 \
+    libvulkan1 libvulkan-dev vulkan-tools glslang-tools glslc spirv-tools spirv-headers \
+    mesa-vulkan-drivers cmake ninja-build g++ \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup component add clippy rustfmt
+ENV CARGO_TERM_COLOR=always
+CMD ["cargo", "test", "-p", "nk-backend-vulkan"]
+
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS dev-gpu
 WORKDIR /workspace
 ENV DEBIAN_FRONTEND=noninteractive \

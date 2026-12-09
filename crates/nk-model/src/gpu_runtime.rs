@@ -37,18 +37,8 @@ pub struct GpuTierStats {
     pub weights_vram_mb: usize,
 }
 
-fn gpu_dtype_supported(dt: DType) -> bool {
-    matches!(
-        dt,
-        DType::F32
-            | DType::F16
-            | DType::Q8_0
-            | DType::Q4_0
-            | DType::Q3K
-            | DType::Q4K
-            | DType::Q5K
-            | DType::Q6K
-    )
+fn gpu_dtype_supported(gpu: &dyn GpuBackend, dt: DType) -> bool {
+    gpu.supports_dtype(dt)
 }
 
 #[inline]
@@ -331,19 +321,19 @@ impl GpuModelWeights {
             return None;
         }
         let out_tv = model.gguf.tensor_from_handle(&model.out_handle);
-        if !gpu_dtype_supported(out_tv.dtype) {
+        if !gpu_dtype_supported(gpu, out_tv.dtype) {
             return None;
         }
         for lw in &model.layers {
             for h in [&lw.w_gate, &lw.w_up, &lw.w_down] {
-                if !gpu_dtype_supported(model.gguf.tensor_from_handle(h).dtype) {
+                if !gpu_dtype_supported(gpu, model.gguf.tensor_from_handle(h).dtype) {
                     return None;
                 }
             }
             match &lw.mixer {
                 LayerMixer::Attention(att) => {
                     for h in [&att.wq, &att.wk, &att.wv, &att.wo] {
-                        if !gpu_dtype_supported(model.gguf.tensor_from_handle(h).dtype) {
+                        if !gpu_dtype_supported(gpu, model.gguf.tensor_from_handle(h).dtype) {
                             return None;
                         }
                     }
@@ -352,14 +342,14 @@ impl GpuModelWeights {
                     match &dn.projs {
                         DeltaNetProjs::Fused { qkv_gate, beta_alpha } => {
                             for h in [qkv_gate, beta_alpha, &dn.ssm_out] {
-                                if !gpu_dtype_supported(model.gguf.tensor_from_handle(h).dtype) {
+                                if !gpu_dtype_supported(gpu, model.gguf.tensor_from_handle(h).dtype) {
                                     return None;
                                 }
                             }
                         }
                         DeltaNetProjs::Split { qkv, gate, beta, alpha } => {
                             for h in [qkv, gate, beta, alpha, &dn.ssm_out] {
-                                if !gpu_dtype_supported(model.gguf.tensor_from_handle(h).dtype) {
+                                if !gpu_dtype_supported(gpu, model.gguf.tensor_from_handle(h).dtype) {
                                     return None;
                                 }
                             }

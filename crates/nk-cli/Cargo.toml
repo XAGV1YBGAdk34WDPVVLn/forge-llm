@@ -16,7 +16,7 @@ workspace = true
 [features]
 default = []
 cuda = []
-vulkan = ["dep:nk-backend-vulkan", "nk-backend-vulkan/vulkan"]
+vulkan = ["nk-backend-vulkan/vulkan"]
 
 [dependencies]
 nk-core.workspace = true
@@ -26,7 +26,7 @@ nk-tokenizer.workspace = true
 nk-backend.workspace = true
 nk-backend-cpu.workspace = true
 nk-backend-cuda.workspace = true
-nk-backend-vulkan = { workspace = true, optional = true }
+nk-backend-vulkan.workspace = true
 nk-model.workspace = true
 nk-hub.workspace = true
 nk-server.workspace = true

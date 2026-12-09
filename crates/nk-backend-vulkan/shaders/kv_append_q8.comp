@@ -1,0 +1,89 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufKIn { float k_in[]; };
+layout(set = 0, binding = 1) readonly buffer BufVIn { float v_in[]; };
+layout(set = 0, binding = 2) writeonly buffer BufKQ8 { uint k_q8_u32[]; };
+layout(set = 0, binding = 3) writeonly buffer BufKS { float k_scale[]; };
+layout(set = 0, binding = 4) writeonly buffer BufVQ8 { uint v_q8_u32[]; };
+layout(set = 0, binding = 5) writeonly buffer BufVS { float v_scale[]; };
+
+layout(push_constant) uniform PC {
+    uint k_in_off;
+    uint v_in_off;
+    uint k_q8_u32_off;
+    uint k_s_off;
+    uint v_q8_u32_off;
+    uint v_s_off;
+    uint n_kv_heads;
+    uint head_dim;
+    uint start_pos;
+    uint batch;
+} pc;
+
+shared float smem_k[16];
+shared float smem_v[16];
+
+int quant_i8(float v, float inv_scale) {
+    return clamp(int(round(v * inv_scale)), -127, 127) & 0xFF;
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (h >= pc.n_kv_heads || t >= pc.batch) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint in_base = (t * pc.n_kv_heads + h) * pc.head_dim;
+    float mk = 0.0;
+    float mv = 0.0;
+    for (uint d = tid; d < pc.head_dim; d += 128u) {
+        mk = max(mk, abs(k_in[pc.k_in_off + in_base + d]));
+        mv = max(mv, abs(v_in[pc.v_in_off + in_base + d]));
+    }
+    mk = subgroupMax(mk);
+    mv = subgroupMax(mv);
+    if (subgroupElect()) {
+        smem_k[gl_SubgroupID] = mk;
+        smem_v[gl_SubgroupID] = mv;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float tk = 0.0;
+        float tv = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+            tk = max(tk, smem_k[g]);
+            tv = max(tv, smem_v[g]);
+        }
+        smem_k[0] = (tk > 0.0) ? (tk / 127.0) : 1.0;
+        smem_v[0] = (tv > 0.0) ? (tv / 127.0) : 1.0;
+        uint pos = pc.start_pos + t;
+        uint sc_idx = pos * pc.n_kv_heads + h;
+        k_scale[pc.k_s_off + sc_idx] = smem_k[0];
+        v_scale[pc.v_s_off + sc_idx] = smem_v[0];
+    }
+    barrier();
+
+    float inv_k = 1.0 / smem_k[0];
+    float inv_v = 1.0 / smem_v[0];
+    uint pos = pc.start_pos + t;
+    uint hd4 = pc.head_dim / 4u;
+    uint dst_u32_base = (pos * pc.n_kv_heads + h) * hd4;
+
+    for (uint i = tid; i < hd4; i += 128u) {
+        uint d = i * 4u;
+        uint pk = uint(quant_i8(k_in[pc.k_in_off + in_base + d], inv_k))
+                | (uint(quant_i8(k_in[pc.k_in_off + in_base + d + 1u], inv_k)) << 8u)
+                | (uint(quant_i8(k_in[pc.k_in_off + in_base + d + 2u], inv_k)) << 16u)
+                | (uint(quant_i8(k_in[pc.k_in_off + in_base + d + 3u], inv_k)) << 24u);
+        uint pv = uint(quant_i8(v_in[pc.v_in_off + in_base + d], inv_v))
+                | (uint(quant_i8(v_in[pc.v_in_off + in_base + d + 1u], inv_v)) << 8u)
+                | (uint(quant_i8(v_in[pc.v_in_off + in_base + d + 2u], inv_v)) << 16u)
+                | (uint(quant_i8(v_in[pc.v_in_off + in_base + d + 3u], inv_v)) << 24u);
+        k_q8_u32[pc.k_q8_u32_off + dst_u32_base + i] = pk;
+        v_q8_u32[pc.v_q8_u32_off + dst_u32_base + i] = pv;
+    }
+}

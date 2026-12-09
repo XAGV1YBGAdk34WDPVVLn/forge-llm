@@ -21,6 +21,10 @@ A **from-scratch, modular Rust local LLM inference engine, model hub, OpenAI/Oll
     - **Hadamard-Rotated `Q8_0` KV Cache + Tiled FlashAttention:** Orthogonal Walsh-Hadamard rotation spreads activation outliers before `int8` KV quantization (**4× smaller KV VRAM** vs F32, **2× smaller** than FP16, faster long-context reads).
     - **Engine-Level Streaming KV Compaction (Attention-Sink + SnapKV Heavy-Hitter):** Automatically compacts full-attention KV caches in VRAM (`kv_score_attn_q8` + `kv_compact_gather_q8`) whenever prompts or long generations exceed `max_seq` (preserving attention sinks, top-K heavy hitters, and the recent sliding window while keeping Qwen3.5's O(1) DeltaNet SSM states intact — zero overhead during normal decoding).
     - **Auto VRAM Budget + Dual-Stream Async Ping-Pong Layer Streaming:** Automatically queries `cuMemGetInfo_v2`, pins Tier-0 layers in VRAM, and streams any overflow layers from pinned host RAM (`cuMemAllocHost_v2`) over a non-blocking `copy_stream` into a 2-slot VRAM ping-pong ring overlapped with `compute_stream` (zero manual `-ngl` guesswork).
+  - **Portable Vulkan 1.2 SPIR-V GPU Backend (`nk-backend-vulkan`):**
+    - Zero extra Cargo dependencies — dynamically loads `libvulkan.so.1` via `dlopen`, queries exact hardware `subgroupSize` (`vkGetPhysicalDeviceProperties2`), and embeds 23 validated SPIR-V 1.2 compute shaders (`F32`, `F16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, zero-barrier subgroup FlashAttention `attn_gqa_q8`, `kv_append_q8`, `kv_compact`, `rmsnorm`, `qk_norm`, `rope`, `deltanet_step`, `argmax`).
+    - Vectorized `8×4` register-blocked `shared vec4` tiled GEMM (`BM=64 × BN=32 × BK=32`) for prefill, barrier-free `gpu_matvec_dual_raw`, persistently-mapped zero-submit `decode_staging`, and subgroup-size-agnostic decode GEMV (`subgroupSize = 8/16/32/64`). Beats `llama.cpp` Vulkan (`-ngl 99 -fa 1`) on both prefill (`+51.7%` to `+149.6%`) and decode (`+4.1%` to `+11.9%`).
+    - Automatic backend selection (`auto`) chooses `CUDA → hardware Vulkan GPU → CPU` (skipping software `llvmpipe` unless explicitly forced with `--backend vulkan` or `NULKAST_VULKAN_ALLOW_SW=1`).
   - **Supported Architectures (`nk-model`):** Llama 2/3, Mistral / **Mistral 3 (`Devstral-Small-2-24B`)**, Qwen2/2.5, Qwen3 (QK-Norm), **Qwen3.5 (`qwen35` Hybrid Gated DeltaNet SSM + Gated Attention)**, **Qwen4 / Qwen3.5-35B-A3B Hybrid GPU + AVX-VNNI MoE** (with Split-K sparse QSA CUDA graphs & `turn_checkpoint` KV reuse), Gemma, and Phi-3.
   - **BPE & SentencePiece Tokenizer (`nk-tokenizer`):** Native `minijinja` Jinja2 GGUF `chat_template` renderer with ChatML, Llama 3, and fallback dialects, plus preserved `<think>` and `<tool_call>` tags.
 - **Universal Model Hub (`nk-hub`):**
@@ -239,7 +243,7 @@ curl http://localhost:8205/api/chat \
 
 | Variable | Default | Description |
 |---|---|---|
-| `NULKAST_BACKEND` | `auto` | Backend selection: `auto` (CUDA → CPU), `cuda`, `vulkan`, or `cpu` |
+| `NULKAST_BACKEND` | `auto` | Backend selection: `auto` (CUDA → hardware Vulkan → CPU), `cuda`, `vulkan`, or `cpu` |
 | `NULKAST_MAX_CTX` | `16384` | Maximum context window cap (bounded by model's native context) |
 | `NULKAST_KV_COMPACT_KEEP_PCT` | `75` | Target KV slots retained (%) during engine-level SnapKV/Attention-Sink compaction (`50`–`90`) |
 | `NULKAST_KV_SINKS` | `16` | Number of initial attention-sink tokens always preserved during KV compaction |
@@ -266,7 +270,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full dependency graph a
 | `nk-backend` | `ComputeBackend` & optional `GpuBackend` hardware abstraction traits |
 | `nk-backend-cpu` | AVX2+FMA+F16C SIMD kernels + 4-wide batched GEMM + Rayon pool |
 | `nk-backend-cuda` | Runtime `libcuda.so.1` driver loader + PTX kernels + VRAM weight cache |
-| `nk-backend-vulkan` | Vulkan `/dev/dri` hardware probe & SPIR-V compute scaffold |
+| `nk-backend-vulkan` | Zero-bloat dynamic `libvulkan.so.1` + 23 embedded SPIR-V 1.2 compute shaders (`GpuBackend`) |
 | `nk-model` | Transformer + Qwen3.5 Hybrid DeltaNet SSM runtime, GPU-resident loop, prefix cache, O(N) Sampler |
 | `nk-hub` | Ollama OCI + Hugging Face async downloader & SQLite WAL catalog |
 | `nk-server` | Axum HTTP/SSE server (`:8205`) serving OpenAI, Ollama, Discovery, Jobs, and Web UI |

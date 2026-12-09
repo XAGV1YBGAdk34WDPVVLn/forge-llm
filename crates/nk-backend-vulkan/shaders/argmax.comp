@@ -1,0 +1,67 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufLogits { float logits[]; };
+layout(set = 0, binding = 1) buffer BufVals { float part_vals[]; };
+layout(set = 0, binding = 2) buffer BufIdxs { uint part_idxs[]; };
+
+layout(push_constant) uniform PC {
+    uint logits_off;
+    uint len;
+    uint stage; // 0 = stage1 (blocks -> partial), 1 = stage2 (partial -> [0])
+} pc;
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint bid = gl_WorkGroupID.x;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0u;
+
+    if (pc.stage == 0u) {
+        uint stride = gl_NumWorkGroups.x * 256u;
+        for (uint i = bid * 256u + tid; i < pc.len; i += stride) {
+            float v = logits[pc.logits_off + i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    } else {
+        for (uint i = tid; i < pc.len; i += 256u) {
+            float v = part_vals[i];
+            uint idx = part_idxs[i];
+            if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint oi = s_idx[tid + s];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint out_slot = (pc.stage == 0u) ? bid : 0u;
+        part_vals[out_slot] = s_val[0];
+        part_idxs[out_slot] = s_idx[0];
+    }
+}

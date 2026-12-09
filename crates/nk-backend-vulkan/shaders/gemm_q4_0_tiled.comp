@@ -1,0 +1,103 @@
+#version 450
+
+// 4x4 register-blocked Q4_0 GEMM for prompt prefill (`batch >= 8`):
+// Split-warp cooperative load: threads 0..31 each decode 1 full Q4_0 block ONCE (2x fewer loads!)
+// while threads 32..63 simultaneously load the 32x32 X tile!
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint x_off;
+    uint out_off;
+    uint rows;
+    uint cols;
+    uint batch;
+} pc;
+
+shared float sW[32][33];
+shared float sX[32][33];
+
+uint load_u32_unaligned(uint bo) {
+    uint idx = bo >> 2u;
+    uint sh = (bo & 3u) * 8u;
+    if (sh == 0u) return w_u32[idx];
+    return (w_u32[idx] >> sh) | (w_u32[idx + 1u] << (32u - sh));
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint lin = ty * 8u + tx;
+
+    uint r_base = gl_WorkGroupID.x * 32u;
+    uint t_base = gl_WorkGroupID.y * 32u;
+
+    vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
+    uint n_blocks = pc.cols >> 5u;
+    uint sr0 = ty * 4u;
+    uint st0 = tx * 4u;
+
+    for (uint blk = 0u; blk < n_blocks; ++blk) {
+        uint k0 = blk << 5u;
+        if (lin < 32u) {
+            uint wr = lin;
+            uint gr = r_base + wr;
+            if (gr < pc.rows) {
+                uint bo = pc.w_byte_off + (gr * n_blocks + blk) * 18u;
+                float d = unpackHalf2x16(load_u32_unaligned(bo) & 0xFFFFu).x;
+                for (uint w = 0u; w < 4u; ++w) {
+                    uint qw = load_u32_unaligned(bo + 2u + w * 4u);
+                    uint i0 = w * 4u;
+                    sW[wr][i0]       = d * float(int(qw & 0xFu) - 8);
+                    sW[wr][i0 + 1u]  = d * float(int((qw >> 8u) & 0xFu) - 8);
+                    sW[wr][i0 + 2u]  = d * float(int((qw >> 16u) & 0xFu) - 8);
+                    sW[wr][i0 + 3u]  = d * float(int((qw >> 24u) & 0xFu) - 8);
+                    sW[wr][i0 + 16u] = d * float(int((qw >> 4u) & 0xFu) - 8);
+                    sW[wr][i0 + 17u] = d * float(int((qw >> 12u) & 0xFu) - 8);
+                    sW[wr][i0 + 18u] = d * float(int((qw >> 20u) & 0xFu) - 8);
+                    sW[wr][i0 + 19u] = d * float(int((qw >> 28u) & 0xFu) - 8);
+                }
+            } else {
+                for (uint j = 0u; j < 32u; ++j) sW[wr][j] = 0.0;
+            }
+        } else {
+            uint xt = lin - 32u;
+            uint gt = t_base + xt;
+            if (gt < pc.batch) {
+                uint xo = pc.x_off + gt * pc.cols + k0;
+                for (uint j = 0u; j < 32u; ++j) sX[j][xt] = x_data[xo + j];
+            } else {
+                for (uint j = 0u; j < 32u; ++j) sX[j][xt] = 0.0;
+            }
+        }
+
+        barrier();
+
+        for (uint k = 0u; k < 32u; ++k) {
+            vec4 xv = vec4(sX[k][st0], sX[k][st0 + 1u], sX[k][st0 + 2u], sX[k][st0 + 3u]);
+            c0 = fma(vec4(sW[sr0][k]),      xv, c0);
+            c1 = fma(vec4(sW[sr0 + 1u][k]), xv, c1);
+            c2 = fma(vec4(sW[sr0 + 2u][k]), xv, c2);
+            c3 = fma(vec4(sW[sr0 + 3u][k]), xv, c3);
+        }
+
+        barrier();
+    }
+
+    uint gr0 = r_base + sr0;
+    uint gt0 = t_base + st0;
+    for (uint ti = 0u; ti < 4u; ++ti) {
+        uint gt = gt0 + ti;
+        if (gt < pc.batch) {
+            uint ob = pc.out_off + gt * pc.rows + gr0;
+            if (gr0 < pc.rows)      out_data[ob]      = c0[ti];
+            if (gr0 + 1u < pc.rows) out_data[ob + 1u] = c1[ti];
+            if (gr0 + 2u < pc.rows) out_data[ob + 2u] = c2[ti];
+            if (gr0 + 3u < pc.rows) out_data[ob + 3u] = c3[ti];
+        }
+    }
+}

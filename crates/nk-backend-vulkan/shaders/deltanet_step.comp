@@ -1,0 +1,158 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufQKV { float qkv[]; };
+layout(set = 0, binding = 1) readonly buffer BufZ { float z_gate[]; };
+layout(set = 0, binding = 2) readonly buffer BufBeta { float beta[]; };
+layout(set = 0, binding = 3) readonly buffer BufAlpha { float alpha[]; };
+layout(set = 0, binding = 4) readonly buffer BufConvW { float conv_w[]; };
+layout(set = 0, binding = 5) readonly buffer BufSsmA { float ssm_a[]; };
+layout(set = 0, binding = 6) readonly buffer BufDtBias { float dt_bias[]; };
+layout(set = 0, binding = 7) readonly buffer BufSsmNorm { float ssm_norm[]; };
+layout(set = 0, binding = 8) buffer BufConvHist { float conv_hist[]; };
+layout(set = 0, binding = 9) buffer BufState { float state[]; };
+layout(set = 0, binding = 10) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint qkv_dim;
+    uint qkv_stride;
+    uint z_stride;
+    uint ba_stride;
+    uint conv_k;
+    uint n_k_heads;
+    uint n_v_heads;
+    uint d_state;
+    uint batch;
+    float eps;
+    uint sigmoid_gate;
+    uint stage; // 0 = conv1d+silu, 1 = recurrence+norm+gate
+} pc;
+
+shared float s_q[256];
+shared float s_k[256];
+shared float s_v[256];
+shared float s_y[256];
+shared float s_red[32];
+
+void main() {
+    if (pc.stage == 0u) {
+        // Stage 0: Causal depthwise conv1d + SiLU over qkv_dim channels
+        uint c = gl_GlobalInvocationID.x;
+        if (c >= pc.qkv_dim) return;
+        uint hist_len = pc.conv_k - 1u;
+        uint h_base = c * hist_len;
+        uint w_base = c * pc.conv_k;
+        for (uint t = 0u; t < pc.batch; ++t) {
+            float x = qkv[t * pc.qkv_stride + c];
+            float acc = 0.0;
+            for (uint k = 0u; k < hist_len; ++k) {
+                acc += conv_hist[h_base + k] * conv_w[w_base + k];
+            }
+            acc += x * conv_w[w_base + hist_len];
+            for (uint k = 0u; k + 1u < hist_len; ++k) {
+                conv_hist[h_base + k] = conv_hist[h_base + k + 1u];
+            }
+            if (hist_len > 0u) {
+                conv_hist[h_base + hist_len - 1u] = x;
+            }
+            qkv[t * pc.qkv_stride + c] = acc / (1.0 + exp(-acc));
+        }
+        return;
+    }
+
+    // Stage 1: Per-V-head DeltaNet recurrence + RMSNorm + output gate
+    uint vh = gl_WorkGroupID.x;
+    if (vh >= pc.n_v_heads) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint kh = (vh * pc.n_k_heads) / pc.n_v_heads;
+    uint ds = pc.d_state;
+    uint k_dim = pc.n_k_heads * ds;
+    uint st_base = vh * ds * ds;
+    float inv_sqrt_d = inversesqrt(float(ds));
+
+    for (uint t = 0u; t < pc.batch; ++t) {
+        uint qkv_t = t * pc.qkv_stride;
+        float q_ss = 0.0, k_ss = 0.0;
+        for (uint i = tid; i < ds; i += 128u) {
+            float qv = qkv[qkv_t + kh * ds + i];
+            float kv = qkv[qkv_t + k_dim + kh * ds + i];
+            s_q[i] = qv;
+            s_k[i] = kv;
+            s_v[i] = qkv[qkv_t + 2u * k_dim + vh * ds + i];
+            q_ss += qv * qv;
+            k_ss += kv * kv;
+        }
+        q_ss = subgroupAdd(q_ss);
+        k_ss = subgroupAdd(k_ss);
+        if (subgroupElect()) {
+            s_red[gl_SubgroupID] = q_ss;
+            s_red[16u + gl_SubgroupID] = k_ss;
+        }
+        barrier();
+        if (tid == 0u) {
+            float qs = 0.0, ks = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+                qs += s_red[g];
+                ks += s_red[16u + g];
+            }
+            s_red[0] = inversesqrt(qs + 1e-6) * inv_sqrt_d;
+            s_red[1] = inversesqrt(ks + 1e-6);
+        }
+        barrier();
+        float q_norm = s_red[0];
+        float k_norm = s_red[1];
+        for (uint i = tid; i < ds; i += 128u) {
+            s_q[i] *= q_norm;
+            s_k[i] *= k_norm;
+        }
+        barrier();
+
+        float b_raw = beta[t * pc.ba_stride + vh];
+        float a_raw = alpha[t * pc.ba_stride + vh];
+        float beta_v = 1.0 / (1.0 + exp(-b_raw));
+        float softplus = log(1.0 + exp(a_raw + dt_bias[vh]));
+        float decay = exp(ssm_a[vh] * softplus);
+
+        // State layout: state[vh, row_v, col_k] (ds x ds)
+        float y_ss = 0.0;
+        for (uint r = tid; r < ds; r += 128u) {
+            uint row_off = st_base + r * ds;
+            float pred = 0.0;
+            for (uint c = 0u; c < ds; ++c) {
+                float sv = state[row_off + c] * decay;
+                state[row_off + c] = sv;
+                pred += sv * s_k[c];
+            }
+            float delta = (s_v[r] - pred) * beta_v;
+            float yr = 0.0;
+            for (uint c = 0u; c < ds; ++c) {
+                float sv = state[row_off + c] + delta * s_k[c];
+                state[row_off + c] = sv;
+                yr += sv * s_q[c];
+            }
+            s_y[r] = yr;
+            y_ss += yr * yr;
+        }
+        y_ss = subgroupAdd(y_ss);
+        if (subgroupElect()) s_red[gl_SubgroupID] = y_ss;
+        barrier();
+        if (tid == 0u) {
+            float ys = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) ys += s_red[g];
+            s_red[0] = inversesqrt(ys / float(ds) + pc.eps);
+        }
+        barrier();
+        float y_inv = s_red[0];
+        uint out_base = (t * pc.n_v_heads + vh) * ds;
+        uint z_base = t * pc.z_stride + vh * ds;
+        for (uint r = tid; r < ds; r += 128u) {
+            float yn = s_y[r] * y_inv * ssm_norm[r];
+            float zv = z_gate[z_base + r];
+            float gate = (pc.sigmoid_gate != 0u) ? (1.0 / (1.0 + exp(-zv))) : (zv / (1.0 + exp(-zv)));
+            out_data[out_base + r] = yn * gate;
+        }
+        barrier();
+    }
+}

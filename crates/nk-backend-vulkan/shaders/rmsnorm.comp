@@ -1,0 +1,61 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufX { float x_data[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { float w_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float out_data[]; };
+layout(set = 0, binding = 3) readonly buffer BufResid { float r_data[]; };
+
+layout(push_constant) uniform PC {
+    uint x_off;
+    uint w_off;
+    uint out_off;
+    uint r_off;
+    uint rows;
+    uint dim;
+    float eps;
+    uint has_resid;
+} pc;
+
+shared float smem[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint row_x = pc.x_off + row * pc.dim;
+    uint row_o = pc.out_off + row * pc.dim;
+    uint row_r = pc.r_off + row * pc.dim;
+
+    float ss = 0.0;
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        float v = x_data[row_x + i];
+        if (pc.has_resid != 0u) {
+            v += r_data[row_r + i];
+            x_data[row_x + i] = v;
+        }
+        ss += v * v;
+    }
+
+    float sg_sum = subgroupAdd(ss);
+    if (subgroupElect()) {
+        smem[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) {
+            total += smem[g];
+        }
+        smem[0] = inversesqrt(total / float(pc.dim) + pc.eps);
+    }
+    barrier();
+
+    float scale = smem[0];
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        out_data[row_o + i] = x_data[row_x + i] * scale * w_data[pc.w_off + i];
+    }
+}

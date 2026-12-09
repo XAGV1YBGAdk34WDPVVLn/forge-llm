@@ -1,0 +1,41 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufKSrc { uint k_src[]; };
+layout(set = 0, binding = 1) readonly buffer BufKSSrc { float ks_src[]; };
+layout(set = 0, binding = 2) readonly buffer BufVSrc { uint v_src[]; };
+layout(set = 0, binding = 3) readonly buffer BufVSSrc { float vs_src[]; };
+layout(set = 0, binding = 4) writeonly buffer BufKDst { uint k_dst[]; };
+layout(set = 0, binding = 5) writeonly buffer BufKSDst { float ks_dst[]; };
+layout(set = 0, binding = 6) writeonly buffer BufVDst { uint v_dst[]; };
+layout(set = 0, binding = 7) writeonly buffer BufVSDst { float vs_dst[]; };
+layout(set = 0, binding = 8) readonly buffer BufKeep { int keep_idx[]; };
+
+layout(push_constant) uniform PC {
+    uint new_len;
+    uint n_kv_heads;
+    uint head_dim;
+} pc;
+
+void main() {
+    uint dst_pos = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    if (dst_pos >= pc.new_len || h >= pc.n_kv_heads) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint src_pos = uint(keep_idx[dst_pos]);
+    uint src_slot = src_pos * pc.n_kv_heads + h;
+    uint dst_slot = dst_pos * pc.n_kv_heads + h;
+    if (tid == 0u) {
+        ks_dst[dst_slot] = ks_src[src_slot];
+        vs_dst[dst_slot] = vs_src[src_slot];
+    }
+    uint hd4 = pc.head_dim / 4u;
+    uint s_base = src_slot * hd4;
+    uint d_base = dst_slot * hd4;
+    for (uint i = tid; i < hd4; i += 128u) {
+        k_dst[d_base + i] = k_src[s_base + i];
+        v_dst[d_base + i] = v_src[s_base + i];
+    }
+}

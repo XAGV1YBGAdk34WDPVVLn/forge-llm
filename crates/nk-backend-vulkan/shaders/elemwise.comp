@@ -1,0 +1,49 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufA { float a_data[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float b_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float c_data[]; };
+
+// op:
+//   0 = add_inplace: a[i] += b[i]
+//   1 = add_bias:    a[row*dim + col] += b[col]
+//   2 = silu_mul:    a[i] = (a[i] / (1 + exp(-a[i]))) * b[i]
+//   3 = gelu_mul:    a[i] = gelu_tanh(a[i]) * b[i]
+//   4 = split_gated_q: b=q_raw [batch, n_heads, 2*head_dim], a=q_out, c=q_gate
+layout(push_constant) uniform PC {
+    uint a_off;
+    uint b_off;
+    uint c_off;
+    uint n;
+    uint dim;
+    uint op;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n) return;
+
+    if (pc.op == 0u) {
+        a_data[pc.a_off + idx] += b_data[pc.b_off + idx];
+    } else if (pc.op == 1u) {
+        a_data[pc.a_off + idx] += b_data[pc.b_off + (idx % pc.dim)];
+    } else if (pc.op == 2u) {
+        float g = a_data[pc.a_off + idx];
+        float s = g / (1.0 + exp(-g));
+        a_data[pc.a_off + idx] = s * b_data[pc.b_off + idx];
+    } else if (pc.op == 3u) {
+        float g = a_data[pc.a_off + idx];
+        float inner = 0.7978845608 * (g + 0.044715 * g * g * g);
+        float gelu = 0.5 * g * (1.0 + tanh(inner));
+        a_data[pc.a_off + idx] = gelu * b_data[pc.b_off + idx];
+    } else if (pc.op == 4u) {
+        uint hd = pc.dim;
+        uint head_idx = idx / hd;
+        uint d = idx % hd;
+        uint src_base = pc.b_off + head_idx * (2u * hd);
+        a_data[pc.a_off + idx] = b_data[src_base + d];
+        c_data[pc.c_off + idx] = b_data[src_base + hd + d];
+    }
+}

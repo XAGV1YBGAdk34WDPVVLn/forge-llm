@@ -1,0 +1,115 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint x_off;
+    uint out_off;
+    uint rows;
+    uint cols;
+    uint batch;
+} pc;
+
+uint read_u8(uint bo) {
+    return (w_u32[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u32_unaligned(uint bo) {
+    return read_u8(bo) | (read_u8(bo + 1u) << 8u) | (read_u8(bo + 2u) << 16u) | (read_u8(bo + 3u) << 24u);
+}
+
+float read_f16(uint bo) {
+    uint b0 = read_u8(bo);
+    uint b1 = read_u8(bo + 1u);
+    return unpackHalf2x16(b0 | (b1 << 8u)).x;
+}
+
+const uint KMASK1 = 0x03030303u;
+const uint KMASK2 = 0x0f0f0f0fu;
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.rows) return;
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= pc.batch) return;
+    uint nt = min(4u, pc.batch - t0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint n_blocks = pc.cols / 256u;
+    uint row_bytes = pc.w_byte_off + row * n_blocks * 110u;
+    uint x0 = pc.x_off + t0 * pc.cols;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint b = lane; b < n_blocks; b += sg_size) {
+        uint bo = row_bytes + b * 110u;
+        uint hm_bo = bo;
+        uint qs_bo = bo + 32u;
+        uint sc_bo = bo + 96u;
+        float d_all = read_f16(bo + 108u);
+
+        uint sc0 = read_u32_unaligned(sc_bo);
+        uint sc1 = read_u32_unaligned(sc_bo + 4u);
+        uint tmp = read_u32_unaligned(sc_bo + 8u);
+        uint aux[4];
+        aux[0] = (sc0 & KMASK2) | ((tmp & KMASK1) << 4u);
+        aux[1] = (sc1 & KMASK2) | (((tmp >> 2u) & KMASK1) << 4u);
+        aux[2] = ((sc0 >> 4u) & KMASK2) | (((tmp >> 4u) & KMASK1) << 4u);
+        aux[3] = ((sc1 >> 4u) & KMASK2) | (((tmp >> 6u) & KMASK1) << 4u);
+
+        uint xb = b * 256u;
+        uint is = 0u;
+        uint mask = 1u;
+        uint out_off = 0u;
+        for (uint n = 0u; n < 2u; ++n) {
+            uint q_base = qs_bo + n * 32u;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint shift = j * 2u;
+                int s1 = int((aux[is >> 2u] >> ((is & 3u) * 8u)) & 0xFFu) - 32;
+                float dl1 = d_all * float(s1);
+                is += 1u;
+                for (uint l = 0u; l < 16u; ++l) {
+                    int q3 = int((read_u8(q_base + l) >> shift) & 3u) - (((read_u8(hm_bo + l) & mask) != 0u) ? 0 : 4);
+                    float w = dl1 * float(q3);
+                    uint xi = xb + out_off + l;
+                    a0 += w * x_data[x0 + xi];
+                    if (nt > 1u) a1 += w * x_data[x0 + pc.cols + xi];
+                    if (nt > 2u) a2 += w * x_data[x0 + 2u * pc.cols + xi];
+                    if (nt > 3u) a3 += w * x_data[x0 + 3u * pc.cols + xi];
+                }
+                out_off += 16u;
+
+                int s2 = int((aux[is >> 2u] >> ((is & 3u) * 8u)) & 0xFFu) - 32;
+                float dl2 = d_all * float(s2);
+                is += 1u;
+                for (uint l = 0u; l < 16u; ++l) {
+                    int q3 = int((read_u8(q_base + l + 16u) >> shift) & 3u) - (((read_u8(hm_bo + l + 16u) & mask) != 0u) ? 0 : 4);
+                    float w = dl2 * float(q3);
+                    uint xi = xb + out_off + l;
+                    a0 += w * x_data[x0 + xi];
+                    if (nt > 1u) a1 += w * x_data[x0 + pc.cols + xi];
+                    if (nt > 2u) a2 += w * x_data[x0 + 2u * pc.cols + xi];
+                    if (nt > 3u) a3 += w * x_data[x0 + 3u * pc.cols + xi];
+                }
+                out_off += 16u;
+                mask <<= 1u;
+            }
+        }
+    }
+    a0 = subgroupAdd(a0);
+    a1 = subgroupAdd(a1);
+    a2 = subgroupAdd(a2);
+    a3 = subgroupAdd(a3);
+    if (subgroupElect()) {
+        out_data[pc.out_off + t0 * pc.rows + row] = a0;
+        if (nt > 1u) out_data[pc.out_off + (t0 + 1u) * pc.rows + row] = a1;
+        if (nt > 2u) out_data[pc.out_off + (t0 + 2u) * pc.rows + row] = a2;
+        if (nt > 3u) out_data[pc.out_off + (t0 + 3u) * pc.rows + row] = a3;
+    }
+}

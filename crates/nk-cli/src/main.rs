@@ -42,20 +42,27 @@ fn select_backend(requested: &str) -> Arc<dyn ComputeBackend> {
                 Arc::new(CpuBackend::new())
             }
         },
-        "vulkan" => {
-            #[cfg(feature = "vulkan")]
-            {
-                let p = nk_backend_vulkan::probe();
-                tracing::info!("Vulkan probe: {} (ready={})", p.detail, p.ready_for_kernels);
+        "vulkan" => match nk_backend_vulkan::VulkanBackend::try_new_with_options(true) {
+            Ok(be) => {
+                let info = be.info();
+                tracing::info!("Selected Vulkan backend: {} ({})", info.device, info.simd_isa);
+                Arc::new(be)
             }
-            tracing::warn!("Vulkan compute kernels not yet enabled in this build; falling back to CPU SIMD");
-            Arc::new(CpuBackend::new())
-        }
+            Err(e) => {
+                tracing::warn!("Vulkan requested but unavailable ({e}); falling back to CPU SIMD");
+                Arc::new(CpuBackend::new())
+            }
+        },
         _ => {
-            // "auto": try CUDA first (zero-overhead dlopen of libcuda.so.1), then CPU SIMD.
+            // "auto": try CUDA first, then hardware Vulkan GPU (skips software llvmpipe), then CPU SIMD.
             if let Ok(be) = nk_backend_cuda::CudaBackend::try_new() {
                 let info = be.info();
                 tracing::info!("Auto-selected CUDA backend: {} ({})", info.device, info.simd_isa);
+                return Arc::new(be);
+            }
+            if let Ok(be) = nk_backend_vulkan::VulkanBackend::try_new() {
+                let info = be.info();
+                tracing::info!("Auto-selected Vulkan backend: {} ({})", info.device, info.simd_isa);
                 return Arc::new(be);
             }
             Arc::new(CpuBackend::new())

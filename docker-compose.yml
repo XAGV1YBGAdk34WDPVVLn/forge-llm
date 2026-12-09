@@ -14,6 +14,24 @@ services:
       - RUST_LOG=info
       - NULKAST_DATA_DIR=/data/models
 
+  nk-dev-vulkan:
+    build:
+      context: .
+      target: dev-vulkan
+    image: nulkast-llm-dev:vulkan
+    profiles: ["vulkan"]
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - nk-cargo-registry:/usr/local/cargo/registry
+      - nk-cargo-target:/workspace/target
+      - nk-models:/data/models
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      - RUST_LOG=info
+      - NULKAST_DATA_DIR=/data/models
+
   nk-dev-gpu:
     build:
       context: .

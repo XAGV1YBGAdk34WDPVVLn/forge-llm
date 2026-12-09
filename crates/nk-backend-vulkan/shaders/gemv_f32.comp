@@ -1,0 +1,60 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { float w_data[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off;    // float offset into w_data
+    uint x_off;    // float offset into x_data
+    uint out_off;  // float offset into out_data
+    uint rows;
+    uint cols;
+    uint batch;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.rows) return;
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= pc.batch) return;
+    uint nt = min(4u, pc.batch - t0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint row_base = pc.w_off + row * pc.cols;
+    uint x0 = pc.x_off + t0 * pc.cols;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    if (nt == 1u) {
+        for (uint c = lane; c < pc.cols; c += sg_size) {
+            a0 += w_data[row_base + c] * x_data[x0 + c];
+        }
+        a0 = subgroupAdd(a0);
+        if (subgroupElect()) out_data[pc.out_off + t0 * pc.rows + row] = a0;
+    } else {
+        uint x1 = x0 + pc.cols;
+        uint x2 = x0 + 2u * pc.cols;
+        uint x3 = x0 + 3u * pc.cols;
+        for (uint c = lane; c < pc.cols; c += sg_size) {
+            float w = w_data[row_base + c];
+            a0 += w * x_data[x0 + c];
+            if (nt > 1u) a1 += w * x_data[x1 + c];
+            if (nt > 2u) a2 += w * x_data[x2 + c];
+            if (nt > 3u) a3 += w * x_data[x3 + c];
+        }
+        a0 = subgroupAdd(a0);
+        a1 = subgroupAdd(a1);
+        a2 = subgroupAdd(a2);
+        a3 = subgroupAdd(a3);
+        if (subgroupElect()) {
+            out_data[pc.out_off + t0 * pc.rows + row] = a0;
+            if (nt > 1u) out_data[pc.out_off + (t0 + 1u) * pc.rows + row] = a1;
+            if (nt > 2u) out_data[pc.out_off + (t0 + 2u) * pc.rows + row] = a2;
+            if (nt > 3u) out_data[pc.out_off + (t0 + 3u) * pc.rows + row] = a3;
+        }
+    }
+}

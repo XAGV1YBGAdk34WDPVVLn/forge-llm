@@ -1,0 +1,126 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Zero-barrier register-only subgroup FlashAttention (Q8_0 KV cache + optional sigmoid gate):
+// Each subgroup handles ONE independent (head, token) pair with Q and Acc held in registers —
+// ZERO workgroup barriers and ZERO shared memory inside the sequence loop!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float q_data[]; };
+layout(set = 0, binding = 1) readonly buffer BufKQ8 { uint k_q8_u32[]; };
+layout(set = 0, binding = 2) readonly buffer BufKS { float k_scale[]; };
+layout(set = 0, binding = 3) readonly buffer BufVQ8 { uint v_q8_u32[]; };
+layout(set = 0, binding = 4) readonly buffer BufVS { float v_scale[]; };
+layout(set = 0, binding = 5) readonly buffer BufGate { float q_gate[]; };
+layout(set = 0, binding = 6) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off;
+    uint k_q8_u32_off;
+    uint k_s_off;
+    uint v_q8_u32_off;
+    uint v_s_off;
+    uint gate_off;
+    uint out_off;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint start_pos;
+    uint batch;
+    uint has_gate;
+} pc;
+
+vec4 unpack_i8x4(uint packed) {
+    // Fast bitfieldExtract sign-extension of 4 signed int8 lanes
+    return vec4(
+        float(bitfieldExtract(int(packed), 0, 8)),
+        float(bitfieldExtract(int(packed), 8, 8)),
+        float(bitfieldExtract(int(packed), 16, 8)),
+        float(bitfieldExtract(int(packed), 24, 8))
+    );
+}
+
+void main() {
+    uint job = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint total_jobs = pc.n_heads * pc.batch;
+    if (job >= total_jobs) return;
+
+    uint h = job % pc.n_heads;
+    uint t = job / pc.n_heads;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+
+    uint kv_h = (h * pc.n_kv_heads) / pc.n_heads;
+    uint q_base = pc.q_off + (t * pc.n_heads + h) * pc.head_dim;
+    uint seq_len = pc.start_pos + t + 1u;
+    float inv_sqrt_d = inversesqrt(float(pc.head_dim));
+    uint hd4 = pc.head_dim >> 2u;
+
+    // Supports up to head_dim = 256 even on subgroup_size = 8 (256 / 4 / 8 = 8 vec4s/lane)!
+    vec4 rq[8];
+    vec4 racc[8];
+    uint n_iters = (hd4 + sg_size - 1u) / sg_size;
+    for (uint it = 0u; it < n_iters; ++it) {
+        uint i = lane + it * sg_size;
+        if (i < hd4) {
+            uint d = i << 2u;
+            rq[it] = vec4(q_data[q_base + d], q_data[q_base + d + 1u], q_data[q_base + d + 2u], q_data[q_base + d + 3u]);
+        } else {
+            rq[it] = vec4(0.0);
+        }
+        racc[it] = vec4(0.0);
+    }
+
+    float m_max = -3.402823466e+38;
+    float l_sum = 0.0;
+
+    for (uint pos = 0u; pos < seq_len; ++pos) {
+        uint kv_idx = pos * pc.n_kv_heads + kv_h;
+        uint kv_u32_base = kv_idx * hd4;
+        float ks = k_scale[pc.k_s_off + kv_idx];
+
+        float dot_p = 0.0;
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint i = lane + it * sg_size;
+            if (i < hd4) {
+                uint pk = k_q8_u32[pc.k_q8_u32_off + kv_u32_base + i];
+                dot_p += dot(rq[it], unpack_i8x4(pk));
+            }
+        }
+        float score = subgroupAdd(dot_p) * ks * inv_sqrt_d;
+
+        float new_max = max(m_max, score);
+        float alpha = exp(m_max - new_max);
+        float beta = exp(score - new_max);
+        l_sum = l_sum * alpha + beta;
+        m_max = new_max;
+
+        float vs = v_scale[pc.v_s_off + kv_idx] * beta;
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint i = lane + it * sg_size;
+            if (i < hd4) {
+                uint pv = v_q8_u32[pc.v_q8_u32_off + kv_u32_base + i];
+                racc[it] = fma(unpack_i8x4(pv), vec4(vs), racc[it] * alpha);
+            }
+        }
+    }
+
+    float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+    uint out_base = pc.out_off + (t * pc.n_heads + h) * pc.head_dim;
+    uint gate_base = pc.gate_off + (t * pc.n_heads + h) * pc.head_dim;
+    for (uint it = 0u; it < n_iters; ++it) {
+        uint i = lane + it * sg_size;
+        if (i < hd4) {
+            uint d = i << 2u;
+            vec4 val = racc[it] * inv_l;
+            if (pc.has_gate != 0u) {
+                vec4 g = vec4(q_gate[gate_base + d], q_gate[gate_base + d + 1u], q_gate[gate_base + d + 2u], q_gate[gate_base + d + 3u]);
+                val *= 1.0 / (1.0 + exp(-g));
+            }
+            out_data[out_base + d]      = val.x;
+            out_data[out_base + d + 1u] = val.y;
+            out_data[out_base + d + 2u] = val.z;
+            out_data[out_base + d + 3u] = val.w;
+        }
+    }
+}

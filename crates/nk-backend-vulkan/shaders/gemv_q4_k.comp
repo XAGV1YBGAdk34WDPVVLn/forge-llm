@@ -1,0 +1,128 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint x_off;
+    uint out_off;
+    uint rows;
+    uint cols;
+    uint batch;
+} pc;
+
+// Fast 32-bit word-vectorized Q4_K GEMV (144 bytes = 36 u32s per 256-element super-block!):
+// Factors `d1*sum(q*x) - min1*sum(x)` per 32-element group, cutting FMA & load counts by 4x!
+void decode_sc_min(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    uint sc_u, mn_u;
+    if (j < 4u) {
+        sc_u = (s0 >> (j * 8u)) & 63u;
+        mn_u = (s1 >> (j * 8u)) & 63u;
+    } else {
+        uint jj = j - 4u;
+        uint b_j4 = (s2 >> (jj * 8u)) & 0xFFu;
+        uint b_jm4 = (s0 >> (jj * 8u)) & 0xFFu;
+        uint b_j0 = (s1 >> (jj * 8u)) & 0xFFu;
+        sc_u = (b_j4 & 0x0Fu) | ((b_jm4 >> 6u) << 4u);
+        mn_u = (b_j4 >> 4u) | ((b_j0 >> 6u) << 4u);
+    }
+    sc = float(sc_u);
+    mn = float(mn_u);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.rows) return;
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= pc.batch) return;
+    uint nt = min(4u, pc.batch - t0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint n_blocks = pc.cols >> 8u;
+    uint row_u32 = (pc.w_byte_off >> 2u) + row * n_blocks * 36u;
+    uint x0 = pc.x_off + t0 * pc.cols;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint b = lane; b < n_blocks; b += sg_size) {
+        uint bu = row_u32 + b * 36u;
+        vec2 dm = unpackHalf2x16(w_u32[bu]);
+        float d = dm.x;
+        float dmin = dm.y;
+        uint s0 = w_u32[bu + 1u];
+        uint s1 = w_u32[bu + 2u];
+        uint s2 = w_u32[bu + 3u];
+        uint q_u32 = bu + 4u;
+        uint xb = b << 8u;
+
+        for (uint g = 0u; g < 4u; ++g) {
+            float sc1, m1, sc2, m2;
+            decode_sc_min(g * 2u, s0, s1, s2, sc1, m1);
+            decode_sc_min(g * 2u + 1u, s0, s1, s2, sc2, m2);
+            float d1 = d * sc1, min1 = dmin * m1;
+            float d2 = d * sc2, min2 = dmin * m2;
+
+            uint qu = q_u32 + g * 8u;
+            uint x_g = xb + g * 64u;
+
+            if (nt == 1u) {
+                float qx1 = 0.0, sx1 = 0.0, qx2 = 0.0, sx2 = 0.0;
+                for (uint w = 0u; w < 8u; ++w) {
+                    uint qw = w_u32[qu + w];
+                    uint l = w * 4u;
+                    vec4 qlo = vec4(float(qw & 0xFu), float((qw >> 8u) & 0xFu), float((qw >> 16u) & 0xFu), float((qw >> 24u) & 0xFu));
+                    vec4 qhi = vec4(float((qw >> 4u) & 0xFu), float((qw >> 12u) & 0xFu), float((qw >> 20u) & 0xFu), float((qw >> 28u) & 0xFu));
+                    uint xl = x0 + x_g + l;
+                    uint xh = xl + 32u;
+                    vec4 xv1 = vec4(x_data[xl], x_data[xl + 1u], x_data[xl + 2u], x_data[xl + 3u]);
+                    vec4 xv2 = vec4(x_data[xh], x_data[xh + 1u], x_data[xh + 2u], x_data[xh + 3u]);
+                    qx1 += dot(qlo, xv1);
+                    sx1 += xv1.x + xv1.y + xv1.z + xv1.w;
+                    qx2 += dot(qhi, xv2);
+                    sx2 += xv2.x + xv2.y + xv2.z + xv2.w;
+                }
+                a0 += d1 * qx1 - min1 * sx1 + d2 * qx2 - min2 * sx2;
+            } else {
+                for (uint w = 0u; w < 8u; ++w) {
+                    uint qw = w_u32[qu + w];
+                    uint l = w * 4u;
+                    vec4 wlo = d1 * vec4(float(qw & 0xFu), float((qw >> 8u) & 0xFu), float((qw >> 16u) & 0xFu), float((qw >> 24u) & 0xFu)) - vec4(min1);
+                    vec4 whi = d2 * vec4(float((qw >> 4u) & 0xFu), float((qw >> 12u) & 0xFu), float((qw >> 20u) & 0xFu), float((qw >> 28u) & 0xFu)) - vec4(min2);
+                    uint xl0 = x0 + x_g + l;
+                    a0 += dot(wlo, vec4(x_data[xl0], x_data[xl0+1u], x_data[xl0+2u], x_data[xl0+3u]))
+                        + dot(whi, vec4(x_data[xl0+32u], x_data[xl0+33u], x_data[xl0+34u], x_data[xl0+35u]));
+                    if (nt > 1u) {
+                        uint xl1 = xl0 + pc.cols;
+                        a1 += dot(wlo, vec4(x_data[xl1], x_data[xl1+1u], x_data[xl1+2u], x_data[xl1+3u]))
+                            + dot(whi, vec4(x_data[xl1+32u], x_data[xl1+33u], x_data[xl1+34u], x_data[xl1+35u]));
+                    }
+                    if (nt > 2u) {
+                        uint xl2 = xl0 + 2u * pc.cols;
+                        a2 += dot(wlo, vec4(x_data[xl2], x_data[xl2+1u], x_data[xl2+2u], x_data[xl2+3u]))
+                            + dot(whi, vec4(x_data[xl2+32u], x_data[xl2+33u], x_data[xl2+34u], x_data[xl2+35u]));
+                    }
+                    if (nt > 3u) {
+                        uint xl3 = xl0 + 3u * pc.cols;
+                        a3 += dot(wlo, vec4(x_data[xl3], x_data[xl3+1u], x_data[xl3+2u], x_data[xl3+3u]))
+                            + dot(whi, vec4(x_data[xl3+32u], x_data[xl3+33u], x_data[xl3+34u], x_data[xl3+35u]));
+                    }
+                }
+            }
+        }
+    }
+    a0 = subgroupAdd(a0);
+    a1 = subgroupAdd(a1);
+    a2 = subgroupAdd(a2);
+    a3 = subgroupAdd(a3);
+    if (subgroupElect()) {
+        out_data[pc.out_off + t0 * pc.rows + row] = a0;
+        if (nt > 1u) out_data[pc.out_off + (t0 + 1u) * pc.rows + row] = a1;
+        if (nt > 2u) out_data[pc.out_off + (t0 + 2u) * pc.rows + row] = a2;
+        if (nt > 3u) out_data[pc.out_off + (t0 + 3u) * pc.rows + row] = a3;
+    }
+}

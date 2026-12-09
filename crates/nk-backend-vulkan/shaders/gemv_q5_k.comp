@@ -1,0 +1,104 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint x_off;
+    uint out_off;
+    uint rows;
+    uint cols;
+    uint batch;
+} pc;
+
+uint read_u8(uint bo) {
+    return (w_u32[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu;
+}
+
+float read_f16(uint bo) {
+    uint b0 = read_u8(bo);
+    uint b1 = read_u8(bo + 1u);
+    return unpackHalf2x16(b0 | (b1 << 8u)).x;
+}
+
+void get_scale_min_k4(uint j, uint sc_bo, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = read_u8(sc_bo + j) & 63u;
+        mn = read_u8(sc_bo + j + 4u) & 63u;
+    } else {
+        uint b_j4 = read_u8(sc_bo + j + 4u);
+        uint b_jm4 = read_u8(sc_bo + j - 4u);
+        uint b_j0 = read_u8(sc_bo + j);
+        sc = (b_j4 & 0x0Fu) | ((b_jm4 >> 6u) << 4u);
+        mn = (b_j4 >> 4u) | ((b_j0 >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.rows) return;
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= pc.batch) return;
+    uint nt = min(4u, pc.batch - t0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint n_blocks = pc.cols / 256u;
+    uint row_bytes = pc.w_byte_off + row * n_blocks * 176u;
+    uint x0 = pc.x_off + t0 * pc.cols;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint b = lane; b < n_blocks; b += sg_size) {
+        uint bo = row_bytes + b * 176u;
+        float d = read_f16(bo);
+        float dmin = read_f16(bo + 2u);
+        uint sc_bo = bo + 4u;
+        uint qh_bo = bo + 16u;
+        uint qs_bo = bo + 48u;
+        uint xb = b * 256u;
+
+        uint u1 = 1u;
+        uint u2 = 2u;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint sc1, m1, sc2, m2;
+            get_scale_min_k4(g * 2u, sc_bo, sc1, m1);
+            get_scale_min_k4(g * 2u + 1u, sc_bo, sc2, m2);
+            float d1 = d * float(sc1);
+            float min1 = dmin * float(m1);
+            float d2 = d * float(sc2);
+            float min2 = dmin * float(m2);
+            uint q_base = qs_bo + g * 32u;
+            uint x_g = xb + g * 64u;
+
+            for (uint l = 0u; l < 32u; ++l) {
+                uint q = read_u8(q_base + l);
+                uint qh = read_u8(qh_bo + l);
+                uint hi1 = ((qh & u1) != 0u) ? 16u : 0u;
+                uint hi2 = ((qh & u2) != 0u) ? 16u : 0u;
+                float w1 = d1 * float((q & 0x0Fu) + hi1) - min1;
+                float w2 = d2 * float((q >> 4u) + hi2) - min2;
+                a0 += w1 * x_data[x0 + x_g + l] + w2 * x_data[x0 + x_g + 32u + l];
+                if (nt > 1u) a1 += w1 * x_data[x0 + pc.cols + x_g + l] + w2 * x_data[x0 + pc.cols + x_g + 32u + l];
+                if (nt > 2u) a2 += w1 * x_data[x0 + 2u * pc.cols + x_g + l] + w2 * x_data[x0 + 2u * pc.cols + x_g + 32u + l];
+                if (nt > 3u) a3 += w1 * x_data[x0 + 3u * pc.cols + x_g + l] + w2 * x_data[x0 + 3u * pc.cols + x_g + 32u + l];
+            }
+            u1 <<= 2u;
+            u2 <<= 2u;
+        }
+    }
+    a0 = subgroupAdd(a0);
+    a1 = subgroupAdd(a1);
+    a2 = subgroupAdd(a2);
+    a3 = subgroupAdd(a3);
+    if (subgroupElect()) {
+        out_data[pc.out_off + t0 * pc.rows + row] = a0;
+        if (nt > 1u) out_data[pc.out_off + (t0 + 1u) * pc.rows + row] = a1;
+        if (nt > 2u) out_data[pc.out_off + (t0 + 2u) * pc.rows + row] = a2;
+        if (nt > 3u) out_data[pc.out_off + (t0 + 3u) * pc.rows + row] = a3;
+    }
+}

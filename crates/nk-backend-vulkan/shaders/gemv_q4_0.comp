@@ -1,0 +1,87 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint w_u32[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float x_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint x_off;
+    uint out_off;
+    uint rows;
+    uint cols;
+    uint batch;
+} pc;
+
+// Fast 32-bit word-vectorized Q4_0 GEMV (18 bytes per 32-element block).
+uint load_u32_unaligned(uint bo) {
+    uint idx = bo >> 2u;
+    uint sh = (bo & 3u) * 8u;
+    if (sh == 0u) return w_u32[idx];
+    return (w_u32[idx] >> sh) | (w_u32[idx + 1u] << (32u - sh));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.rows) return;
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= pc.batch) return;
+    uint nt = min(4u, pc.batch - t0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint n_blocks = pc.cols >> 5u;
+    uint row_bytes = pc.w_byte_off + row * n_blocks * 18u;
+    uint x0 = pc.x_off + t0 * pc.cols;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint b = lane; b < n_blocks; b += sg_size) {
+        uint bo = row_bytes + b * 18u;
+        float d = unpackHalf2x16(load_u32_unaligned(bo) & 0xFFFFu).x;
+        uint xb = b << 5u;
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (uint w = 0u; w < 4u; ++w) {
+            uint qw = load_u32_unaligned(bo + 2u + w * 4u);
+            vec4 qlo = vec4(float(int(qw & 0xFu) - 8), float(int((qw >> 8u) & 0xFu) - 8),
+                            float(int((qw >> 16u) & 0xFu) - 8), float(int((qw >> 24u) & 0xFu) - 8));
+            vec4 qhi = vec4(float(int((qw >> 4u) & 0xFu) - 8), float(int((qw >> 12u) & 0xFu) - 8),
+                            float(int((qw >> 20u) & 0xFu) - 8), float(int((qw >> 28u) & 0xFu) - 8));
+            uint xl = x0 + xb + w * 4u;
+            uint xh = xl + 16u;
+            s0 += dot(qlo, vec4(x_data[xl], x_data[xl+1u], x_data[xl+2u], x_data[xl+3u]))
+                + dot(qhi, vec4(x_data[xh], x_data[xh+1u], x_data[xh+2u], x_data[xh+3u]));
+            if (nt > 1u) {
+                uint xl1 = xl + pc.cols, xh1 = xh + pc.cols;
+                s1 += dot(qlo, vec4(x_data[xl1], x_data[xl1+1u], x_data[xl1+2u], x_data[xl1+3u]))
+                    + dot(qhi, vec4(x_data[xh1], x_data[xh1+1u], x_data[xh1+2u], x_data[xh1+3u]));
+            }
+            if (nt > 2u) {
+                uint xl2 = xl + 2u * pc.cols, xh2 = xh + 2u * pc.cols;
+                s2 += dot(qlo, vec4(x_data[xl2], x_data[xl2+1u], x_data[xl2+2u], x_data[xl2+3u]))
+                    + dot(qhi, vec4(x_data[xh2], x_data[xh2+1u], x_data[xh2+2u], x_data[xh2+3u]));
+            }
+            if (nt > 3u) {
+                uint xl3 = xl + 3u * pc.cols, xh3 = xh + 3u * pc.cols;
+                s3 += dot(qlo, vec4(x_data[xl3], x_data[xl3+1u], x_data[xl3+2u], x_data[xl3+3u]))
+                    + dot(qhi, vec4(x_data[xh3], x_data[xh3+1u], x_data[xh3+2u], x_data[xh3+3u]));
+            }
+        }
+        a0 += d * s0;
+        a1 += d * s1;
+        a2 += d * s2;
+        a3 += d * s3;
+    }
+    a0 = subgroupAdd(a0);
+    a1 = subgroupAdd(a1);
+    a2 = subgroupAdd(a2);
+    a3 = subgroupAdd(a3);
+    if (subgroupElect()) {
+        out_data[pc.out_off + t0 * pc.rows + row] = a0;
+        if (nt > 1u) out_data[pc.out_off + (t0 + 1u) * pc.rows + row] = a1;
+        if (nt > 2u) out_data[pc.out_off + (t0 + 2u) * pc.rows + row] = a2;
+        if (nt > 3u) out_data[pc.out_off + (t0 + 3u) * pc.rows + row] = a3;
+    }
+}
