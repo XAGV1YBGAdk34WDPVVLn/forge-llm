@@ -3,6 +3,7 @@
 
 mod gpu_runtime;
 mod qwen4_runtime;
+pub mod speculative;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use nk_core::{NkError, Result, ScratchArena};
 use nk_gguf::{GgufFile, MetadataValue, TensorHandle};
 pub use nk_tokenizer::{ChatDialect, ChatTurn, Tokenizer, ToolCall, extract_tool_calls};
 pub use gpu_runtime::GpuTierStats;
+pub use speculative::{SpeculativeStats, generate_speculative};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelArch {
@@ -1920,11 +1922,23 @@ impl TransformerModel {
         }
 
         if let Some(logits) = logits_out {
-            let last_x = &x[(batch - 1) * cfg.dim..batch * cfg.dim];
-            let last_xb = &mut xb[..cfg.dim];
-            self.backend.rmsnorm(last_x, &self.output_norm, cfg.rms_eps, last_xb);
             let out_weight = self.gguf.tensor_from_handle(&self.out_handle);
-            self.backend.matvec(&out_weight, last_xb, logits)?;
+            if logits.len() == batch * cfg.vocab_size && batch > 1 {
+                for t in 0..batch {
+                    self.backend.rmsnorm(
+                        &x[t * cfg.dim..(t + 1) * cfg.dim],
+                        &self.output_norm,
+                        cfg.rms_eps,
+                        &mut xb[t * cfg.dim..(t + 1) * cfg.dim],
+                    );
+                }
+                self.backend.matvec_batch(&out_weight, &xb, logits, batch)?;
+            } else {
+                let last_x = &x[(batch - 1) * cfg.dim..batch * cfg.dim];
+                let last_xb = &mut xb[..cfg.dim];
+                self.backend.rmsnorm(last_x, &self.output_norm, cfg.rms_eps, last_xb);
+                self.backend.matvec(&out_weight, last_xb, logits)?;
+            }
         }
         Ok(())
     }
@@ -2478,7 +2492,7 @@ mod tests {
     use nk_core::TensorView;
 
     #[derive(Debug)]
-    struct ScalarTestBackend;
+    pub(crate) struct ScalarTestBackend;
 
     impl ComputeBackend for ScalarTestBackend {
         fn info(&self) -> BackendInfo {

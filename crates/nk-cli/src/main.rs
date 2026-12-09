@@ -93,6 +93,12 @@ enum Commands {
         temperature: f32,
         #[arg(long, default_value_t = false)]
         raw: bool,
+        /// Optional smaller draft model (matching vocabulary) for lossless speculative decoding
+        #[arg(long)]
+        draft: Option<String>,
+        /// Number of candidate tokens proposed by the draft model per verification step
+        #[arg(long, default_value_t = 4)]
+        draft_tokens: usize,
     },
     /// Benchmark prompt prefill (`pp`) and token generation (`tg`) apples-to-apples with llama-bench
     Bench {
@@ -226,6 +232,8 @@ async fn main() {
             max_tokens,
             temperature,
             raw,
+            draft,
+            draft_tokens,
         } => {
             let path = hub.resolve(&model).expect("resolve model");
             let gguf = GgufFile::open(&path).expect("open gguf");
@@ -244,20 +252,60 @@ async fn main() {
                 temperature,
                 ..Default::default()
             };
-            let stats = loaded
-                .generate(&full_prompt, max_tokens, cfg, |piece| {
-                    print!("{piece}");
-                    let _ = std::io::stdout().flush();
-                })
-                .expect("generation failed");
-            println!();
-            eprintln!(
-                "[Perf] prompt={} tok ({:.1} tok/s) | gen={} tok ({:.1} tok/s)",
-                stats.prompt_tokens,
-                stats.prefill_tok_s(),
-                stats.generated_tokens,
-                stats.decode_tok_s()
-            );
+            if let Some(draft_ref) = draft {
+                let draft_path = hub.resolve(&draft_ref).expect("resolve draft model");
+                let draft_gguf = GgufFile::open(&draft_path).expect("open draft gguf");
+                let draft_model =
+                    TransformerModel::load(draft_gguf, Arc::clone(&backend)).expect("load draft model");
+                eprintln!(
+                    "[Speculative] draft={} | gamma={}",
+                    draft_model.config.name, draft_tokens
+                );
+                let mut target_cache = nk_model::ModelSessionCache::new(&loaded);
+                let mut draft_cache = nk_model::ModelSessionCache::new(&draft_model);
+                let spec = nk_model::generate_speculative(
+                    &loaded,
+                    &mut target_cache,
+                    &draft_model,
+                    &mut draft_cache,
+                    &full_prompt,
+                    max_tokens,
+                    draft_tokens,
+                    cfg,
+                    |piece| {
+                        print!("{piece}");
+                        let _ = std::io::stdout().flush();
+                    },
+                )
+                .expect("speculative generation failed");
+                println!();
+                eprintln!(
+                    "[Perf] prompt={} tok ({:.1} tok/s) | gen={} tok ({:.1} tok/s) | spec={}/{} ({:.0}% acc, {} rounds)",
+                    spec.stats.prompt_tokens,
+                    spec.stats.prefill_tok_s(),
+                    spec.stats.generated_tokens,
+                    spec.stats.decode_tok_s(),
+                    spec.draft_accepted,
+                    spec.draft_proposed,
+                    spec.acceptance_rate() * 100.0,
+                    spec.rounds,
+                );
+            } else {
+                let stats = loaded
+                    .generate(&full_prompt, max_tokens, cfg, |piece| {
+                        print!("{piece}");
+                        let _ = std::io::stdout().flush();
+                    })
+                    .expect("generation failed");
+                println!();
+                eprintln!(
+                    "[Perf] prompt={} tok ({:.1} tok/s) | gen={} tok ({:.1} tok/s)",
+                    stats.prompt_tokens,
+                    stats.prefill_tok_s(),
+                    stats.generated_tokens,
+                    stats.decode_tok_s()
+                );
+            }
         }
         Commands::Bench {
             model,

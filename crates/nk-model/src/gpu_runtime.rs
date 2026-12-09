@@ -1589,54 +1589,74 @@ pub(crate) fn forward_gpu_batch(
         }
     }
 
-    // 3. Final RMSNorm + output logits projection + GPU argmax / SINGLE DtoH sync.
+    // 3. Final RMSNorm + output logits projection + GPU argmax / DtoH sync.
     if want_output {
         let tlm0 = if prof { Some(Instant::now()) } else { None };
-        let last_x = st.d_x.offset_f32((batch - 1) * cfg.dim);
-        let last_resid = st.d_xb2.offset_f32((batch - 1) * cfg.dim);
         let ow = gw.out_weight;
-        if !(cfg.dim.is_multiple_of(32)
-            && gpu.gpu_add_rmsnorm_q8_1(
-                last_x,
-                pending_resid.then_some(last_resid),
-                gw.output_norm,
-                st.d_xb,
-                cfg.dim,
-                cfg.rms_eps,
-                !is_dp4a(ow.dtype, ow.cols),
-            )?)
-        {
+        let all_batch_logits = logits_out
+            .as_ref()
+            .is_some_and(|l| l.len() == batch * cfg.vocab_size && batch > 1);
+        if all_batch_logits {
             if pending_resid {
                 gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
             }
-            gpu.gpu_rmsnorm(last_x, gw.output_norm, st.d_xb, 1, cfg.dim, cfg.rms_eps)?;
-        }
-        gpu.gpu_matvec_raw(ow.buf, ow.dtype, ow.rows, ow.cols, st.d_xb, st.d_logits, 1)?;
-        let has_gpu_argmax = gpu.gpu_argmax_record(st.d_logits, cfg.vocab_size)?;
-        if capturing_graph {
-            let graph = gpu.graph_end_capture()?;
-            if use_splitk_graph {
-                st.decode_graph_splitk = Some(graph);
-            } else {
-                st.decode_graph_short = Some(graph);
+            gpu.gpu_rmsnorm(st.d_x, gw.output_norm, st.d_xb, batch, cfg.dim, cfg.rms_eps)?;
+            if let Some(logits) = logits_out {
+                for t in 0..batch {
+                    let xb_t = st.d_xb.offset_f32(t * cfg.dim);
+                    gpu.gpu_matvec_raw(ow.buf, ow.dtype, ow.rows, ow.cols, xb_t, st.d_logits, 1)?;
+                    gpu.download_f32(
+                        st.d_logits,
+                        &mut logits[t * cfg.vocab_size..(t + 1) * cfg.vocab_size],
+                    )?;
+                }
             }
-            gpu.graph_launch(graph)?;
-        }
-        if let Some(gtok) = greedy_token_out {
-            if has_gpu_argmax {
-                *gtok = gpu.gpu_argmax_read()?;
-            } else {
-                let mut tmp = vec![0.0f32; cfg.vocab_size];
-                gpu.download_f32(st.d_logits, &mut tmp)?;
-                *gtok = tmp
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|(i, _)| i as u32)
-                    .unwrap_or(0);
+        } else {
+            let last_x = st.d_x.offset_f32((batch - 1) * cfg.dim);
+            let last_resid = st.d_xb2.offset_f32((batch - 1) * cfg.dim);
+            if !(cfg.dim.is_multiple_of(32)
+                && gpu.gpu_add_rmsnorm_q8_1(
+                    last_x,
+                    pending_resid.then_some(last_resid),
+                    gw.output_norm,
+                    st.d_xb,
+                    cfg.dim,
+                    cfg.rms_eps,
+                    !is_dp4a(ow.dtype, ow.cols),
+                )?)
+            {
+                if pending_resid {
+                    gpu.gpu_add_inplace(st.d_x, st.d_xb2, batch * cfg.dim)?;
+                }
+                gpu.gpu_rmsnorm(last_x, gw.output_norm, st.d_xb, 1, cfg.dim, cfg.rms_eps)?;
             }
-        } else if let Some(logits) = logits_out {
-            gpu.download_f32(st.d_logits, logits)?;
+            gpu.gpu_matvec_raw(ow.buf, ow.dtype, ow.rows, ow.cols, st.d_xb, st.d_logits, 1)?;
+            let has_gpu_argmax = gpu.gpu_argmax_record(st.d_logits, cfg.vocab_size)?;
+            if capturing_graph {
+                let graph = gpu.graph_end_capture()?;
+                if use_splitk_graph {
+                    st.decode_graph_splitk = Some(graph);
+                } else {
+                    st.decode_graph_short = Some(graph);
+                }
+                gpu.graph_launch(graph)?;
+            }
+            if let Some(gtok) = greedy_token_out {
+                if has_gpu_argmax {
+                    *gtok = gpu.gpu_argmax_read()?;
+                } else {
+                    let mut tmp = vec![0.0f32; cfg.vocab_size];
+                    gpu.download_f32(st.d_logits, &mut tmp)?;
+                    *gtok = tmp
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map(|(i, _)| i as u32)
+                        .unwrap_or(0);
+                }
+            } else if let Some(logits) = logits_out {
+                gpu.download_f32(st.d_logits, logits)?;
+            }
         }
         if let Some(t0) = tlm0 {
             t_lm = t0.elapsed().as_secs_f64() * 1000.0;
