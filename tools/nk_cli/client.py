@@ -241,6 +241,8 @@ def stream_chat_completion(
     typeahead: TypeaheadQueue | None = None,
     statusbar=None,
     verbose: bool = True,
+    verbose_getter=None,
+    on_toggle_verbose=None,
 ) -> tuple[str, list[dict], dict, dict]:
     """Stream an OpenAI-compatible chat completion from :8205 with Esc/Ctrl-C cancellation."""
     payload: dict = {
@@ -266,9 +268,12 @@ def stream_chat_completion(
     usage: dict = {}
     finish_reason: str | None = None
     in_think = False
-    think_filter = ThinkStreamFilter() if not verbose else None
+    think_filter = ThinkStreamFilter()
     printed_any = False
     status_shown = False
+
+    def _is_verbose() -> bool:
+        return bool(verbose_getter()) if verbose_getter is not None else verbose
 
     if not quiet:
         sys.stdout.write(f"{C_DIM}⏳ Sending request to {model}... (Esc / Ctrl-C to stop){C_RESET}")
@@ -288,7 +293,11 @@ def stream_chat_completion(
             except Exception:
                 pass
 
-    esc_mon = EscCancelMonitor(on_cancel=_abort_stream, typeahead=typeahead)
+    esc_mon = EscCancelMonitor(
+        on_cancel=_abort_stream,
+        typeahead=typeahead,
+        on_toggle_verbose=on_toggle_verbose,
+    )
     if statusbar is not None and not quiet:
         statusbar.start_task("llm", f"requesting {model.split('/')[-1][:18]}")
     try:
@@ -360,7 +369,10 @@ def stream_chat_completion(
                     if piece:
                         full_text += piece
                         if not quiet:
-                            if think_filter is not None:
+                            if not _is_verbose():
+                                if in_think:
+                                    sys.stdout.write(C_RESET)
+                                    in_think = False
                                 visible = think_filter.feed(piece)
                                 if think_filter.in_think and not visible:
                                     if statusbar is not None:
@@ -382,6 +394,8 @@ def stream_chat_completion(
                                     sys.stdout.flush()
                                     printed_any = True
                             else:
+                                # Keep think_filter state synced if user toggles back to compact mid-stream.
+                                think_filter.feed(piece)
                                 if status_shown:
                                     sys.stdout.write("\r" + " " * 72 + "\r")
                                     status_shown = False
@@ -421,7 +435,7 @@ def stream_chat_completion(
             statusbar.finish_task("llm")
 
     if not quiet:
-        if think_filter is not None:
+        if not _is_verbose():
             rem = think_filter.flush()
             if rem:
                 if status_shown:

@@ -159,13 +159,14 @@ class TurnCancelled(Exception):
 
 
 class EscCancelMonitor:
-    """Watches TTY stdin for bare `Esc` (cancel) AND captures typeahead/queued input while working."""
+    """Watches TTY stdin for bare `Esc` (cancel), `Ctrl-O` (live verbose toggle), and typeahead."""
 
-    def __init__(self, on_cancel=None, typeahead: TypeaheadQueue | None = None) -> None:
+    def __init__(self, on_cancel=None, typeahead: TypeaheadQueue | None = None, on_toggle_verbose=None) -> None:
         self.cancelled = threading.Event()
         self._stop = threading.Event()
         self._on_cancel = on_cancel
         self._typeahead = typeahead
+        self._on_toggle_verbose = on_toggle_verbose
         self._orig_attrs = None
         self._fd: int | None = None
         self._thread: threading.Thread | None = None
@@ -222,6 +223,11 @@ class EscCancelMonitor:
                     except Exception:
                         pass
                 break
+            elif ch == b"\x0f" and self._on_toggle_verbose is not None:  # Ctrl-O live verbose toggle
+                try:
+                    self._on_toggle_verbose()
+                except Exception:
+                    pass
             elif self._typeahead is not None and ch:
                 try:
                     decoded = ch.decode("utf-8", errors="ignore")

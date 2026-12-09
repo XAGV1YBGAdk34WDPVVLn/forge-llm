@@ -162,6 +162,7 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 
 ### Keyboard Controls & Multi-Line Input
 
+- **Toggle verbose reasoning/diffs live (`Ctrl-O`):** Press `Ctrl-O` while streaming or thinking to switch instantly between compact mode (1-line tool activity + final summary) and verbose mode (full `<think>` reasoning + colored diffs).
 - **Cancel a running turn (`Esc` or `Ctrl-C`):** Press `Esc` or `Ctrl-C` while the model is prefilling or streaming to stop generation immediately and return cleanly to the `nk` prompt without exiting the session.
 - **Clean line-wrapping:** ANSI prompt escapes are wrapped for GNU readline so long single-line prompts wrap cleanly across terminal rows.
 - **Line continuation (`\`):** End any line with a trailing `\` and press Enter to continue typing on a `... ` prompt.

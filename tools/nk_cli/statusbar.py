@@ -59,6 +59,7 @@ class StatusBar:
         self._idle_model: str = "no-model"
         self._idle_mode: str = "code"
         self._idle_ctx_pct: float = 0.0
+        self._verbose: bool = False
         self._active: bool = False
         self._reading_input: bool = False
         self._rows: int = 24
@@ -191,11 +192,18 @@ class StatusBar:
                 pass
         self.refresh()
 
-    def set_idle_info(self, model: str, mode: str, ctx_pct: float) -> None:
+    def set_idle_info(self, model: str, mode: str, ctx_pct: float, verbose: bool | None = None) -> None:
         with self._lock:
             self._idle_model = model
             self._idle_mode = mode
             self._idle_ctx_pct = ctx_pct
+            if verbose is not None:
+                self._verbose = verbose
+        self.refresh()
+
+    def set_verbose(self, verbose: bool) -> None:
+        with self._lock:
+            self._verbose = bool(verbose)
         self.refresh()
 
     def start_task(self, task_id: str, label: str) -> None:
@@ -247,6 +255,7 @@ class StatusBar:
         now = time.monotonic()
         q_cnt = ta.queued_count() if ta is not None else 0
         q_tag = f" │ queued:{q_cnt}" if q_cnt else ""
+        v_tag = "verbose" if self._verbose else "compact"
         if tasks:
             segs = []
             for t in tasks[:3]:
@@ -254,9 +263,9 @@ class StatusBar:
                 el_s = f" {elapsed:.1f}s" if elapsed >= 0.5 else ""
                 segs.append(f"{t.label}{el_s}")
             extra = f" (+{len(tasks) - 3})" if len(tasks) > 3 else ""
-            raw = f" {spin} " + " │ ".join(segs) + extra + q_tag
+            raw = f" {spin} " + " │ ".join(segs) + extra + f" │ {v_tag} (^O)" + q_tag
         else:
-            raw = f" ● ready │ {mode} · {model} · ctx:{ctx_pct:.0f}%{q_tag} │ Esc stops · /help"
+            raw = f" ● ready │ {mode} · {model} · ctx:{ctx_pct:.0f}% · {v_tag}{q_tag} │ ^O verbose · Esc stops"
         return _fit_plain(raw, max(10, cols - 1))
 
     def refresh(self) -> None:

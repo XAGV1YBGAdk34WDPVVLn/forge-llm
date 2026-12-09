@@ -349,7 +349,7 @@ def run_repl(
         resolve_model_choice(initial_model, models) if initial_model else None
     ) or pick_default_model(models, saved_default=saved_default)
     mode = "code"
-    verbose_mode: bool = get_verbose() if verbose is None else verbose
+    verbose_state: list[bool] = [get_verbose() if verbose is None else verbose]
     max_tokens = 4096
     max_code_steps = 30
     temperature = 0.6
@@ -385,8 +385,14 @@ def run_repl(
         context_manager=ctx,
         skill_loader=skills.load,
         subagent_runner=_run_subagent_tool,
-        verbose=verbose_mode,
+        verbose=verbose_state[0],
     )
+
+    def _toggle_verbose_live() -> None:
+        verbose_state[0] = not verbose_state[0]
+        tools_exec.verbose = verbose_state[0]
+        set_verbose(verbose_state[0])
+        statusbar.set_verbose(verbose_state[0])
 
     n_skills = len(skills.list_skills())
     n_custom_agents = sum(1 for a in agents.list_agents() if a.scope != "builtin")
@@ -406,8 +412,8 @@ def run_repl(
     badge = format_vram_badge(active_meta)
     badge_s = f" {badge}" if badge else ""
     auto_s = f" | {C_YELLOW}AUTO-YES (-y){C_RESET}" if auto_yes else ""
-    verb_s = "verbose" if verbose_mode else "compact"
-    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Mode: {C_GREEN}{mode}{C_RESET} ({verb_s}){auto_s} | {C_DIM}Esc/Ctrl-C stops · /verbose · /help{C_RESET}")
+    verb_s = "verbose" if verbose_state[0] else "compact"
+    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Mode: {C_GREEN}{mode}{C_RESET} ({verb_s}){auto_s} | {C_DIM}Ctrl-O verbose · Esc stops · /help{C_RESET}")
 
     def make_system_prompt() -> str:
         base = custom_system or (
@@ -442,7 +448,7 @@ def run_repl(
         label = short_model_label(active_model)
         tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
         pct = ctx.usage_pct(make_system_prompt(), tool_overhead=tool_overhead)
-        statusbar.set_idle_info(label, mode, pct)
+        statusbar.set_idle_info(label, mode, pct, verbose=verbose_state[0])
         pct_color = C_RED if pct >= 80 else (C_YELLOW if pct >= 60 else C_DIM)
         yolo_tag = f" {C_YELLOW}auto-yes{C_RESET}" if (tools_exec.auto_approve_shell and tools_exec.auto_approve_web) else ""
         prompt_str = (
@@ -685,15 +691,16 @@ def run_repl(
             elif cmd in ("/verbose", "/v"):
                 low = arg.lower()
                 if low in ("on", "true", "1"):
-                    verbose_mode = True
+                    verbose_state[0] = True
                 elif low in ("off", "false", "0", "compact"):
-                    verbose_mode = False
+                    verbose_state[0] = False
                 else:
-                    verbose_mode = not verbose_mode
-                tools_exec.verbose = verbose_mode
-                set_verbose(verbose_mode)
-                desc = "ON (full reasoning, diffs & tool output)" if verbose_mode else "OFF (compact tool activity + final summary)"
-                print(f"Verbose output: {C_CYAN}{desc}{C_RESET} {C_DIM}(saved){C_RESET}")
+                    verbose_state[0] = not verbose_state[0]
+                tools_exec.verbose = verbose_state[0]
+                set_verbose(verbose_state[0])
+                statusbar.set_verbose(verbose_state[0])
+                desc = "ON (full reasoning, diffs & tool output)" if verbose_state[0] else "OFF (compact tool activity + final summary)"
+                print(f"Verbose output: {C_CYAN}{desc}{C_RESET} {C_DIM}(saved; Ctrl-O toggles live during streaming){C_RESET}")
             elif cmd in ("/web", "/serve"):
                 start_web_server()
             elif cmd == "/stop":
@@ -755,7 +762,10 @@ def run_repl(
                 tools_param = AGENT_TOOLS if mode == "code" else None
                 text, tool_calls, perf, usage = stream_chat_completion(
                     active_model, req_messages, tools_param, max_tokens, temperature,
-                    typeahead=typeahead, statusbar=statusbar, verbose=verbose_mode,
+                    typeahead=typeahead, statusbar=statusbar,
+                    verbose=verbose_state[0],
+                    verbose_getter=lambda: verbose_state[0],
+                    on_toggle_verbose=_toggle_verbose_live,
                 )
                 if usage.get("total_tokens"):
                     ctx.last_prompt_tokens = int(usage["total_tokens"])
@@ -780,7 +790,7 @@ def run_repl(
                         targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                     except json.JSONDecodeError:
                         targs = {}
-                    if verbose_mode:
+                    if verbose_state[0]:
                         print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
                     tpath = targs.get("path") if isinstance(targs, dict) else None
                     if tname in ("edit_file", "write_file", "create_document") and tpath:
@@ -805,7 +815,7 @@ def run_repl(
                             result = tools_exec.execute(tname, targs)
                         finally:
                             statusbar.finish_task("tool")
-                    if verbose_mode:
+                    if verbose_state[0]:
                         print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
                     else:
                         print(_format_compact_tool(tname, targs if isinstance(targs, dict) else {}, result))
