@@ -412,15 +412,30 @@ def run_repl(
             print(f"\n{C_CYAN}» [queued]{C_RESET} {line}")
         else:
             draft = typeahead.take_draft()
-            print()
-            try:
-                line = read_multiline_input(prompt_str, prefill=draft)
-            except KeyboardInterrupt:
+            if statusbar.enabled:
+                dock_prompt = (
+                    f"{C_BOLD}nk{C_RESET}{yolo_tag} {C_GREEN}›{C_RESET} "
+                )
+                statusbar.begin_input_prompt()
+                try:
+                    line = read_multiline_input(dock_prompt, prefill=draft)
+                except KeyboardInterrupt:
+                    statusbar.end_input_prompt("")
+                    continue
+                except EOFError:
+                    statusbar.end_input_prompt("")
+                    break
+                statusbar.end_input_prompt(line)
+            else:
                 print()
-                continue
-            except EOFError:
-                print()
-                break
+                try:
+                    line = read_multiline_input(prompt_str, prefill=draft)
+                except KeyboardInterrupt:
+                    print()
+                    continue
+                except EOFError:
+                    print()
+                    break
         if not line:
             continue
 

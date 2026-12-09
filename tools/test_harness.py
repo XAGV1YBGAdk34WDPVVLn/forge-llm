@@ -461,7 +461,7 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert ta.take_draft() == "unfinished"
         assert ta.status_suffix() == ""
 
-        # Pinned bottom StatusBar formatting, active task tracking, and width truncation
+        # Pinned 3-row bottom dock (divider + live input row + status/task bar)
         from nk_cli.statusbar import StatusBar
 
         sb = StatusBar(enabled=False, typeahead=ta)
@@ -472,13 +472,15 @@ def test_layer4_cli_and_workspace_tools() -> str:
         ta.feed_char("h")
         ta.feed_char("i")
         busy_line = sb.format_line(max_cols=80)
-        assert "subagent:research (2/8)" in busy_line and 'typing:"hi"' in busy_line, busy_line
+        inp_line = sb.format_input_line(max_cols=80)
+        assert "subagent:research (2/8)" in busy_line, busy_line
+        assert "hi▌" in inp_line, f"Expected live typed draft on input row, got: {inp_line!r}"
         assert len(sb.format_line(max_cols=30)) <= 29
         sb.finish_task("subagent:research")
         assert "ready" in sb.format_line(max_cols=80)
 
-        # Real PTY + VT100 DECSTBM regression test: cursor starting on bottom row (row 24)
-        # MUST be moved inside rows 1..23 so output scrolls normally instead of collapsing onto 1 line!
+        # Real PTY + VT100 DECSTBM regression test: 3-row dock (rows 22=divider, 23=input, 24=status)
+        # while transcript scrolls cleanly inside rows 1..21 (never collapsing onto 1 line!).
         import fcntl
         import os
         import pty
@@ -491,8 +493,13 @@ def test_layer4_cli_and_workspace_tools() -> str:
         pty_code = (
             "import sys; sys.path.insert(0, 'tools'); "
             "from nk_cli.statusbar import StatusBar; "
-            "sb = StatusBar(enabled=True); sb.set_idle_info('m', 'code', 10.0); sb.start(); "
-            "[print(f'ROW_CHECK_{k}', flush=True) for k in range(1, 6)]; sb.stop()"
+            "from nk_cli.terminal import TypeaheadQueue; "
+            "ta = TypeaheadQueue(); "
+            "sb = StatusBar(enabled=True, typeahead=ta); "
+            "sb.set_idle_info('m', 'code', 10.0); sb.start(); "
+            "[print(f'ROW_CHECK_{k}', flush=True) for k in range(1, 6)]; "
+            "sb.start_task('llm', 'streaming m'); ta.feed_char('o'); ta.feed_char('k'); sb.refresh(); "
+            "sb.finish_task('llm'); sb.stop()"
         )
         p_pty = subprocess.Popen(
             [sys.executable, "-c", pty_code],
@@ -553,7 +560,7 @@ def test_layer4_cli_and_workspace_tools() -> str:
         scr_lines = ["".join(r_row).rstrip() for r_row in scr]
         row_map = {k: i + 1 for i, ln in enumerate(scr_lines) for k in range(1, 6) if f"ROW_CHECK_{k}" in ln}
         assert len(row_map) == 5 and len(set(row_map.values())) == 5, f"DECSTBM collapsed lines: {row_map}"
-        assert all(1 <= r <= 23 for r in row_map.values()), f"Output leaked into bottom bar: {row_map}"
+        assert all(1 <= r <= 21 for r in row_map.values()), f"Output leaked into 3-row dock (rows 22..24): {row_map}"
 
     # CLI direct commands
     for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:

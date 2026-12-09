@@ -1,9 +1,10 @@
-"""Pinned bottom-row live status & task bar (DECSTBM scroll region, zero pip deps).
+"""Pinned 3-row bottom dock (divider + live input row + status/task bar) via DECSTBM scroll regions.
 
-Reserves only the bottom terminal row (row H) so native scrollback, readline input,
-copy/paste, and streaming output all work normally in rows 1..(H-1), while active
-tasks, subagents, elapsed timers, and live typeahead drafts stay visible underneath
-the typing area.
+Layout on a terminal of height H (zero pip dependencies, preserves native scrollback & copy/paste):
+  Rows 1 .. H-3 : Scrolling transcript (banner, streaming tokens, tool diffs, subagent summaries)
+  Row  H-2      : Thin divider (with queued message count when messages are queued)
+  Row  H-1      : Dedicated pinned input row (`nk > ...` when idle, live typeahead `› ...` while working)
+  Row  H        : Pinned live status & task bar (spinner, active tasks/subagents, elapsed time, model/ctx)
 """
 
 from __future__ import annotations
@@ -18,14 +19,11 @@ import threading
 import time
 from dataclasses import dataclass
 
-from .config import C_CYAN, C_DIM, C_GREEN, C_MAGENTA, C_RESET, C_YELLOW, IS_TTY
+from .config import C_BOLD, C_CYAN, C_DIM, C_GREEN, C_MAGENTA, C_RESET, C_YELLOW, IS_TTY
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _SPINNER = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-
-
-def _visible_len(text: str) -> int:
-    return len(_ANSI_RE.sub("", text))
+DOCK_ROWS = 3  # H-2 divider, H-1 input row, H status/task bar
 
 
 def _fit_plain(text: str, max_cols: int) -> str:
@@ -44,7 +42,7 @@ class _ActiveTask:
 
 
 class StatusBar:
-    """Thread-safe pinned bottom status/task bar using ANSI scroll regions (DECSTBM)."""
+    """Thread-safe 3-row pinned bottom dock (divider + input row + live task bar)."""
 
     def __init__(self, enabled: bool | None = None, typeahead=None) -> None:
         if enabled is None:
@@ -61,12 +59,29 @@ class StatusBar:
         self._idle_mode: str = "code"
         self._idle_ctx_pct: float = 0.0
         self._active: bool = False
+        self._reading_input: bool = False
         self._rows: int = 24
         self._cols: int = 80
         self._tick: int = 0
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._prev_winch = None
+
+    @property
+    def transcript_bottom_row(self) -> int:
+        return max(1, self._rows - DOCK_ROWS)
+
+    @property
+    def divider_row(self) -> int:
+        return max(2, self._rows - 2)
+
+    @property
+    def input_row(self) -> int:
+        return max(3, self._rows - 1)
+
+    @property
+    def status_row(self) -> int:
+        return self._rows
 
     def set_typeahead(self, typeahead) -> None:
         with self._lock:
@@ -76,12 +91,12 @@ class StatusBar:
         if not self.enabled:
             return
         size = shutil.get_terminal_size((80, 24))
-        if size.lines < 8 or size.columns < 24:
+        if size.lines < 10 or size.columns < 28:
             self.enabled = False
             return
         self._rows, self._cols = size.lines, size.columns
         self._active = True
-        self._apply_scroll_region(place_cursor_inside=True)
+        self._apply_scroll_region()
         atexit.register(self.stop)
         if hasattr(signal, "SIGWINCH"):
             try:
@@ -98,6 +113,7 @@ class StatusBar:
         if not self._active:
             return
         self._active = False
+        self._reading_input = False
         self._stop_ev.set()
         if self._thread is not None:
             self._thread.join(timeout=0.3)
@@ -109,33 +125,65 @@ class StatusBar:
                 pass
         with self._lock:
             try:
-                # Reset scroll region to full screen, clear bottom bar, and leave cursor on bottom row.
-                sys.stdout.write(f"\x1b[r\x1b[{self._rows};1H\x1b[2K")
+                # Reset scroll region to full screen, clear the 3 dock rows, park cursor cleanly.
+                sys.stdout.write(
+                    f"\x1b[r"
+                    f"\x1b[{self.divider_row};1H\x1b[2K"
+                    f"\x1b[{self.input_row};1H\x1b[2K"
+                    f"\x1b[{self.status_row};1H\x1b[2K"
+                    f"\x1b[{self.divider_row};1H"
+                )
                 sys.stdout.flush()
             except Exception:
                 pass
 
     def _on_resize(self, _signum, _frame) -> None:
         size = shutil.get_terminal_size((80, 24))
-        if size.lines >= 8 and size.columns >= 24:
+        if size.lines >= 10 and size.columns >= 28:
             self._rows, self._cols = size.lines, size.columns
-            self._apply_scroll_region(place_cursor_inside=True)
+            self._apply_scroll_region()
             self.refresh()
 
-    def _apply_scroll_region(self, place_cursor_inside: bool = True) -> None:
+    def _apply_scroll_region(self) -> None:
         with self._lock:
             try:
-                # VT100/xterm rule: DECSTBM (`\x1b[1;H-1r`) resets cursor to (1,1).
-                # NEVER restore a pre-existing cursor that was on row H (outside the scroll region!),
-                # because printing `\n` below the bottom margin does NOT scroll and collapses all
-                # output onto a single line. Always park the cursor INSIDE rows 1..(H-1).
-                if place_cursor_inside:
-                    sys.stdout.write(f"\n\x1b[1;{self._rows - 1}r\x1b[{self._rows - 1};1H")
-                else:
-                    sys.stdout.write(f"\x1b[1;{self._rows - 1}r\x1b[{self._rows - 1};1H")
+                # Give 3 rows of breathing room, set DECSTBM to rows 1..(H-3),
+                # and explicitly park the transcript cursor INSIDE row H-3 (never outside!).
+                sys.stdout.write(
+                    f"\n\n\n\x1b[1;{self.transcript_bottom_row}r\x1b[{self.transcript_bottom_row};1H"
+                )
                 sys.stdout.flush()
             except Exception:
                 pass
+
+    def begin_input_prompt(self) -> None:
+        """Position cursor on the dedicated pinned input row (H-1) for readline `input()`."""
+        if not self._active:
+            return
+        self._reading_input = True
+        self.refresh()
+        with self._lock:
+            try:
+                sys.stdout.write(f"\x1b[{self.input_row};1H\x1b[2K")
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+    def end_input_prompt(self, submitted_line: str = "") -> None:
+        """Clear the input row, restore cursor to the scrolling transcript, and echo the user turn."""
+        if not self._active:
+            return
+        self._reading_input = False
+        with self._lock:
+            try:
+                # Clear input row, jump back inside the transcript scroll region (row H-3).
+                sys.stdout.write(f"\x1b[{self.input_row};1H\x1b[2K\x1b[{self.transcript_bottom_row};1H")
+                if submitted_line:
+                    sys.stdout.write(f"\n{C_BOLD}{C_CYAN}you ›{C_RESET} {submitted_line}\n")
+                sys.stdout.flush()
+            except Exception:
+                pass
+        self.refresh()
 
     def set_idle_info(self, model: str, mode: str, ctx_pct: float) -> None:
         with self._lock:
@@ -163,8 +211,24 @@ class StatusBar:
             self._tasks.pop(task_id, None)
         self.refresh()
 
+    def format_input_line(self, max_cols: int | None = None) -> str:
+        """Render the live input row (H-1) shown while the model/tools are working."""
+        cols = max_cols or self._cols
+        with self._lock:
+            ta = self._typeahead
+            has_tasks = bool(self._tasks)
+        draft = ta.peek_draft() if ta is not None else ""
+        if draft:
+            prefix = " › "
+            avail = max(8, cols - 1 - len(prefix) - 1)
+            shown = draft if len(draft) <= avail else ("…" + draft[-(avail - 1):])
+            return f"{prefix}{shown}▌"
+        if has_tasks:
+            return _fit_plain(" › Type next message & press Enter to queue… (Esc to stop)", max(10, cols - 1))
+        return " › "
+
     def format_line(self, max_cols: int | None = None) -> str:
-        """Render the single-line plain text summary for the pinned bottom bar (unit-testable)."""
+        """Render the single-line plain text summary for the pinned bottom status/task bar (row H)."""
         cols = max_cols or self._cols
         with self._lock:
             tasks = list(self._tasks.values())
@@ -175,7 +239,8 @@ class StatusBar:
             spin = _SPINNER[self._tick % len(_SPINNER)]
 
         now = time.monotonic()
-        ta_suffix = ta.status_suffix() if ta is not None else ""
+        q_cnt = ta.queued_count() if ta is not None else 0
+        q_tag = f" │ queued:{q_cnt}" if q_cnt else ""
         if tasks:
             segs = []
             for t in tasks[:3]:
@@ -183,32 +248,59 @@ class StatusBar:
                 el_s = f" {elapsed:.1f}s" if elapsed >= 0.5 else ""
                 segs.append(f"{t.label}{el_s}")
             extra = f" (+{len(tasks) - 3})" if len(tasks) > 3 else ""
-            raw = f" {spin} " + " │ ".join(segs) + extra + ta_suffix
+            raw = f" {spin} " + " │ ".join(segs) + extra + q_tag
         else:
-            raw = f" ● ready │ {mode} · {model} · ctx:{ctx_pct:.0f}%{ta_suffix} │ Esc stops · /help"
+            raw = f" ● ready │ {mode} · {model} · ctx:{ctx_pct:.0f}%{q_tag} │ Esc stops · /help"
         return _fit_plain(raw, max(10, cols - 1))
 
     def refresh(self) -> None:
         if not self._active:
             return
-        plain = self.format_line(self._cols)
+        status_plain = self.format_line(self._cols)
+        input_plain = self.format_input_line(self._cols)
         with self._lock:
             has_tasks = bool(self._tasks)
-            row = self._rows
-        # Subtle reverse/dim bar style so it visually anchors below the typing prompt.
+            reading = self._reading_input
+            cols = self._cols
+            div_r = self.divider_row
+            inp_r = self.input_row
+            st_r = self.status_row
+            q_cnt = self._typeahead.queued_count() if self._typeahead is not None else 0
+            has_draft = bool(self._typeahead.peek_draft()) if self._typeahead is not None else False
+
+        # Divider row (H-2)
+        if q_cnt:
+            label = f" queued ({q_cnt}) "
+            rem = max(0, cols - 1 - len(label) - 2)
+            divider = f"{C_DIM}──{C_YELLOW}{label}{C_DIM}{'─' * rem}{C_RESET}"
+        else:
+            divider = f"{C_DIM}{'─' * max(1, cols - 1)}{C_RESET}"
+
+        # Status bar row (H)
         color = C_CYAN if has_tasks else C_DIM
-        if has_tasks and "subagent" in plain.lower():
+        if has_tasks and "subagent" in status_plain.lower():
             color = C_MAGENTA
-        elif not has_tasks and "queued:" in plain:
+        elif not has_tasks and q_cnt:
             color = C_YELLOW
-        elif not has_tasks and "ready" in plain:
-            color = C_DIM
-        bar = f"\x1b[7m{color}{plain.ljust(max(1, self._cols - 1))}{C_RESET}"
+        status_bar = f"\x1b[7m{color}{status_plain.ljust(max(1, cols - 1))}{C_RESET}"
+
+        # Input row (H-1) — only paint when NOT currently inside readline `input()`!
+        inp_seq = ""
+        if not reading:
+            inp_color = C_GREEN if has_draft else C_DIM
+            inp_seq = f"\x1b[{inp_r};1H\x1b[2K{inp_color}{input_plain}{C_RESET}"
+
         with self._lock:
             if not self._active:
                 return
             try:
-                sys.stdout.write(f"\x1b7\x1b[{row};1H\x1b[2K{bar}\x1b8")
+                sys.stdout.write(
+                    f"\x1b7"
+                    f"\x1b[{div_r};1H\x1b[2K{divider}"
+                    f"{inp_seq}"
+                    f"\x1b[{st_r};1H\x1b[2K{status_bar}"
+                    f"\x1b8"
+                )
                 sys.stdout.flush()
             except Exception:
                 pass
