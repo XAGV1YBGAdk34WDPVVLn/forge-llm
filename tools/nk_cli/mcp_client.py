@@ -100,6 +100,12 @@ class McpServerConnection:
 
     def close(self) -> None:
         if self._proc is not None:
+            for stream in (self._proc.stdin, self._proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             try:
                 self._proc.terminate()
                 self._proc.wait(timeout=1.0)
