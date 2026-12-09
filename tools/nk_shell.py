@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import readline
 import select
 import shlex
@@ -51,6 +52,54 @@ C_YELLOW = "\033[33m" if IS_TTY else ""
 C_RED = "\033[31m" if IS_TTY else ""
 C_MAGENTA = "\033[35m" if IS_TTY else ""
 C_RESET = "\033[0m" if IS_TTY else ""
+
+
+_ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def rl_prompt(prompt: str) -> str:
+    """Wrap ANSI escape sequences in RL_PROMPT_START/END_IGNORE (\\001/\\002) so GNU readline
+    computes exact visible column width and wraps long lines cleanly onto subsequent rows."""
+    if not prompt or "\x1b[" not in prompt:
+        return prompt
+    return _ANSI_SGR_RE.sub(lambda m: f"\x01{m.group(0)}\x02", prompt)
+
+
+def read_multiline_input(prompt: str, input_fn=input) -> str:
+    """Read a user prompt with proper readline line-wrapping and multi-line support.
+
+    Supports:
+    - Natural terminal wrapping for long single prompts (via `rl_prompt` width markers)
+    - Trailing `\\` line continuation (`... ` prompt)
+    - Triple-quoted `\"\"\"` multi-line blocks (type or paste multiple lines, end with `\"\"\"`)
+    """
+    cont_prompt = rl_prompt(f"{C_DIM}... {C_RESET}")
+    first = input_fn(rl_prompt(prompt))
+    stripped = first.strip()
+
+    # Triple-quote multi-line block mode: `"""` ... `"""`
+    if stripped.startswith('"""'):
+        after = stripped[3:]
+        if after.endswith('"""') and len(after) >= 3:
+            return after[:-3].strip()
+        lines: list[str] = [after] if after else []
+        while True:
+            nxt = input_fn(cont_prompt)
+            if nxt.strip().endswith('"""'):
+                tail = nxt.rstrip()
+                tail = tail[:-3]
+                if tail:
+                    lines.append(tail)
+                break
+            lines.append(nxt)
+        return "\n".join(lines).strip()
+
+    # Trailing backslash `\` continuation mode
+    lines = [first]
+    while lines[-1].rstrip().endswith("\\") and not lines[-1].rstrip().endswith("\\\\"):
+        lines[-1] = lines[-1].rstrip()[:-1]
+        lines.append(input_fn(cont_prompt))
+    return "\n".join(lines).strip()
 
 
 def container_running() -> bool:
@@ -743,7 +792,8 @@ def print_help() -> None:
   {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} | {C_CYAN}/steps <N>{C_RESET} Tune max_tokens (4096), temp (0.6), tool steps (30)
   {C_CYAN}/opencode{C_RESET}             Print `opencode.json` config to connect OpenCode to NulKast-LLM
   {C_CYAN}/yes{C_RESET} | {C_CYAN}/yolo{C_RESET}          Toggle auto-approve for all shell/web tool calls (CLI: `nk -y`)
-  {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit (Esc / Ctrl-C stops current turn)""")
+  {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit (Esc / Ctrl-C stops current turn)
+  {C_DIM}Multi-line input: end a line with `\\` to continue, or wrap blocks in `\"\"\"` ... `\"\"\"`.{C_RESET}""")
 
 
 def format_vram_badge(model_info: dict) -> str:
@@ -824,11 +874,12 @@ def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
         pct_color = C_RED if pct >= 80 else (C_YELLOW if pct >= 60 else C_DIM)
         yolo_tag = f" {C_YELLOW}auto-yes{C_RESET}" if (tools_exec.auto_approve_shell and tools_exec.auto_approve_web) else ""
         prompt_str = (
-            f"\n{C_BOLD}nk{C_RESET} [{C_GREEN}{mode}{C_RESET} {C_CYAN}{label}{C_RESET}{yolo_tag} "
+            f"{C_BOLD}nk{C_RESET} [{C_GREEN}{mode}{C_RESET} {C_CYAN}{label}{C_RESET}{yolo_tag} "
             f"{pct_color}ctx:{pct:.0f}%{C_RESET} {C_DIM}n={max_tokens}{C_RESET}] > "
         )
+        print()
         try:
-            line = input(prompt_str).strip()
+            line = read_multiline_input(prompt_str)
         except KeyboardInterrupt:
             print()
             continue

@@ -353,6 +353,14 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert nk_shell.parse_repl_flags(["doctor"]) == (False, False, None)
         assert nk_shell.parse_repl_flags(["bench", "qwen4"]) == (False, False, None)
 
+        # Readline ANSI prompt width markers & multi-line input (`\` continuation and `"""` block)
+        wrapped = nk_shell.rl_prompt("\x1b[1mnk\x1b[0m > ")
+        assert wrapped == "\x01\x1b[1m\x02nk\x01\x1b[0m\x02 > ", f"Bad rl_prompt: {wrapped!r}"
+        it_bs = iter(["line one \\", "line two \\", "line three"])
+        assert nk_shell.read_multiline_input("> ", input_fn=lambda _: next(it_bs)) == "line one \nline two \nline three"
+        it_tq = iter(['"""', "first line", "second line", '"""'])
+        assert nk_shell.read_multiline_input("> ", input_fn=lambda _: next(it_tq)) == "first line\nsecond line"
+
     # CLI direct commands
     for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
