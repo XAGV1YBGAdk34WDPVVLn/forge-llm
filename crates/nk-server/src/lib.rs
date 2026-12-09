@@ -1470,6 +1470,46 @@ async fn set_ctx_config(
     (StatusCode::OK, Json(info)).into_response()
 }
 
+async fn get_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let guard = state.loaded.lock().unwrap();
+    if let Some(ref lm) = *guard {
+        if let Ok(c) = lm.cache.try_lock() {
+            return Json(serde_json::json!({
+                "loaded": true,
+                "busy": false,
+                "model": lm.name,
+                "cache_hits": c.cache_hits,
+                "prefix_pool_hits": c.prefix_pool_hits,
+                "prefix_slots": c.prefix_slot_count(),
+                "tokens_reused": c.tokens_reused,
+                "kv_compactions": c.kv_compactions,
+                "kv_tokens_evicted": c.kv_tokens_evicted,
+                "cached_tokens": c.cached_tokens.len(),
+                "max_seq_len": lm.model.config.max_seq_len,
+            }));
+        }
+        return Json(serde_json::json!({
+            "loaded": true,
+            "busy": true,
+            "model": lm.name,
+            "max_seq_len": lm.model.config.max_seq_len,
+        }));
+    }
+    Json(serde_json::json!({
+        "loaded": false,
+        "busy": false,
+        "model": serde_json::Value::Null,
+        "cache_hits": 0,
+        "prefix_pool_hits": 0,
+        "prefix_slots": 0,
+        "tokens_reused": 0,
+        "kv_compactions": 0,
+        "kv_tokens_evicted": 0,
+        "cached_tokens": 0,
+        "max_seq_len": 0,
+    }))
+}
+
 pub async fn serve(
     addr: SocketAddr,
     hub: ModelHub,
@@ -1497,6 +1537,7 @@ pub async fn serve(
         .route("/", get(index_ui))
         .route("/api/health", get(health))
         .route("/api/diagnostics", get(diagnostics))
+        .route("/api/cache/stats", get(get_cache_stats))
         .route("/api/config/ctx", get(get_ctx_config).post(set_ctx_config))
         .route("/api/hardware", get(hardware_advisor))
         .route("/api/bench", post(bench_model))

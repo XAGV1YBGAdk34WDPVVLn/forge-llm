@@ -664,21 +664,26 @@ struct PrefixSnapshot {
     ssm: Vec<Option<DeltaNetState>>,
 }
 
+/// Maximum number of distinct system/conversation prefix KV snapshots retained in LRU order
+/// so interleaved subagents, `/btw` tangents, and multi-client IDE sessions all get instant hits.
+const MAX_PREFIX_SLOTS: usize = 8;
+
 /// Reusable per-model KV/SSM session cache enabling zero-config automatic prefix reuse
-/// across multi-turn chats (both Attention KV and Qwen3.5 DeltaNet SSM) plus a compact
-/// system-prompt checkpoint for instant reuse across new conversations or `/btw`.
+/// across multi-turn chats (both Attention KV and Qwen3.5 DeltaNet SSM) plus an LRU
+/// multi-slot prefix-tree pool for instant reuse across parallel subagents, `/btw`, and IDEs.
 #[derive(Debug)]
 pub struct ModelSessionCache {
     pub kv: KvCache,
     pub arena: ScratchArena,
     pub cached_tokens: Vec<u32>,
-    system_checkpoint: Option<PrefixSnapshot>,
+    prefix_pool: Vec<PrefixSnapshot>,
     gpu: Option<gpu_runtime::GpuSessionState>,
     qwen4: Option<qwen4_runtime::Qwen4SessionState>,
     has_ssm_flag: bool,
     compacted: bool,
     pub cache_hits: u64,
     pub tokens_reused: u64,
+    pub prefix_pool_hits: u64,
     pub kv_compactions: u64,
     pub kv_tokens_evicted: u64,
 }
@@ -716,13 +721,14 @@ impl ModelSessionCache {
             kv,
             arena,
             cached_tokens: Vec::new(),
-            system_checkpoint: None,
+            prefix_pool: Vec::new(),
             gpu,
             qwen4,
             has_ssm_flag,
             compacted: false,
             cache_hits: 0,
             tokens_reused: 0,
+            prefix_pool_hits: 0,
             kv_compactions: 0,
             kv_tokens_evicted: 0,
         }
@@ -730,6 +736,54 @@ impl ModelSessionCache {
 
     pub fn has_ssm(&self) -> bool {
         self.has_ssm_flag
+    }
+
+    pub fn prefix_slot_count(&self) -> usize {
+        self.prefix_pool.len()
+            + usize::from(self.gpu.as_ref().is_some_and(|g| g.system_checkpoint.is_some()))
+    }
+
+    /// Find the LRU prefix slot yielding the longest reusable prefix for `prompt_tokens`.
+    fn find_best_prefix_slot(
+        &self,
+        prompt_tokens: &[u32],
+        max_reusable: usize,
+        has_ssm: bool,
+    ) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, snap) in self.prefix_pool.iter().enumerate() {
+            if snap.tokens.is_empty() {
+                continue;
+            }
+            let matched = if has_ssm {
+                if snap.tokens.len() <= max_reusable
+                    && prompt_tokens.starts_with(&snap.tokens)
+                {
+                    snap.tokens.len()
+                } else {
+                    0
+                }
+            } else {
+                common_prefix_len(&snap.tokens, prompt_tokens).min(max_reusable)
+            };
+            if matched > 0 && best.is_none_or(|(_, b)| matched > b) {
+                best = Some((idx, matched));
+            }
+        }
+        best
+    }
+
+    /// Insert or refresh a prefix snapshot in the LRU pool (deduplicated, capped at `MAX_PREFIX_SLOTS`).
+    fn insert_prefix_snapshot(&mut self, snap: PrefixSnapshot) {
+        if snap.tokens.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.prefix_pool.iter().position(|s| s.tokens == snap.tokens) {
+            self.prefix_pool.remove(pos);
+        } else if self.prefix_pool.len() >= MAX_PREFIX_SLOTS {
+            self.prefix_pool.remove(0); // Evict LRU
+        }
+        self.prefix_pool.push(snap);
     }
 
     pub fn clear(&mut self) {
@@ -742,7 +796,7 @@ impl ModelSessionCache {
             let _ = q4.clear();
         }
         self.cached_tokens.clear();
-        self.system_checkpoint = None;
+        self.prefix_pool.clear();
         self.compacted = false;
     }
 }
@@ -2037,7 +2091,7 @@ impl TransformerModel {
             common_prefix_len(&cache.cached_tokens, &prompt_tokens)
         };
 
-        let reuse = if !has_ssm && lcp_live > 0 {
+        let live_reuse = if !has_ssm && lcp_live > 0 {
             lcp_live.min(max_reusable)
         } else if has_ssm
             && !cache.cached_tokens.is_empty()
@@ -2045,14 +2099,22 @@ impl TransformerModel {
             && lcp_live <= max_reusable
         {
             lcp_live
-        } else if let Some(snap) = cache.system_checkpoint.clone()
-            && !snap.tokens.is_empty()
-            && snap.tokens.len() <= max_reusable
-            && prompt_tokens[..snap.tokens.len()] == snap.tokens[..]
+        } else {
+            0
+        };
+        let pool_best = cache.find_best_prefix_slot(&prompt_tokens, max_reusable, has_ssm);
+
+        let reuse = if let Some((slot_idx, pool_reuse)) = pool_best
+            && pool_reuse > live_reuse
         {
+            let snap = cache.prefix_pool.remove(slot_idx);
             cache.kv.restore(&snap);
+            cache.prefix_pool.push(snap); // Promote to MRU
             cache.compacted = false;
-            snap.tokens.len()
+            cache.prefix_pool_hits += 1;
+            pool_reuse
+        } else if live_reuse > 0 {
+            live_reuse
         } else {
             cache.kv.clear();
             cache.compacted = false;
@@ -2068,17 +2130,17 @@ impl TransformerModel {
         let checkpoint_len = checkpoint_prefix
             .map(|p| self.tokenizer.encode(p, true))
             .filter(|toks| {
-                toks.len() >= 16
+                toks.len() >= 4
                     && toks.len() <= max_reusable
                     && prompt_tokens[..toks.len()] == toks[..]
             })
             .map(|toks| toks.len());
         let need_checkpoint = checkpoint_len.is_some_and(|cl| {
             cl > reuse
-                && cache
-                    .system_checkpoint
-                    .as_ref()
-                    .is_none_or(|s| s.tokens != prompt_tokens[..cl])
+                && !cache
+                    .prefix_pool
+                    .iter()
+                    .any(|s| s.tokens == prompt_tokens[..cl])
         });
 
         let mut logits = vec![0.0f32; self.config.vocab_size];
@@ -2157,7 +2219,8 @@ impl TransformerModel {
             kv_cursor += slice.len();
             rope_cursor = tile_end;
             if need_checkpoint && !cache.compacted && checkpoint_len == Some(rope_cursor) {
-                cache.system_checkpoint = Some(cache.kv.snapshot(&prompt_tokens[..rope_cursor]));
+                let snap = cache.kv.snapshot(&prompt_tokens[..rope_cursor]);
+                cache.insert_prefix_snapshot(snap);
             }
             let computed = rope_cursor - reuse;
             let elapsed = t_prefill.elapsed().as_secs_f64().max(0.001);
@@ -2660,6 +2723,44 @@ mod tests {
             kv.kv_memory_bytes(),
             model.config.max_seq_len * model.config.kv_bytes_per_token(),
             "CPU Q8_0 KvCache bytes must match ModelConfig::kv_bytes_per_token()"
+        );
+    }
+
+    #[test]
+    fn multi_slot_prefix_tree_reuses_interleaved_conversations() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/tiny_llama_f32.gguf");
+        if !path.exists() {
+            return;
+        }
+        let model = TransformerModel::load_path(&path, Arc::new(ScalarTestBackend)).unwrap();
+        let mut cache = ModelSessionCache::new(&model);
+        let cfg = SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        };
+
+        // Turn 1: Conversation A with system prefix A
+        let sys_a = "aaaaaabbbbbb";
+        let _ = model
+            .generate_with_cache("aaaaaabbbbbbab", Some(sys_a), 2, cfg.clone(), &mut cache, |_, _, _| {}, |_| {})
+            .unwrap();
+        // Turn 2: Conversation B with completely different system prefix B
+        let sys_b = "bbbbbbaaaaaa";
+        let _ = model
+            .generate_with_cache("bbbbbbaaaaaaba", Some(sys_b), 2, cfg.clone(), &mut cache, |_, _, _| {}, |_| {})
+            .unwrap();
+        assert_eq!(cache.prefix_slot_count(), 2, "both prefix slots should be retained");
+
+        // Turn 3: Return to Conversation A -> MUST hit prefix pool slot A without re-prefilling sys_a!
+        let stats_a2 = model
+            .generate_with_cache("aaaaaabbbbbbaa", Some(sys_a), 2, cfg, &mut cache, |_, _, _| {}, |_| {})
+            .unwrap();
+        assert!(
+            stats_a2.cached_prompt_tokens >= 4 && cache.prefix_pool_hits >= 1,
+            "expected multi-slot prefix pool hit on interleaved conv A, got cached={} pool_hits={}",
+            stats_a2.cached_prompt_tokens,
+            cache.prefix_pool_hits
         );
     }
 }
