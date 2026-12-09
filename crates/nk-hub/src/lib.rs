@@ -197,6 +197,26 @@ impl ModelHub {
             if p.exists() {
                 let _ = std::fs::remove_file(p);
             }
+            // If this was a multi-shard GGUF (`*-00001-of-NNNNN.gguf`), clean up all sibling shards.
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                && let Some(split) = parse_split_gguf(fname)
+                && let Some(parent) = p.parent()
+            {
+                for shard_idx in 1..=split.count {
+                    let sp = parent.join(split.local_shard_name(shard_idx));
+                    if sp.exists() {
+                        let _ = std::fs::remove_file(&sp);
+                    }
+                    let part = sp.with_extension("gguf.part");
+                    if part.exists() {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                }
+                // Remove the dedicated split directory if now empty (never removes `blobs/` itself).
+                if parent.file_name().and_then(|s| s.to_str()) != Some("blobs") {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
         }
         Ok(size_bytes as u64)
     }
@@ -324,8 +344,15 @@ impl ModelHub {
         };
         let token = std::env::var("HF_TOKEN").ok();
 
-        let filename = match explicit_file {
-            Some(f) => f,
+        let (filename, tree_sizes) = match explicit_file {
+            Some(f) => {
+                let sizes = if parse_split_gguf(&f).is_some() {
+                    self.fetch_hf_tree_sizes(repo, token.as_deref()).await.unwrap_or_default()
+                } else {
+                    std::collections::HashMap::new()
+                };
+                (f, sizes)
+            }
             None => {
                 on_progress(PullProgress {
                     phase: "Discovering best GGUF quantization".into(),
@@ -335,6 +362,12 @@ impl ModelHub {
                 self.discover_hf_gguf(repo, token.as_deref()).await?
             }
         };
+
+        if let Some(split) = parse_split_gguf(&filename) {
+            return self
+                .pull_huggingface_split(full_name, repo, &split, &tree_sizes, token.as_deref(), on_progress)
+                .await;
+        }
 
         let url = format!("https://huggingface.co/{repo}/resolve/main/{filename}");
         let (blob_path, sha256, size_bytes) = self
@@ -353,7 +386,180 @@ impl ModelHub {
         Ok(rec)
     }
 
-    async fn discover_hf_gguf(&self, repo: &str, token: Option<&str>) -> Result<String> {
+    async fn pull_huggingface_split<F>(
+        &self,
+        full_name: &str,
+        repo: &str,
+        split: &SplitGgufSpec,
+        tree_sizes: &std::collections::HashMap<String, u64>,
+        token: Option<&str>,
+        on_progress: &mut F,
+    ) -> Result<ModelRecord>
+    where
+        F: FnMut(PullProgress) + Send,
+    {
+        let split_key = sanitize_split_dir_name(&format!("{repo}__{}", split.file_prefix));
+        let split_dir = self.data_dir.join("blobs").join("splits").join(split_key);
+        std::fs::create_dir_all(&split_dir)?;
+
+        let shard_remote_paths: Vec<String> = (1..=split.count)
+            .map(|i| split.remote_shard_path(i))
+            .collect();
+        let known_total: Option<u64> = {
+            let mut sum = 0u64;
+            let mut all_known = true;
+            for rp in &shard_remote_paths {
+                if let Some(&sz) = tree_sizes.get(rp)
+                    && sz > 0
+                {
+                    sum += sz;
+                } else {
+                    all_known = false;
+                }
+            }
+            if all_known && sum > 0 { Some(sum) } else { None }
+        };
+
+        let mut aggregate_done: u64 = 0;
+        let mut combined_hasher = Sha256::new();
+        let mut first_shard_path = PathBuf::new();
+
+        for (idx0, shard_remote) in shard_remote_paths.iter().enumerate() {
+            let shard_num = idx0 + 1;
+            let dest_path = split_dir.join(split.local_shard_name(shard_num));
+            if shard_num == 1 {
+                first_shard_path = dest_path.clone();
+            }
+            let expected_sz = tree_sizes.get(shard_remote).copied().unwrap_or(0);
+            let url = format!("https://huggingface.co/{repo}/resolve/main/{shard_remote}");
+            let phase = format!("Downloading shard {shard_num}/{}", split.count);
+
+            let (shard_sha, shard_sz) = self
+                .download_shard_to_path(
+                    &url,
+                    &dest_path,
+                    token,
+                    expected_sz,
+                    &phase,
+                    aggregate_done,
+                    known_total,
+                    on_progress,
+                )
+                .await?;
+            combined_hasher.update(shard_sha.as_bytes());
+            aggregate_done += shard_sz;
+        }
+
+        let combined_sha = format!("{:x}", combined_hasher.finalize());
+        on_progress(PullProgress {
+            phase: "Complete".into(),
+            downloaded_bytes: aggregate_done,
+            total_bytes: Some(aggregate_done),
+        });
+
+        let rec = ModelRecord {
+            name: full_name.to_owned(),
+            source: format!(
+                "huggingface:{repo}/{} ({} shards)",
+                split.remote_shard_path(1),
+                split.count
+            ),
+            blob_path: first_shard_path.to_string_lossy().into_owned(),
+            sha256: combined_sha,
+            size_bytes: aggregate_done,
+            created_at: unix_now_string(),
+        };
+        self.upsert(&rec)?;
+        Ok(rec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_shard_to_path<F>(
+        &self,
+        url: &str,
+        dest_path: &Path,
+        bearer_token: Option<&str>,
+        expected_size: u64,
+        phase: &str,
+        base_downloaded: u64,
+        aggregate_total: Option<u64>,
+        on_progress: &mut F,
+    ) -> Result<(String, u64)>
+    where
+        F: FnMut(PullProgress) + Send,
+    {
+        // Fast path: shard already downloaded with exact expected size (resumes interrupted multi-shard pulls).
+        if expected_size > 0
+            && dest_path.exists()
+            && let Ok(meta) = std::fs::metadata(dest_path)
+            && meta.len() == expected_size
+        {
+            on_progress(PullProgress {
+                phase: format!("{phase} (cached)"),
+                downloaded_bytes: base_downloaded + expected_size,
+                total_bytes: aggregate_total.or(Some(base_downloaded + expected_size)),
+            });
+            let digest_hex = format!("cached-{expected_size}-{}", dest_path.file_name().and_then(|s| s.to_str()).unwrap_or("shard"));
+            return Ok((digest_hex, expected_size));
+        }
+
+        let mut req = self.client.get(url);
+        if let Some(t) = bearer_token {
+            req = req.bearer_auth(t);
+        }
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| NkError::Hub(format!("shard download request failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(NkError::Hub(format!(
+                "shard download HTTP {} for {url}",
+                resp.status()
+            )));
+        }
+
+        let shard_total = resp
+            .content_length()
+            .or_else(|| (expected_size > 0).then_some(expected_size));
+        let reported_total = aggregate_total.or_else(|| shard_total.map(|s| base_downloaded + s));
+        on_progress(PullProgress {
+            phase: phase.to_owned(),
+            downloaded_bytes: base_downloaded,
+            total_bytes: reported_total,
+        });
+
+        let tmp_path = dest_path.with_extension("gguf.part");
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        let mut hasher = Sha256::new();
+        let mut written: u64 = 0;
+        let mut last_emit = Instant::now();
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| NkError::Hub(format!("shard stream read: {e}")))?
+        {
+            file.write_all(&chunk).await?;
+            hasher.update(&chunk);
+            written += chunk.len() as u64;
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                on_progress(PullProgress {
+                    phase: phase.to_owned(),
+                    downloaded_bytes: base_downloaded + written,
+                    total_bytes: reported_total,
+                });
+                last_emit = Instant::now();
+            }
+        }
+        file.flush().await?;
+        drop(file);
+
+        let digest_hex = format!("{:x}", hasher.finalize());
+        tokio::fs::rename(&tmp_path, dest_path).await?;
+        Ok((digest_hex, written))
+    }
+
+    async fn fetch_hf_tree_entries(&self, repo: &str, token: Option<&str>) -> Result<Vec<HfTreeEntry>> {
         let url = format!("https://huggingface.co/api/models/{repo}/tree/main");
         let mut req = self.client.get(&url);
         if let Some(t) = token {
@@ -369,25 +575,38 @@ impl ModelHub {
                 resp.status()
             )));
         }
-        let entries: Vec<HfTreeEntry> = resp
-            .json()
+        resp.json()
             .await
-            .map_err(|e| NkError::Hub(format!("hf tree JSON: {e}")))?;
-        let mut ggufs: Vec<&HfTreeEntry> = entries
+            .map_err(|e| NkError::Hub(format!("hf tree JSON: {e}")))
+    }
+
+    async fn fetch_hf_tree_sizes(
+        &self,
+        repo: &str,
+        token: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, u64>> {
+        let entries = self.fetch_hf_tree_entries(repo, token).await?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| e.entry_type == "file")
+            .map(|e| (e.path, e.size))
+            .collect())
+    }
+
+    async fn discover_hf_gguf(
+        &self,
+        repo: &str,
+        token: Option<&str>,
+    ) -> Result<(String, std::collections::HashMap<String, u64>)> {
+        let entries = self.fetch_hf_tree_entries(repo, token).await?;
+        let sizes: std::collections::HashMap<String, u64> = entries
             .iter()
-            .filter(|e| e.entry_type == "file" && e.path.to_lowercase().ends_with(".gguf"))
+            .filter(|e| e.entry_type == "file")
+            .map(|e| (e.path.clone(), e.size))
             .collect();
-        if ggufs.is_empty() {
-            return Err(NkError::Hub(format!("no .gguf files found in HF repo {repo}")));
-        }
-        // Prefer Q4_K_M -> Q4_0 -> Q8_0 -> smallest file
-        for pref in ["q4_k_m", "q4_0", "q8_0"] {
-            if let Some(found) = ggufs.iter().find(|e| e.path.to_lowercase().contains(pref)) {
-                return Ok(found.path.clone());
-            }
-        }
-        ggufs.sort_by_key(|e| e.size);
-        Ok(ggufs[0].path.clone())
+        let chosen = select_best_hf_gguf(&entries)
+            .ok_or_else(|| NkError::Hub(format!("no .gguf files found in HF repo {repo}")))?;
+        Ok((chosen, sizes))
     }
 
     async fn download_blob<F>(
@@ -678,4 +897,201 @@ fn unix_now_string() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     format!("{}", dur.as_secs())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SplitGgufSpec {
+    remote_prefix: String,
+    file_prefix: String,
+    ext: String,
+    count: usize,
+}
+
+impl SplitGgufSpec {
+    fn remote_shard_path(&self, shard_1based: usize) -> String {
+        format!(
+            "{}-{:05}-of-{:05}{}",
+            self.remote_prefix, shard_1based, self.count, self.ext
+        )
+    }
+
+    fn local_shard_name(&self, shard_1based: usize) -> String {
+        format!(
+            "{}-{:05}-of-{:05}{}",
+            self.file_prefix, shard_1based, self.count, self.ext
+        )
+    }
+}
+
+/// Detect standard multi-shard GGUF filenames like `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`
+/// (with or without a subdirectory prefix such as `Q4_K_M/...`).
+fn parse_split_gguf(path: &str) -> Option<SplitGgufSpec> {
+    if path.len() < 20 {
+        return None;
+    }
+    let ext_start = path.len() - 5;
+    if !path[ext_start..].eq_ignore_ascii_case(".gguf") {
+        return None;
+    }
+    let ext = &path[ext_start..];
+    let stem = &path[..ext_start];
+    // Suffix must be `-DDDDD-of-DDDDD` (15 bytes).
+    if stem.len() <= 15 {
+        return None;
+    }
+    let split_part = &stem[stem.len() - 15..];
+    let bytes = split_part.as_bytes();
+    if bytes[0] != b'-' || &bytes[6..10] != b"-of-" {
+        return None;
+    }
+    let idx_str = &split_part[1..6];
+    let cnt_str = &split_part[10..15];
+    if !idx_str.bytes().all(|b| b.is_ascii_digit()) || !cnt_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: usize = idx_str.parse().ok()?;
+    let count: usize = cnt_str.parse().ok()?;
+    if count < 2 || idx < 1 || idx > count {
+        return None;
+    }
+    let remote_prefix = &stem[..stem.len() - 15];
+    if remote_prefix.is_empty() {
+        return None;
+    }
+    let file_prefix = remote_prefix.rsplit('/').next().unwrap_or(remote_prefix);
+    if file_prefix.is_empty() {
+        return None;
+    }
+    Some(SplitGgufSpec {
+        remote_prefix: remote_prefix.to_owned(),
+        file_prefix: file_prefix.to_owned(),
+        ext: ext.to_owned(),
+        count,
+    })
+}
+
+fn is_auxiliary_gguf(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    base.starts_with("mmproj")
+        || base.starts_with("mtp-")
+        || base.starts_with("imatrix")
+        || base.contains("-mmproj")
+        || base.contains("imatrix")
+}
+
+fn select_best_hf_gguf(entries: &[HfTreeEntry]) -> Option<String> {
+    let all_ggufs: Vec<&HfTreeEntry> = entries
+        .iter()
+        .filter(|e| e.entry_type == "file" && e.path.to_lowercase().ends_with(".gguf"))
+        .collect();
+    if all_ggufs.is_empty() {
+        return None;
+    }
+    let primary: Vec<&HfTreeEntry> = all_ggufs
+        .iter()
+        .copied()
+        .filter(|e| !is_auxiliary_gguf(&e.path))
+        .collect();
+    let mut ggufs = if primary.is_empty() { all_ggufs } else { primary };
+    // Sort deterministically so `-00001-of-NNNNN` always precedes shard 2/3.
+    ggufs.sort_by(|a, b| a.path.cmp(&b.path));
+
+    // Prefer Q4_K_M -> Q4_K -> Q4_0 -> Q8_0 -> smallest file
+    for pref in ["q4_k_m", "q4_k", "q4_0", "q8_0"] {
+        if let Some(found) = ggufs.iter().find(|e| e.path.to_lowercase().contains(pref)) {
+            return Some(found.path.clone());
+        }
+    }
+    ggufs.sort_by_key(|e| e.size);
+    Some(ggufs[0].path.clone())
+}
+
+fn sanitize_split_dir_name(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_split_gguf_variants() {
+        assert!(parse_split_gguf("Qwen3.5-9B-Q6_K.gguf").is_none());
+        assert!(parse_split_gguf("model-00001-of-00001.gguf").is_none());
+        assert!(parse_split_gguf("model-00004-of-00003.gguf").is_none());
+
+        let s = parse_split_gguf("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf").unwrap();
+        assert_eq!(s.count, 3);
+        assert_eq!(s.file_prefix, "Qwen4-35B-A3B-Q4_K_M");
+        assert_eq!(s.remote_shard_path(1), "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf");
+        assert_eq!(s.remote_shard_path(2), "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf");
+        assert_eq!(s.remote_shard_path(3), "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf");
+
+        // Subdirectory path + non-first shard normalizes cleanly.
+        let sub = parse_split_gguf("Q4_K_M/Model-00002-of-00002.gguf").unwrap();
+        assert_eq!(sub.count, 2);
+        assert_eq!(sub.remote_shard_path(1), "Q4_K_M/Model-00001-of-00002.gguf");
+        assert_eq!(sub.local_shard_name(1), "Model-00001-of-00002.gguf");
+    }
+
+    #[test]
+    fn select_best_hf_gguf_skips_aux_and_picks_q4_k_m_shard_1() {
+        let mk = |path: &str, size: u64| HfTreeEntry {
+            entry_type: "file".into(),
+            path: path.into(),
+            size,
+        };
+        let entries = vec![
+            mk("mmproj-Qwen4-35B-A3B-Q8_0.gguf", 585_000_000),
+            mk("mtp-Qwen4-35B-A3B-Q4_0.gguf", 1_036_000_000),
+            mk("Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf", 26_693_000_000),
+            mk("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", 10_400_000),
+            mk("Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf", 4_670_000_000),
+        ];
+        assert_eq!(
+            select_best_hf_gguf(&entries).as_deref(),
+            Some("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+        );
+    }
+
+    #[test]
+    fn remove_cleans_up_all_split_shards() {
+        let tmp = std::env::temp_dir().join(format!("nk_hub_split_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let hub = ModelHub::open(&tmp).unwrap();
+        let split_dir = tmp.join("blobs").join("splits").join("demo_split");
+        std::fs::create_dir_all(&split_dir).unwrap();
+        let s1 = split_dir.join("Demo-Q4_K_M-00001-of-00003.gguf");
+        let s2 = split_dir.join("Demo-Q4_K_M-00002-of-00003.gguf");
+        let s3 = split_dir.join("Demo-Q4_K_M-00003-of-00003.gguf");
+        std::fs::write(&s1, b"s1").unwrap();
+        std::fs::write(&s2, b"s222").unwrap();
+        std::fs::write(&s3, b"s33333").unwrap();
+
+        hub.upsert(&ModelRecord {
+            name: "hf:org/demo".into(),
+            source: "huggingface:org/demo/Demo-Q4_K_M-00001-of-00003.gguf (3 shards)".into(),
+            blob_path: s1.to_string_lossy().into_owned(),
+            sha256: "abc".into(),
+            size_bytes: 11,
+            created_at: "0".into(),
+        })
+        .unwrap();
+
+        let freed = hub.remove("hf:org/demo").unwrap();
+        assert_eq!(freed, 11);
+        assert!(!s1.exists());
+        assert!(!s2.exists());
+        assert!(!s3.exists());
+        assert!(!split_dir.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
