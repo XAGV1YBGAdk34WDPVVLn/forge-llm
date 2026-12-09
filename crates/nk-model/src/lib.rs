@@ -339,12 +339,15 @@ pub fn peek_context_info<P: AsRef<std::path::Path>>(
 ) -> Result<ContextPeekInfo> {
     let gguf = GgufFile::open(path)?;
     let cfg = ModelConfig::from_gguf(&gguf)?;
-    let free_vram = backend
-        .as_gpu()
-        .and_then(|g| g.vram_info().ok())
-        .map(|(free, _)| free);
+    // When peeking an unloaded model while *another* model is occupying VRAM, `free` is artificially
+    // tiny because the previous model will be dropped before the new one loads. Use the larger of
+    // live `free` and `total - 1.5 GiB` (typical idle VRAM) so recommendations stay accurate!
+    let effective_vram = backend.as_gpu().and_then(|g| g.vram_info().ok()).map(|(free, total)| {
+        let idle_est = total.saturating_sub(1536usize * 1024 * 1024);
+        free.max(idle_est)
+    });
     let weight_bytes: usize = gguf.tensors.values().map(|t| t.byte_len).sum();
-    let rec = cfg.recommend_context_len(free_vram, weight_bytes);
+    let rec = cfg.recommend_context_len(effective_vram, weight_bytes);
     let eff = max_ctx_override
         .unwrap_or(rec)
         .clamp(cfg.native_max_seq_len.min(512), cfg.native_max_seq_len);
