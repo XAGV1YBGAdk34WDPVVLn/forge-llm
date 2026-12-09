@@ -914,19 +914,27 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
         let state_clone = Arc::clone(&state);
         tokio::task::spawn_blocking(move || {
-            let load_evt = serde_json::json!({
-                "id": "chatcmpl-nk",
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_name,
-                "choices": [{
-                    "index": 0,
-                    "delta": {"role": "assistant", "content": ""},
-                    "finish_reason": null
-                }],
-                "nk_status": {"phase": "loading", "model": model_name}
-            });
-            let _ = tx.blocking_send(Ok(Event::default().data(load_evt.to_string())));
+            let already_loaded = state_clone
+                .loaded
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|lm| lm.name == model_name))
+                .unwrap_or(false);
+            if !already_loaded {
+                let load_evt = serde_json::json!({
+                    "id": "chatcmpl-nk",
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": ""},
+                        "finish_reason": null
+                    }],
+                    "nk_status": {"phase": "loading", "model": model_name}
+                });
+                let _ = tx.blocking_send(Ok(Event::default().data(load_evt.to_string())));
+            }
 
             let (model, cache_arc) = match get_or_load_model(&state_clone, &model_name) {
                 Ok(pair) => pair,
@@ -977,7 +985,27 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             let cancel_pf = Arc::clone(&cancel);
             let cancel_tok = Arc::clone(&cancel);
             let model_name_pf = model_name.clone();
-            let gen_res = match cache_arc.lock() {
+            let cache_lock = match cache_arc.try_lock() {
+                Ok(guard) => Ok(guard),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let q_evt = serde_json::json!({
+                        "id": "chatcmpl-nk",
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": null
+                        }],
+                        "nk_status": {"phase": "queued", "model": model_name}
+                    });
+                    let _ = tx.blocking_send(Ok(Event::default().data(q_evt.to_string())));
+                    cache_arc.lock()
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => Err(p),
+            };
+            let gen_res = match cache_lock {
                 Ok(mut cache) => model.generate_with_cache(
                     &prompt,
                     checkpoint.as_deref(),

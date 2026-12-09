@@ -372,6 +372,10 @@ def stream_chat_completion(
                                 if statusbar is not None:
                                     statusbar.update_task("llm", f"loading {model.split('/')[-1][:18]}")
                                 inline_msg = f"{C_DIM}⏳ Loading {model}...{ta}{C_RESET}"
+                            elif phase == "queued":
+                                if statusbar is not None:
+                                    statusbar.update_task("llm", "queued (GPU busy)")
+                                inline_msg = f"{C_DIM}⏳ Waiting for GPU (another session active)...{ta}{C_RESET}"
                             elif phase == "prefill":
                                 done = st.get("done", 0)
                                 total = st.get("total", 0)

@@ -655,7 +655,7 @@
     $('refreshEngineBtn').onclick = refreshEngine;
     $('applyCtxBtn').onclick = async () => {
       const v = $('ctxSelect').value;
-      const body = v === 'auto' ? {max_ctx: 'auto'} : {max_ctx: parseInt(v, 10)};
+      const body = v === 'auto' ? {max_ctx: null} : {max_ctx: parseInt(v, 10)};
       $('ctxStatus').textContent = 'Applying...';
       try {
         const res = await fetch('/api/config/ctx', {
