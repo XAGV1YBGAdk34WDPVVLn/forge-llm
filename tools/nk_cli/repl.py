@@ -592,7 +592,20 @@ def run_repl(
                         set_ctx_setting(parsed_c)
                         ok_s, new_info = set_server_ctx(parsed_c, active_model)
                         if not ok_s:
-                            print(f"{C_RED}Failed to update server context: {new_info.get('error', 'unknown')}{C_RESET}")
+                            err_msg = str(new_info.get("error", "unknown"))
+                            if parsed_c is not None:
+                                ctx.sync_context_window(parsed_c)
+                            if "404" in err_msg:
+                                print(
+                                    f"{C_YELLOW}Saved context setting ({'auto' if parsed_c is None else format_ctx_short(parsed_c)}) to ~/.nk/config.json,{C_RESET} "
+                                    f"but the running server on {SERVER_URL} is an older build without `/api/config/ctx`.\n"
+                                    f"{C_DIM}Rebuild & restart the server to resize GPU KV cache: "
+                                    f"`docker compose run --rm nk-dev cargo build --release --bin nk && docker restart nulkast-llm-ui`{C_RESET}"
+                                )
+                            else:
+                                print(
+                                    f"{C_YELLOW}Saved to ~/.nk/config.json, but server update failed:{C_RESET} {err_msg}"
+                                )
                         else:
                             ctx_info = new_info
                             new_seq = int(new_info.get("active_max_seq") or (parsed_c or ctx.context_window))
