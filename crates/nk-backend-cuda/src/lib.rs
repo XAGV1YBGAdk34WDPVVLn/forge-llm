@@ -1178,13 +1178,27 @@ impl CudaBackend {
         CudaState::check(unsafe { (api.cu_ctx_create)(&mut ctx, 0, dev) }, "cuCtxCreate")?;
         BOUND_CUDA_CTX.with(|c| c.set(ctx as usize));
 
-        let ptx_c = CString::new(PTX_SOURCE).map_err(|e| NkError::Backend(e.to_string()))?;
         let mut module: *mut c_void = ptr::null_mut();
+        let ptx_c = CString::new(PTX_SOURCE).map_err(|e| NkError::Backend(e.to_string()))?;
         // SAFETY: `ptx_c` is valid NUL-terminated PTX source; context is active on this thread.
-        if let Err(e) = CudaState::check(
-            unsafe { (api.cu_module_load_data)(&mut module, ptx_c.as_ptr() as *const c_void) },
-            "cuModuleLoadData",
-        ) {
+        let mut load_rc = unsafe { (api.cu_module_load_data)(&mut module, ptx_c.as_ptr() as *const c_void) };
+        if load_rc == 222 {
+            // CUDA_ERROR_UNSUPPORTED_PTX_VERSION (older corporate drivers): retry with lower PTX ISA headers
+            // since nk_kernels.cu only emits Ampere sm_80 instructions compatible with PTX 7.8+.
+            for ver in ["8.5", "8.4", "8.2", "8.0", "7.8"] {
+                let patched = PTX_SOURCE.replacen(".version 8.7", &format!(".version {ver}"), 1);
+                if let Ok(pc) = CString::new(patched) {
+                    // SAFETY: `pc` is valid NUL-terminated PTX source; context is active on this thread.
+                    load_rc = unsafe { (api.cu_module_load_data)(&mut module, pc.as_ptr() as *const c_void) };
+                    if load_rc == 0 {
+                        eprintln!("[nk-cuda] loaded PTX via compatibility fallback (.version {ver})");
+                        break;
+                    }
+                }
+            }
+        }
+        if let Err(e) = CudaState::check(load_rc, "cuModuleLoadData") {
+            eprintln!("[nk-cuda] WARNING: {e} on {gpu_name} — falling back to CPU backend");
             // SAFETY: Clean up created context on module load failure.
             let _ = unsafe { (api.cu_ctx_destroy)(ctx) };
             BOUND_CUDA_CTX.with(|c| c.set(0));

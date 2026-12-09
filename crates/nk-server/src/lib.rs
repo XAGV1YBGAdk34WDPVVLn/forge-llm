@@ -524,14 +524,33 @@ async fn hardware_advisor(State(state): State<Arc<AppState>>) -> impl IntoRespon
                 serde_json::json!({"role": "Fastest Daily Driver (7B)", "pull": "ollama:qwen2.5-coder:7b", "size_gb": 4.4, "tier": "Tier-0 VRAM (100%)"}),
             ],
         )
+    } else if vram_total_mb >= 10_500 {
+        (
+            "Workstation GPU (12GB VRAM + NkStream Hadamard-Q8_0)",
+            16_384usize,
+            vec![
+                serde_json::json!({"role": "Best 2026 All-Rounder (9B Q6_K)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q6_K.gguf", "size_gb": 7.0, "tier": "Tier-0 VRAM (100%)"}),
+                serde_json::json!({"role": "Best Pure Coder (14B Q4)", "pull": "ollama:qwen2.5-coder:14b", "size_gb": 8.4, "tier": "Tier-0 VRAM (100%)"}),
+                serde_json::json!({"role": "Fastest Daily Driver (9B Q4)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q4_K_M.gguf", "size_gb": 5.3, "tier": "Tier-0 VRAM (100%)"}),
+            ],
+        )
     } else if vram_total_mb >= 7_000 {
         (
-            "Mid-Range GPU (8–12GB VRAM + NkStream)",
+            "Mid-Range GPU (8GB VRAM + NkStream)",
             16_384usize,
             vec![
                 serde_json::json!({"role": "Best 2026 All-Rounder (9B Q4)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q4_K_M.gguf", "size_gb": 5.3, "tier": "Tier-0 VRAM"}),
                 serde_json::json!({"role": "Best Pure Coder (7B)", "pull": "ollama:qwen2.5-coder:7b", "size_gb": 4.4, "tier": "Tier-0 VRAM"}),
                 serde_json::json!({"role": "Fast Compact Coder (4B)", "pull": "hf:codestrate/Qwen3.5-4B-Opus-Distill-QuickThink-GGUF", "size_gb": 2.6, "tier": "Tier-0 VRAM"}),
+            ],
+        )
+    } else if vram_total_mb >= 3_800 {
+        (
+            "Compact GPU (4–6GB VRAM + NkStream)",
+            8_192usize,
+            vec![
+                serde_json::json!({"role": "Best Compact Coder (4B)", "pull": "hf:codestrate/Qwen3.5-4B-Opus-Distill-QuickThink-GGUF", "size_gb": 2.6, "tier": "Tier-0 VRAM"}),
+                serde_json::json!({"role": "Fast Pure Coder (3B)", "pull": "ollama:qwen2.5-coder:3b", "size_gb": 1.9, "tier": "Tier-0 VRAM"}),
             ],
         )
     } else {

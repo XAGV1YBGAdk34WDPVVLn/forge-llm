@@ -7,7 +7,7 @@
 //
 
 .version 8.7
-.target sm_89
+.target sm_80
 .address_size 64
 
 	// .globl	matvec_f32
