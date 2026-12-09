@@ -168,6 +168,69 @@ def fetch_server_context_window() -> int | None:
     return None
 
 
+class ThinkStreamFilter:
+    """Streaming filter that suppresses `<think>...</think>` / `[THINK]...[/THINK]` in compact mode."""
+
+    _OPEN_TAGS = ("<think>", "[THINK]")
+    _CLOSE_TAGS = ("</think>", "[/THINK]")
+    _MAX_TAG_LEN = 8
+
+    def __init__(self) -> None:
+        self.in_think = False
+        self.think_tokens = 0
+        self._buf = ""
+
+    def feed(self, piece: str) -> str:
+        """Consume a streamed chunk and return only visible (non-thinking) text."""
+        self._buf += piece
+        out: list[str] = []
+        while self._buf:
+            if not self.in_think:
+                idx, tag = self._find_first(self._buf, self._OPEN_TAGS)
+                if idx != -1:
+                    if idx > 0:
+                        out.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len(tag):]
+                    self.in_think = True
+                    continue
+                # Hold back at most (_MAX_TAG_LEN - 1) trailing chars in case a tag splits across chunks.
+                safe = len(self._buf) - (self._MAX_TAG_LEN - 1)
+                if safe > 0:
+                    out.append(self._buf[:safe])
+                    self._buf = self._buf[safe:]
+                break
+            else:
+                self.think_tokens += 1
+                idx, tag = self._find_first(self._buf, self._CLOSE_TAGS)
+                if idx != -1:
+                    self._buf = self._buf[idx + len(tag):].lstrip("\r\n")
+                    self.in_think = False
+                    continue
+                if len(self._buf) > self._MAX_TAG_LEN:
+                    self._buf = self._buf[-(self._MAX_TAG_LEN - 1):]
+                break
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self.in_think:
+            self._buf = ""
+            return ""
+        rem = self._buf
+        self._buf = ""
+        return rem
+
+    @staticmethod
+    def _find_first(text: str, tags: tuple[str, ...]) -> tuple[int, str]:
+        best_i = -1
+        best_t = ""
+        for t in tags:
+            i = text.find(t)
+            if i != -1 and (best_i == -1 or i < best_i):
+                best_i = i
+                best_t = t
+        return best_i, best_t
+
+
 def stream_chat_completion(
     model: str,
     messages: list[dict],
@@ -177,6 +240,7 @@ def stream_chat_completion(
     quiet: bool = False,
     typeahead: TypeaheadQueue | None = None,
     statusbar=None,
+    verbose: bool = True,
 ) -> tuple[str, list[dict], dict, dict]:
     """Stream an OpenAI-compatible chat completion from :8205 with Esc/Ctrl-C cancellation."""
     payload: dict = {
@@ -202,6 +266,8 @@ def stream_chat_completion(
     usage: dict = {}
     finish_reason: str | None = None
     in_think = False
+    think_filter = ThinkStreamFilter() if not verbose else None
+    printed_any = False
     status_shown = False
 
     if not quiet:
@@ -294,19 +360,42 @@ def stream_chat_completion(
                     if piece:
                         full_text += piece
                         if not quiet:
-                            if status_shown:
-                                sys.stdout.write("\r" + " " * 72 + "\r")
-                                status_shown = False
-                                if statusbar is not None:
-                                    statusbar.update_task("llm", f"streaming {model.split('/')[-1][:18]}")
-                            if "<think>" in piece or "[THINK]" in piece:
-                                in_think = True
-                                sys.stdout.write(f"{C_DIM}")
-                            sys.stdout.write(piece)
-                            if "</think>" in piece or "[/THINK]" in piece:
-                                in_think = False
-                                sys.stdout.write(f"{C_RESET}\n")
-                            sys.stdout.flush()
+                            if think_filter is not None:
+                                visible = think_filter.feed(piece)
+                                if think_filter.in_think and not visible:
+                                    if statusbar is not None:
+                                        statusbar.update_task("llm", f"thinking ({think_filter.think_tokens} tok)")
+                                    else:
+                                        ta = typeahead.status_suffix() if typeahead else ""
+                                        sys.stdout.write(
+                                            f"\r{C_DIM}⏳ Thinking ({think_filter.think_tokens} tok)...{ta}{' ' * 12}{C_RESET}"
+                                        )
+                                        sys.stdout.flush()
+                                        status_shown = True
+                                elif visible:
+                                    if status_shown:
+                                        sys.stdout.write("\r" + " " * 72 + "\r")
+                                        status_shown = False
+                                    if statusbar is not None:
+                                        statusbar.update_task("llm", f"streaming {model.split('/')[-1][:18]}")
+                                    sys.stdout.write(visible)
+                                    sys.stdout.flush()
+                                    printed_any = True
+                            else:
+                                if status_shown:
+                                    sys.stdout.write("\r" + " " * 72 + "\r")
+                                    status_shown = False
+                                    if statusbar is not None:
+                                        statusbar.update_task("llm", f"streaming {model.split('/')[-1][:18]}")
+                                if "<think>" in piece or "[THINK]" in piece:
+                                    in_think = True
+                                    sys.stdout.write(f"{C_DIM}")
+                                sys.stdout.write(piece)
+                                printed_any = True
+                                if "</think>" in piece or "[/THINK]" in piece:
+                                    in_think = False
+                                    sys.stdout.write(f"{C_RESET}\n")
+                                sys.stdout.flush()
             if esc_mon.cancelled.is_set():
                 raise TurnCancelled("Cancelled via Esc")
     except (KeyboardInterrupt, TurnCancelled) as exc:
@@ -332,11 +421,21 @@ def stream_chat_completion(
             statusbar.finish_task("llm")
 
     if not quiet:
+        if think_filter is not None:
+            rem = think_filter.flush()
+            if rem:
+                if status_shown:
+                    sys.stdout.write("\r" + " " * 72 + "\r")
+                    status_shown = False
+                sys.stdout.write(rem)
+                sys.stdout.flush()
+                printed_any = True
         if status_shown:
             sys.stdout.write("\r" + " " * 72 + "\r")
         if in_think:
             sys.stdout.write(C_RESET)
-        print()
+        if printed_any or not tool_calls:
+            print()
         if finish_reason == "length" and not tool_calls:
             print(
                 f"{C_YELLOW}[truncated: hit max_tokens={max_tokens} — run /tokens {max_tokens * 2} or say 'continue']{C_RESET}"

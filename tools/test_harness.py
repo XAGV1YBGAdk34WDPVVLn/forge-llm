@@ -562,6 +562,25 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert len(row_map) == 5 and len(set(row_map.values())) == 5, f"DECSTBM collapsed lines: {row_map}"
         assert all(1 <= r <= 20 for r in row_map.values()), f"Output leaked into 4-row dock (rows 21..24): {row_map}"
 
+        # Compact vs Verbose mode: ThinkStreamFilter, config persistence, flags, and 1-line tool summary
+        from nk_cli.client import ThinkStreamFilter
+        from nk_cli.config import get_verbose, set_verbose
+        from nk_cli.repl import _format_compact_tool
+
+        tf = ThinkStreamFilter()
+        chunks = ["<thi", "nk>secret plan\nstep 2</th", "ink>\nFinal answer!"]
+        visible = "".join(tf.feed(c) for c in chunks) + tf.flush()
+        assert visible == "Final answer!" and tf.think_tokens >= 1, f"Bad ThinkStreamFilter: {visible!r}"
+        set_verbose(True, config_path=cfg_file)
+        assert get_verbose(config_path=cfg_file) is True
+        set_verbose(False, config_path=cfg_file)
+        assert get_verbose(config_path=cfg_file) is False
+        assert parse_repl_options(["-v"])["verbose"] is True
+        assert parse_repl_options(["--compact"])["verbose"] is False
+        c_ok = _format_compact_tool("edit_file", {"path": "src/app.py"}, "Edited src/app.py successfully.")
+        c_err = _format_compact_tool("run_command", {"command": "pytest"}, "Exit code: 1\nFAILED")
+        assert "edit_file(src/app.py)" in c_ok and "Exit code: 1" in c_err
+
     # CLI direct commands
     for cmd in [["nk", "status"], ["nk", "diag"], ["nk", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)

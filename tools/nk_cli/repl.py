@@ -36,9 +36,11 @@ from .config import (
     SERVER_URL,
     format_vram_badge,
     get_default_model,
+    get_verbose,
     pick_default_model,
     resolve_model_choice,
     set_default_model,
+    set_verbose,
     short_model_label,
 )
 from .diagnostics import (
@@ -77,12 +79,13 @@ def print_help() -> None:
   {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} | {C_CYAN}/steps <N>{C_RESET} Tune max_tokens (4096), temp (0.6), tool steps (30)
   {C_CYAN}/opencode{C_RESET}             Print `opencode.json` config to connect OpenCode to NulKast-LLM
   {C_CYAN}/yes{C_RESET} | {C_CYAN}/yolo{C_RESET}          Toggle auto-approve for all shell/web tool calls (CLI: `nk -y`)
+  {C_CYAN}/verbose [on|off]{C_RESET}     Toggle verbose reasoning/diffs vs. compact activity + summary (CLI: `nk -v`)
   {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit (Esc / Ctrl-C stops current turn)
   {C_DIM}Multi-line input: end a line with `\\` to continue, or wrap blocks in `\"\"\"` ... `\"\"\"`.{C_RESET}""")
 
 
 def parse_repl_options(argv: list[str]) -> dict | None:
-    """Parse REPL startup flags (`-y`/`--yes`/`--yolo`, `-m`/`--model`, `-c`/`--continue`, `-r`/`--resume [id|#]`).
+    """Parse REPL startup flags (`-y`/`--yes`/`--yolo`, `-v`/`--verbose`/`--compact`, `-m`/`--model`, `-c`/`--continue`, `-r`/`--resume`).
 
     Returns a dict of REPL options, or `None` if `argv` is a non-REPL subcommand (e.g. `diag`, `doctor`).
     """
@@ -90,11 +93,18 @@ def parse_repl_options(argv: list[str]) -> dict | None:
     initial_model: str | None = None
     continue_last = False
     resume_target: str | None = None
+    verbose_override: bool | None = None
     i = 0
     while i < len(argv):
         a = argv[i]
         if a in ("-y", "--yes", "--yolo", "--always-yes"):
             auto_yes = True
+            i += 1
+        elif a in ("-v", "--verbose"):
+            verbose_override = True
+            i += 1
+        elif a in ("--compact", "--quiet"):
+            verbose_override = False
             i += 1
         elif a in ("-c", "--continue"):
             continue_last = True
@@ -122,6 +132,7 @@ def parse_repl_options(argv: list[str]) -> dict | None:
         "initial_model": initial_model,
         "continue_last": continue_last,
         "resume_target": resume_target,
+        "verbose": verbose_override,
     }
 
 
@@ -264,11 +275,39 @@ def _handle_agent_cmd(
         pass
 
 
+def _format_compact_tool(tname: str, targs: dict, result: str) -> str:
+    """Crisp 1-line tool activity summary for non-verbose (compact) mode."""
+    target = (
+        targs.get("path")
+        or targs.get("command")
+        or targs.get("pattern")
+        or targs.get("url")
+        or targs.get("query")
+        or targs.get("name")
+        or targs.get("role")
+        or ""
+    )
+    target_s = str(target).strip().splitlines()[0][:64] if target else ""
+    arg_s = f"({target_s})" if target_s else ""
+    first = result.splitlines()[0].strip() if result else ""
+    failed = first.startswith(("Error:", "Tool error", "Denied")) or (
+        first.startswith("Exit code:") and not first.startswith("Exit code: 0")
+    )
+    icon = f"{C_RED}✗{C_RESET}" if failed else f"{C_GREEN}✓{C_RESET}"
+    note = ""
+    if tname == "run_command" and first.startswith("Exit code:"):
+        note = f" {C_DIM}[{first}]{C_RESET}"
+    elif failed:
+        note = f" {C_RED}{first[:80]}{C_RESET}"
+    return f"  {icon} {C_DIM}{tname}{arg_s}{C_RESET}{note}"
+
+
 def run_repl(
     auto_yes: bool = False,
     initial_model: str | None = None,
     continue_last: bool = False,
     resume_target: str | None = None,
+    verbose: bool | None = None,
 ) -> int:
     try:
         if HISTORY_FILE.exists():
@@ -310,6 +349,7 @@ def run_repl(
         resolve_model_choice(initial_model, models) if initial_model else None
     ) or pick_default_model(models, saved_default=saved_default)
     mode = "code"
+    verbose_mode: bool = get_verbose() if verbose is None else verbose
     max_tokens = 4096
     max_code_steps = 30
     temperature = 0.6
@@ -345,6 +385,7 @@ def run_repl(
         context_manager=ctx,
         skill_loader=skills.load,
         subagent_runner=_run_subagent_tool,
+        verbose=verbose_mode,
     )
 
     n_skills = len(skills.list_skills())
@@ -365,7 +406,8 @@ def run_repl(
     badge = format_vram_badge(active_meta)
     badge_s = f" {badge}" if badge else ""
     auto_s = f" | {C_YELLOW}AUTO-YES (-y){C_RESET}" if auto_yes else ""
-    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Mode: {C_GREEN}{mode}{C_RESET}{auto_s} | {C_DIM}Esc/Ctrl-C stops turn · /help{C_RESET}")
+    verb_s = "verbose" if verbose_mode else "compact"
+    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Mode: {C_GREEN}{mode}{C_RESET} ({verb_s}){auto_s} | {C_DIM}Esc/Ctrl-C stops · /verbose · /help{C_RESET}")
 
     def make_system_prompt() -> str:
         base = custom_system or (
@@ -640,6 +682,18 @@ def run_repl(
                 tools_exec.auto_approve_web = new_val
                 state_s = f"{C_YELLOW}ON (auto-approving all shell & web calls){C_RESET}" if new_val else f"{C_GREEN}OFF (asking before shell & web calls){C_RESET}"
                 print(f"Auto-approve: {state_s}")
+            elif cmd in ("/verbose", "/v"):
+                low = arg.lower()
+                if low in ("on", "true", "1"):
+                    verbose_mode = True
+                elif low in ("off", "false", "0", "compact"):
+                    verbose_mode = False
+                else:
+                    verbose_mode = not verbose_mode
+                tools_exec.verbose = verbose_mode
+                set_verbose(verbose_mode)
+                desc = "ON (full reasoning, diffs & tool output)" if verbose_mode else "OFF (compact tool activity + final summary)"
+                print(f"Verbose output: {C_CYAN}{desc}{C_RESET} {C_DIM}(saved){C_RESET}")
             elif cmd in ("/web", "/serve"):
                 start_web_server()
             elif cmd == "/stop":
@@ -701,7 +755,7 @@ def run_repl(
                 tools_param = AGENT_TOOLS if mode == "code" else None
                 text, tool_calls, perf, usage = stream_chat_completion(
                     active_model, req_messages, tools_param, max_tokens, temperature,
-                    typeahead=typeahead, statusbar=statusbar,
+                    typeahead=typeahead, statusbar=statusbar, verbose=verbose_mode,
                 )
                 if usage.get("total_tokens"):
                     ctx.last_prompt_tokens = int(usage["total_tokens"])
@@ -726,7 +780,8 @@ def run_repl(
                         targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                     except json.JSONDecodeError:
                         targs = {}
-                    print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
+                    if verbose_mode:
+                        print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
                     tpath = targs.get("path") if isinstance(targs, dict) else None
                     if tname in ("edit_file", "write_file", "create_document") and tpath:
                         seen_reads = {r for r in seen_reads if r[0] != str(tpath)}
@@ -739,14 +794,21 @@ def run_repl(
                             )
                         else:
                             seen_reads.add(rk)
-                            result = tools_exec.execute(tname, targs)
+                            statusbar.start_task("tool", f"read:{tpath}")
+                            try:
+                                result = tools_exec.execute(tname, targs)
+                            finally:
+                                statusbar.finish_task("tool")
                     else:
                         statusbar.start_task("tool", f"tool:{tname}")
                         try:
                             result = tools_exec.execute(tname, targs)
                         finally:
                             statusbar.finish_task("tool")
-                    print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
+                    if verbose_mode:
+                        print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
+                    else:
+                        print(_format_compact_tool(tname, targs if isinstance(targs, dict) else {}, result))
                     ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)
         except TurnCancelled:
             typeahead.clear_all()
@@ -774,6 +836,7 @@ def main() -> int:
             initial_model=opts["initial_model"],
             continue_last=bool(opts["continue_last"]),
             resume_target=opts["resume_target"],
+            verbose=opts["verbose"],
         )
     cmd = sys.argv[1]
     if cmd == "serve":

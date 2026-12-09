@@ -65,6 +65,15 @@ def set_default_model(model_name: str, config_path: Path | None = None) -> None:
         save_config({"default_model": model_name.strip()}, config_path)
 
 
+def get_verbose(config_path: Path | None = None) -> bool:
+    val = load_config(config_path).get("verbose")
+    return bool(val) if isinstance(val, bool) else False
+
+
+def set_verbose(enabled: bool, config_path: Path | None = None) -> None:
+    save_config({"verbose": bool(enabled)}, config_path)
+
+
 def format_vram_badge(model_info: dict) -> str:
     fit = model_info.get("vram_fit", "")
     if fit == "full_gpu":

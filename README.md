@@ -96,6 +96,10 @@ nk -r 1
 nk -y
 nk -y -c
 
+# Launch REPL with verbose reasoning/diffs (`-v` / `--verbose`) or compact summary mode (`--compact`)
+nk -v
+nk --compact
+
 # Launch REPL directly with a specific installed model (by name or list index)
 nk -m <#|model_name>
 nk -y -m 1
@@ -149,6 +153,7 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 | `/tokens <N>`, `/temp <T>`, `/steps <N>` | Tune `max_tokens` (default `4096`), `temperature` (default `0.6`), and max tool steps (default `30`) |
 | `/system <prompt \| clear>` | Set a custom system prompt or reset to default (`clear`/`off`/`none`) |
 | `/yes`, `/yolo` | Toggle auto-approve for all shell & web tool calls mid-session (CLI flag: `nk -y`) |
+| `/verbose [on\|off]` | Toggle verbose reasoning/diffs/tool output vs. compact 1-line tool activity + final summary (saved in `~/.nk/config.json`; CLI: `nk -v` / `--compact`) |
 | `/doctor [model\|#]` | Full diagnostics, under-load GPU power/clock telemetry, benchmark, and bottleneck report |
 | `/diag`, `/recommend`, `/bench [N]` | Live server diagnostics, hardware-sized model recommendations, or speed benchmark |
 | `/opencode` | Print ready-to-paste `opencode.json` config for OpenCode |

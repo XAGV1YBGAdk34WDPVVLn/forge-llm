@@ -344,6 +344,7 @@ class WorkspaceTools:
         context_manager=None,
         skill_loader=None,
         subagent_runner=None,
+        verbose: bool = True,
     ) -> None:
         self.workspace = workspace.resolve()
         self.auto_approve_shell = auto_approve_shell
@@ -351,6 +352,7 @@ class WorkspaceTools:
         self.context_manager = context_manager
         self.skill_loader = skill_loader
         self.subagent_runner = subagent_runner
+        self.verbose = verbose
         self.undo_stack: list[tuple[Path, str | None]] = []
         self.files_touched: list[str] = []
 
@@ -431,7 +433,8 @@ class WorkspaceTools:
                 self._track_file(args["path"])
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(new, encoding="utf-8")
-                show_colored_diff(args["path"], old or "", new)
+                if self.verbose:
+                    show_colored_diff(args["path"], old or "", new)
                 return f"Wrote {len(new)} bytes to {args['path']}."
 
             if name == "edit_file":
@@ -474,7 +477,8 @@ class WorkspaceTools:
                 self.undo_stack.append((p, old))
                 self._track_file(args["path"])
                 p.write_text(new, encoding="utf-8")
-                show_colored_diff(args["path"], old, new)
+                if self.verbose:
+                    show_colored_diff(args["path"], old, new)
                 return f"Edited {args['path']} successfully ({count if replace_all else 1} replacement(s))."
 
             if name == "grep_search":
