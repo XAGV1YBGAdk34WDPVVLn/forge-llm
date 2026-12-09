@@ -343,6 +343,15 @@ def test_layer4_cli_and_workspace_tools() -> str:
         assert "## 2b. Latest Findings / Plan" in (cm_page.compaction_summary or "")
         assert "Dead code bug in scanner.py:185" in (cm_page.compaction_summary or "")
 
+        # REPL flag parsing (`-y` / `--yes` / `--yolo` / `--always-yes`, `-m`, and subcommand pass-through)
+        import forge_shell
+        assert forge_shell.parse_repl_flags(["-y"]) == (True, True, None)
+        assert forge_shell.parse_repl_flags(["--yes"]) == (True, True, None)
+        assert forge_shell.parse_repl_flags(["--yolo"]) == (True, True, None)
+        assert forge_shell.parse_repl_flags(["--always-yes", "-m", "qwen4"]) == (True, True, "qwen4")
+        assert forge_shell.parse_repl_flags(["diag"]) == (False, False, None)
+        assert forge_shell.parse_repl_flags(["bench", "qwen4"]) == (False, False, None)
+
     # CLI direct commands
     for cmd in [["forge", "status"], ["forge", "diag"], ["forge", "opencode-config"]]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)

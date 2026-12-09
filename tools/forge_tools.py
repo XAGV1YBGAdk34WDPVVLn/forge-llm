@@ -543,9 +543,30 @@ class WorkspaceTools:
                 if re.search(r"\bjq\b", cmd) and shutil.which("jq") is None:
                     # Transparent Python fallback when host `jq` is not installed!
                     env["PATH"] = _build_jq_shim_dir() + os.pathsep + env.get("PATH", "")
-                res = subprocess.run(cmd, shell=True, cwd=self.workspace, env=env, capture_output=True, text=True, timeout=60)
-                out = (res.stdout + ("\nSTDERR:\n" + res.stderr if res.stderr else "")).strip()
-                return f"Exit code: {res.returncode}\n{out[:4000]}"
+                proc = subprocess.Popen(
+                    cmd,
+                    shell=True,
+                    cwd=self.workspace,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    stdout, stderr = proc.communicate(timeout=60)
+                except KeyboardInterrupt:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    return "Error: command timed out after 60s."
+                out = (stdout + ("\nSTDERR:\n" + stderr if stderr else "")).strip()
+                return f"Exit code: {proc.returncode}\n{out[:4000]}"
 
             if name == "search_history":
                 if self.context_manager is None:

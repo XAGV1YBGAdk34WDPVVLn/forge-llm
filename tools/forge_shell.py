@@ -12,13 +12,20 @@ from __future__ import annotations
 import json
 import os
 import readline
+import select
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+try:
+    import termios
+except ImportError:
+    termios = None  # type: ignore[assignment]
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -195,6 +202,86 @@ def print_opencode_config(active_model: str | None = None) -> None:
     print(f"\n{C_DIM}Also works with Aider (`--openai-api-base http://localhost:8205/v1`), Cline, Continue, and Cursor.{C_RESET}")
 
 
+class TurnCancelled(Exception):
+    """Raised when the user presses Esc or Ctrl-C to stop the current turn."""
+
+
+class _EscCancelMonitor:
+    """Watches TTY stdin for bare `Esc` presses during streaming/prefill without breaking Ctrl-C."""
+
+    def __init__(self, on_cancel=None) -> None:
+        self.cancelled = threading.Event()
+        self._stop = threading.Event()
+        self._on_cancel = on_cancel
+        self._orig_attrs = None
+        self._fd: int | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> "_EscCancelMonitor":
+        if termios is None or not sys.stdin.isatty():
+            return self
+        try:
+            self._fd = sys.stdin.fileno()
+            self._orig_attrs = termios.tcgetattr(self._fd)
+            new_attrs = termios.tcgetattr(self._fd)
+            # Disable canonical line buffering and echo, but KEEP ISIG so Ctrl-C still raises KeyboardInterrupt!
+            new_attrs[3] &= ~(termios.ICANON | termios.ECHO)
+            new_attrs[6][termios.VMIN] = 0
+            new_attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(self._fd, termios.TCSADRAIN, new_attrs)
+            self._thread = threading.Thread(target=self._watch, daemon=True)
+            self._thread.start()
+        except Exception:
+            self._orig_attrs = None
+            self._fd = None
+        return self
+
+    def _watch(self) -> None:
+        fd = self._fd
+        if fd is None:
+            return
+        while not self._stop.is_set():
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.05)
+            except Exception:
+                break
+            if not ready:
+                continue
+            try:
+                ch = os.read(fd, 1)
+            except OSError:
+                break
+            if ch == b"\x1b":
+                # Distinguish bare Esc from ANSI escape sequences (e.g. arrow keys send \x1b[A).
+                try:
+                    more, _, _ = select.select([fd], [], [], 0.025)
+                except Exception:
+                    more = []
+                if more:
+                    try:
+                        os.read(fd, 16)
+                    except OSError:
+                        pass
+                    continue
+                self.cancelled.set()
+                if self._on_cancel is not None:
+                    try:
+                        self._on_cancel()
+                    except Exception:
+                        pass
+                break
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.2)
+        if self._fd is not None and self._orig_attrs is not None and termios is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._orig_attrs)
+            except Exception:
+                pass
+
+
 def stream_chat_completion(
     model: str,
     messages: list[dict],
@@ -226,76 +313,114 @@ def stream_chat_completion(
     finish_reason: str | None = None
     in_think = False
 
-    sys.stdout.write(f"{C_DIM}⏳ Sending request to {model}...{C_RESET}")
+    sys.stdout.write(f"{C_DIM}⏳ Sending request to {model}... (Esc / Ctrl-C to stop){C_RESET}")
     sys.stdout.flush()
     status_shown = True
+    resp_holder: list = []
 
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
+    def _abort_stream() -> None:
+        if resp_holder:
+            r = resp_holder[0]
             try:
-                obj = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-            if "forge_status" in obj:
-                st = obj["forge_status"]
-                phase = st.get("phase", "")
-                if phase == "loading":
-                    sys.stdout.write(f"\r{C_DIM}⏳ Loading {model}...{' ' * 24}{C_RESET}")
-                elif phase == "prefill":
-                    done = st.get("done", 0)
-                    total = st.get("total", 0)
-                    tps = st.get("tok_s", 0.0)
-                    eta = ((total - done) / tps) if tps > 0.1 else 0.0
-                    eta_s = f" (~{eta:.0f}s left)" if eta >= 1.0 else ""
-                    sys.stdout.write(
-                        f"\r{C_DIM}⏳ Prefilling prompt: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{' ' * 12}{C_RESET}"
-                    )
-                elif phase == "tool_call":
-                    tc_toks = st.get("tokens", 0)
-                    sys.stdout.write(
-                        f"\r{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{' ' * 20}{C_RESET}"
-                    )
-                sys.stdout.flush()
-                status_shown = True
-                continue
-            if "error" in obj:
-                if status_shown:
-                    sys.stdout.write("\r" + " " * 72 + "\r")
-                    status_shown = False
-                print(f"{C_RED}Server error: {obj['error']}{C_RESET}")
-                break
-            if "forge_perf" in obj:
-                perf = obj["forge_perf"]
-            if "usage" in obj:
-                usage = obj["usage"]
-            choices = obj.get("choices") or []
-            if not choices:
-                continue
-            if choices[0].get("finish_reason"):
-                finish_reason = choices[0]["finish_reason"]
-            delta = choices[0].get("delta") or {}
-            if delta.get("tool_calls"):
-                tool_calls.extend(delta["tool_calls"])
-            piece = delta.get("content") or ""
-            if piece:
-                if status_shown:
-                    sys.stdout.write("\r" + " " * 72 + "\r")
-                    status_shown = False
-                full_text += piece
-                if "<think>" in piece or "[THINK]" in piece:
-                    in_think = True
-                    sys.stdout.write(f"{C_DIM}")
-                sys.stdout.write(piece)
-                if "</think>" in piece or "[/THINK]" in piece:
-                    in_think = False
-                    sys.stdout.write(f"{C_RESET}\n")
-                sys.stdout.flush()
+                if getattr(r, "fp", None) is not None and getattr(r.fp, "raw", None) is not None:
+                    sock = getattr(r.fp.raw, "_sock", None)
+                    if sock is not None:
+                        sock.shutdown(2)
+            except Exception:
+                pass
+
+    esc_mon = _EscCancelMonitor(on_cancel=_abort_stream)
+    try:
+        with esc_mon:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                resp_holder.append(resp)
+                for raw_line in resp:
+                    if esc_mon.cancelled.is_set():
+                        raise TurnCancelled("Cancelled via Esc")
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if "forge_status" in obj:
+                        st = obj["forge_status"]
+                        phase = st.get("phase", "")
+                        if phase == "loading":
+                            sys.stdout.write(f"\r{C_DIM}⏳ Loading {model}...{' ' * 24}{C_RESET}")
+                        elif phase == "prefill":
+                            done = st.get("done", 0)
+                            total = st.get("total", 0)
+                            tps = st.get("tok_s", 0.0)
+                            eta = ((total - done) / tps) if tps > 0.1 else 0.0
+                            eta_s = f" (~{eta:.0f}s left)" if eta >= 1.0 else ""
+                            sys.stdout.write(
+                                f"\r{C_DIM}⏳ Prefilling prompt: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{' ' * 12}{C_RESET}"
+                            )
+                        elif phase == "tool_call":
+                            tc_toks = st.get("tokens", 0)
+                            sys.stdout.write(
+                                f"\r{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{' ' * 20}{C_RESET}"
+                            )
+                        sys.stdout.flush()
+                        status_shown = True
+                        continue
+                    if "error" in obj:
+                        if status_shown:
+                            sys.stdout.write("\r" + " " * 72 + "\r")
+                            status_shown = False
+                        print(f"{C_RED}Server error: {obj['error']}{C_RESET}")
+                        break
+                    if "forge_perf" in obj:
+                        perf = obj["forge_perf"]
+                    if "usage" in obj:
+                        usage = obj["usage"]
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    if choices[0].get("finish_reason"):
+                        finish_reason = choices[0]["finish_reason"]
+                    delta = choices[0].get("delta") or {}
+                    if delta.get("tool_calls"):
+                        tool_calls.extend(delta["tool_calls"])
+                    piece = delta.get("content") or ""
+                    if piece:
+                        if status_shown:
+                            sys.stdout.write("\r" + " " * 72 + "\r")
+                            status_shown = False
+                        full_text += piece
+                        if "<think>" in piece or "[THINK]" in piece:
+                            in_think = True
+                            sys.stdout.write(f"{C_DIM}")
+                        sys.stdout.write(piece)
+                        if "</think>" in piece or "[/THINK]" in piece:
+                            in_think = False
+                            sys.stdout.write(f"{C_RESET}\n")
+                        sys.stdout.flush()
+            if esc_mon.cancelled.is_set():
+                raise TurnCancelled("Cancelled via Esc")
+    except (KeyboardInterrupt, TurnCancelled) as exc:
+        _abort_stream()
+        if status_shown:
+            sys.stdout.write("\r" + " " * 72 + "\r")
+        if in_think:
+            sys.stdout.write(C_RESET)
+        reason = "Esc" if (isinstance(exc, TurnCancelled) or esc_mon.cancelled.is_set()) else "Ctrl-C"
+        print(f"\n{C_YELLOW}[stopped via {reason} — back to prompt]{C_RESET}")
+        raise TurnCancelled(reason) from None
+    except Exception:
+        if esc_mon.cancelled.is_set():
+            if status_shown:
+                sys.stdout.write("\r" + " " * 72 + "\r")
+            if in_think:
+                sys.stdout.write(C_RESET)
+            print(f"\n{C_YELLOW}[stopped via Esc — back to prompt]{C_RESET}")
+            raise TurnCancelled("Esc") from None
+        raise
 
     if status_shown:
         sys.stdout.write("\r" + " " * 72 + "\r")
@@ -453,7 +578,8 @@ def print_help() -> None:
   {C_CYAN}/diag{C_RESET} | {C_CYAN}/bench [N]{C_RESET}    Live server/backend diagnostics & speed benchmark
   {C_CYAN}/tokens <N>{C_RESET} | {C_CYAN}/temp <T>{C_RESET} | {C_CYAN}/steps <N>{C_RESET} Tune max_tokens (4096), temp (0.6), tool steps (30)
   {C_CYAN}/opencode{C_RESET}             Print `opencode.json` config to connect OpenCode to ForgeLLM
-  {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit""")
+  {C_CYAN}/yes{C_RESET} | {C_CYAN}/yolo{C_RESET}          Toggle auto-approve for all shell/web tool calls (CLI: `forge -y`)
+  {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit (Esc / Ctrl-C stops current turn)""")
 
 
 def format_vram_badge(model_info: dict) -> str:
@@ -475,7 +601,7 @@ def pick_default_model(models: list[dict]) -> str | None:
     return models[0]["name"] if models else None
 
 
-def run_repl() -> int:
+def run_repl(auto_yes: bool = False, initial_model: str | None = None) -> int:
     try:
         if HISTORY_FILE.exists():
             readline.read_history_file(HISTORY_FILE)
@@ -484,7 +610,7 @@ def run_repl() -> int:
 
     workspace = Path.cwd()
     ctx = ContextManager(workspace)
-    tools_exec = WorkspaceTools(workspace, context_manager=ctx)
+    tools_exec = WorkspaceTools(workspace, auto_approve_shell=auto_yes, context_manager=ctx)
     pinned_rules = load_project_rules(workspace)
 
     ensure_server_running()
@@ -492,7 +618,9 @@ def run_repl() -> int:
     if srv_ctx:
         ctx.sync_context_window(srv_ctx)
     models = fetch_installed_models()
-    active_model: str | None = pick_default_model(models)
+    active_model: str | None = (
+        resolve_model_choice(initial_model, models) if initial_model else None
+    ) or pick_default_model(models)
     mode = "code"
     max_tokens = 4096
     max_code_steps = 30
@@ -505,7 +633,8 @@ def run_repl() -> int:
     active_meta = next((m for m in models if m["name"] == active_model), {})
     badge = format_vram_badge(active_meta)
     badge_s = f" {badge}" if badge else ""
-    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Mode: {C_GREEN}{mode}{C_RESET} | Type {C_CYAN}/help{C_RESET} for commands.")
+    auto_s = f" | {C_YELLOW}AUTO-YES (-y){C_RESET}" if auto_yes else ""
+    print(f"Model: {C_CYAN}{active_model or 'none'}{C_RESET}{badge_s} | Mode: {C_GREEN}{mode}{C_RESET}{auto_s} | {C_DIM}Esc/Ctrl-C stops turn · /help{C_RESET}")
 
     def make_system_prompt() -> str:
         base = custom_system or (
@@ -529,13 +658,17 @@ def run_repl() -> int:
         tool_overhead = CODE_TOOL_OVERHEAD_TOKENS if mode == "code" else 0
         pct = ctx.usage_pct(make_system_prompt(), tool_overhead=tool_overhead)
         pct_color = C_RED if pct >= 80 else (C_YELLOW if pct >= 60 else C_DIM)
+        yolo_tag = f" {C_YELLOW}auto-yes{C_RESET}" if (tools_exec.auto_approve_shell and tools_exec.auto_approve_web) else ""
         prompt_str = (
-            f"\n{C_BOLD}forge{C_RESET} [{C_GREEN}{mode}{C_RESET} {C_CYAN}{label}{C_RESET} "
+            f"\n{C_BOLD}forge{C_RESET} [{C_GREEN}{mode}{C_RESET} {C_CYAN}{label}{C_RESET}{yolo_tag} "
             f"{pct_color}ctx:{pct:.0f}%{C_RESET} {C_DIM}n={max_tokens}{C_RESET}] > "
         )
         try:
             line = input(prompt_str).strip()
-        except (EOFError, KeyboardInterrupt):
+        except KeyboardInterrupt:
+            print()
+            continue
+        except EOFError:
             print()
             break
         if not line:
@@ -606,13 +739,16 @@ def run_repl() -> int:
                 if not arg or not active_model:
                     print("Usage: /btw <side question> (runs isolated without polluting session history)")
                 else:
-                    stream_chat_completion(
-                        active_model,
-                        [{"role": "system", "content": "Answer concisely."}, {"role": "user", "content": arg}],
-                        None,
-                        max_tokens,
-                        temperature,
-                    )
+                    try:
+                        stream_chat_completion(
+                            active_model,
+                            [{"role": "system", "content": "Answer concisely."}, {"role": "user", "content": arg}],
+                            None,
+                            max_tokens,
+                            temperature,
+                        )
+                    except TurnCancelled:
+                        pass
             elif cmd == "/map":
                 print(f"{C_BOLD}Workspace Repo Map:{C_RESET}\n{build_repo_map(workspace)}")
             elif cmd == "/sessions":
@@ -694,6 +830,12 @@ def run_repl() -> int:
                 print(f"System prompt: {custom_system or '(default)'}")
             elif cmd == "/opencode":
                 print_opencode_config(active_model)
+            elif cmd in ("/yes", "/yolo"):
+                new_val = not (tools_exec.auto_approve_shell and tools_exec.auto_approve_web)
+                tools_exec.auto_approve_shell = new_val
+                tools_exec.auto_approve_web = new_val
+                state_s = f"{C_YELLOW}ON (auto-approving all shell & web calls){C_RESET}" if new_val else f"{C_GREEN}OFF (asking before shell & web calls){C_RESET}"
+                print(f"Auto-approve: {state_s}")
             elif cmd in ("/web", "/serve"):
                 start_web_server()
             elif cmd == "/stop":
@@ -715,91 +857,96 @@ def run_repl() -> int:
 
         max_steps = max_code_steps if mode == "code" else 1
         seen_reads: set[tuple[str, int, int]] = set()
-        for _step in range(max_steps):
-            # Hard pre-send budget gate runs before EVERY step (including after parallel multi-file reads!)
-            b = ctx.enforce_budget(
-                sys_prompt,
-                files_touched=tools_exec.files_touched,
-                tool_overhead=tool_overhead,
-            )
-            if b["action"] != "none":
-                details = []
-                if b.get("shook"):
-                    details.append(f"shook {b['shook']}")
-                if b.get("compacted"):
-                    details.append("compacted older")
-                if b.get("trimmed"):
-                    details.append(f"trimmed {b['trimmed']} oversized tool output(s)")
-                print(
-                    f"{C_YELLOW}[auto-budget] {b['tokens_before']} → {b['tokens_after']} est tok "
-                    f"({', '.join(details)}; full FTS5 history in SQLite){C_RESET}"
+        try:
+            for _step in range(max_steps):
+                # Hard pre-send budget gate runs before EVERY step (including after parallel multi-file reads!)
+                b = ctx.enforce_budget(
+                    sys_prompt,
+                    files_touched=tools_exec.files_touched,
+                    tool_overhead=tool_overhead,
                 )
+                if b["action"] != "none":
+                    details = []
+                    if b.get("shook"):
+                        details.append(f"shook {b['shook']}")
+                    if b.get("compacted"):
+                        details.append("compacted older")
+                    if b.get("trimmed"):
+                        details.append(f"trimmed {b['trimmed']} oversized tool output(s)")
+                    print(
+                        f"{C_YELLOW}[auto-budget] {b['tokens_before']} → {b['tokens_after']} est tok "
+                        f"({', '.join(details)}; full FTS5 history in SQLite){C_RESET}"
+                    )
 
-            req_messages = ctx.build_request_messages(sys_prompt)
-            # On the final step of a multi-tool chain, keep AGENT_TOOLS (preserves 100% KV prefix cache!)
-            # and inject a transient synthesis directive so the model writes its final answer cleanly.
-            is_final_step = mode == "code" and _step == max_steps - 1
-            if is_final_step:
-                req_messages.append({
-                    "role": "user",
-                    "content": (
-                        "You have reached the tool-call budget for this turn. Do NOT invoke any more tools. "
-                        "Provide your complete, structured final answer now based on everything you inspected."
-                    ),
-                })
-            elif mode == "code" and max_steps >= 6 and _step == max_steps - 3:
-                req_messages.append({
-                    "role": "user",
-                    "content": (
-                        "Tool-call budget notice: 2 tool rounds remaining in this turn. "
-                        "Finish any pending edits and run tests to verify now."
-                    ),
-                })
-            tools_param = AGENT_TOOLS if mode == "code" else None
-            text, tool_calls, perf, usage = stream_chat_completion(
-                active_model, req_messages, tools_param, max_tokens, temperature
-            )
-            if usage.get("total_tokens"):
-                ctx.last_prompt_tokens = int(usage["total_tokens"])
-            if perf:
-                cached = perf.get("cached_prompt_tokens", 0)
-                cache_tag = f" | cached: {cached} tok" if cached else ""
-                print(
-                    f"{C_DIM}[prefill: {perf.get('prefill_tok_s', 0):.1f} tok/s{cache_tag} | "
-                    f"decode: {perf.get('decode_tok_s', 0):.1f} tok/s | ctx: {ctx.usage_pct(sys_prompt, tool_overhead=tool_overhead):.0f}%]{C_RESET}"
+                req_messages = ctx.build_request_messages(sys_prompt)
+                # On the final step of a multi-tool chain, keep AGENT_TOOLS (preserves 100% KV prefix cache!)
+                # and inject a transient synthesis directive so the model writes its final answer cleanly.
+                is_final_step = mode == "code" and _step == max_steps - 1
+                if is_final_step:
+                    req_messages.append({
+                        "role": "user",
+                        "content": (
+                            "You have reached the tool-call budget for this turn. Do NOT invoke any more tools. "
+                            "Provide your complete, structured final answer now based on everything you inspected."
+                        ),
+                    })
+                elif mode == "code" and max_steps >= 6 and _step == max_steps - 3:
+                    req_messages.append({
+                        "role": "user",
+                        "content": (
+                            "Tool-call budget notice: 2 tool rounds remaining in this turn. "
+                            "Finish any pending edits and run tests to verify now."
+                        ),
+                    })
+                tools_param = AGENT_TOOLS if mode == "code" else None
+                text, tool_calls, perf, usage = stream_chat_completion(
+                    active_model, req_messages, tools_param, max_tokens, temperature
                 )
+                if usage.get("total_tokens"):
+                    ctx.last_prompt_tokens = int(usage["total_tokens"])
+                if perf:
+                    cached = perf.get("cached_prompt_tokens", 0)
+                    cache_tag = f" | cached: {cached} tok" if cached else ""
+                    print(
+                        f"{C_DIM}[prefill: {perf.get('prefill_tok_s', 0):.1f} tok/s{cache_tag} | "
+                        f"decode: {perf.get('decode_tok_s', 0):.1f} tok/s | ctx: {ctx.usage_pct(sys_prompt, tool_overhead=tool_overhead):.0f}%]{C_RESET}"
+                    )
 
-            if not tool_calls:
-                ctx.append("assistant", text)
-                break
+                if not tool_calls:
+                    ctx.append("assistant", text)
+                    break
 
-            ctx.append("assistant", text, tool_calls=tool_calls)
-            for tc in tool_calls:
-                fn = tc.get("function", {})
-                tname = fn.get("name", "")
-                raw_args = fn.get("arguments", "{}")
-                try:
-                    targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                except json.JSONDecodeError:
-                    targs = {}
-                print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
-                tpath = targs.get("path") if isinstance(targs, dict) else None
-                if tname in ("edit_file", "write_file", "create_document") and tpath:
-                    seen_reads = {r for r in seen_reads if r[0] != str(tpath)}
-                if tname == "read_file" and isinstance(targs, dict) and tpath:
-                    rk = (str(tpath), int(targs.get("start_line", 1)), int(targs.get("end_line", 0)))
-                    if rk in seen_reads:
-                        result = (
-                            f"Note: you already read {tpath} (start_line={rk[1]}) in this turn and the file has not changed. "
-                            "Do not re-read the same lines; proceed to apply edits with edit_file or verify with run_command."
-                        )
+                ctx.append("assistant", text, tool_calls=tool_calls)
+                for tc in tool_calls:
+                    fn = tc.get("function", {})
+                    tname = fn.get("name", "")
+                    raw_args = fn.get("arguments", "{}")
+                    try:
+                        targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    except json.JSONDecodeError:
+                        targs = {}
+                    print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
+                    tpath = targs.get("path") if isinstance(targs, dict) else None
+                    if tname in ("edit_file", "write_file", "create_document") and tpath:
+                        seen_reads = {r for r in seen_reads if r[0] != str(tpath)}
+                    if tname == "read_file" and isinstance(targs, dict) and tpath:
+                        rk = (str(tpath), int(targs.get("start_line", 1)), int(targs.get("end_line", 0)))
+                        if rk in seen_reads:
+                            result = (
+                                f"Note: you already read {tpath} (start_line={rk[1]}) in this turn and the file has not changed. "
+                                "Do not re-read the same lines; proceed to apply edits with edit_file or verify with run_command."
+                            )
+                        else:
+                            seen_reads.add(rk)
+                            result = tools_exec.execute(tname, targs)
                     else:
-                        seen_reads.add(rk)
                         result = tools_exec.execute(tname, targs)
-                else:
-                    result = tools_exec.execute(tname, targs)
-                print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
-                ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)
+                    print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
+                    ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)
+        except TurnCancelled:
+            pass
+        except KeyboardInterrupt:
+            print(f"\n{C_YELLOW}[stopped via Ctrl-C — back to prompt]{C_RESET}")
 
     try:
         readline.write_history_file(HISTORY_FILE)
@@ -808,9 +955,36 @@ def run_repl() -> int:
     return 0
 
 
+def parse_repl_flags(argv: list[str]) -> tuple[bool, bool, str | None]:
+    """Parse REPL-only flags (`-y`/`--yes`/`--yolo`/`--always-yes`, `-m`/`--model <name>`).
+
+    Returns `(is_repl_invocation, auto_yes, initial_model)`.
+    """
+    auto_yes = False
+    initial_model: str | None = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-y", "--yes", "--yolo", "--always-yes"):
+            auto_yes = True
+            i += 1
+        elif a in ("-m", "--model") and i + 1 < len(argv):
+            initial_model = argv[i + 1]
+            i += 2
+        elif a.startswith("--model="):
+            initial_model = a.split("=", 1)[1]
+            i += 1
+        else:
+            return False, False, None
+    return True, auto_yes, initial_model
+
+
 def main() -> int:
     if len(sys.argv) == 1:
         return run_repl()
+    is_repl, auto_yes, initial_model = parse_repl_flags(sys.argv[1:])
+    if is_repl:
+        return run_repl(auto_yes=auto_yes, initial_model=initial_model)
     cmd = sys.argv[1]
     if cmd == "serve":
         start_web_server()
