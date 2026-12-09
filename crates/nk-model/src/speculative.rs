@@ -514,4 +514,40 @@ mod tests {
             spec_stats.stats.generated_tokens
         );
     }
+
+    #[test]
+    fn speculative_stochastic_sampling_runs_cleanly_across_rounds() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/tiny_llama_f32.gguf");
+        if !path.exists() {
+            return;
+        }
+        let mut target = TransformerModel::load_path(&path, Arc::new(ScalarTestBackend)).unwrap();
+        let mut draft = TransformerModel::load_path(&path, Arc::new(ScalarTestBackend)).unwrap();
+        target.tokenizer.eos_id = u32::MAX;
+        target.tokenizer.eot_ids.clear();
+        draft.tokenizer.eos_id = u32::MAX;
+        draft.tokenizer.eot_ids.clear();
+        let cfg = SamplerConfig {
+            temperature: 0.8,
+            seed: 1337,
+            ..Default::default()
+        };
+        let mut t_cache = ModelSessionCache::new(&target);
+        let mut d_cache = ModelSessionCache::new(&draft);
+        let spec_stats = generate_speculative(
+            &target,
+            &mut t_cache,
+            &draft,
+            &mut d_cache,
+            "ab",
+            10,
+            3,
+            cfg,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(spec_stats.stats.generated_tokens, 10);
+        assert!(spec_stats.rounds >= 2);
+    }
 }

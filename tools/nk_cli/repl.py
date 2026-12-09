@@ -81,9 +81,12 @@ def print_help() -> None:
   {C_CYAN}/map{C_RESET}                  Print Aider-style compact structural repo map of this workspace
   {C_CYAN}/skills{C_RESET} | {C_CYAN}/skill <name|new>{C_RESET} List, inspect, or create lazy-loaded SKILL.md skills
   {C_CYAN}/agents{C_RESET} | {C_CYAN}/agent <role> <task>{C_RESET} List, create, or run isolated subagents (`research`, `worker`, custom)
+  {C_CYAN}/parallel <t1> ;; <t2>{C_RESET} Run multiple subagents concurrently with live status chips
+  {C_CYAN}/mcp [reload]{C_RESET}         Inspect or reload stdio MCP servers configured in `~/.nk/mcp.json`
+  {C_CYAN}/image <path>{C_RESET}         Attach a local PNG/JPEG/WEBP image to your next message
   {C_CYAN}/sessions{C_RESET} | {C_CYAN}/continue{C_RESET} | {C_CYAN}/resume [#|id]{C_RESET} List, continue last, or pick a persisted SQLite WAL session
   {C_CYAN}/new{C_RESET} | {C_CYAN}/export <file>{C_RESET} Start fresh session (retains recent workspace brief) or export Markdown
-  {C_CYAN}/undo{C_RESET}                 Revert the last file write/edit made by the agent
+  {C_CYAN}/diff [all]{C_RESET} | {C_CYAN}/undo{C_RESET}   Review colored diff or roll back the last agent turn cleanly
   {C_CYAN}/list{C_RESET} | {C_CYAN}/model <#|name>{C_RESET} List or switch active model (saved as default in `~/.nk/config.json`)
   {C_CYAN}/pull <spec>{C_RESET} | {C_CYAN}/rm <#>{C_RESET} Pull from Ollama/HF or remove model
   {C_CYAN}/diag{C_RESET} | {C_CYAN}/bench [N]{C_RESET} | {C_CYAN}/doctor{C_RESET} Diagnostics, speed benchmark, or full GPU/bottleneck check
@@ -92,7 +95,7 @@ def print_help() -> None:
   {C_CYAN}/yes{C_RESET} | {C_CYAN}/yolo{C_RESET}          Toggle auto-approve for all shell/web tool calls (CLI: `nk -y`)
   {C_CYAN}/verbose [on|off]{C_RESET}     Toggle verbose reasoning/diffs vs. compact activity + summary (CLI: `nk -v`)
   {C_CYAN}/serve{C_RESET} | {C_CYAN}/stop{C_RESET} | {C_CYAN}/exit{C_RESET} Manage Web UI (:8205) or quit (Esc / Ctrl-C stops current turn)
-  {C_DIM}Multi-line input: end a line with `\\` to continue, or wrap blocks in `\"\"\"` ... `\"\"\"`.{C_RESET}""")
+  {C_DIM}Multi-line input: auto-wraps cleanly; use Ctrl-J / Alt+Enter / trailing `\\` / `\"\"\"` or paste multi-line blocks.{C_RESET}""")
 
 
 def parse_repl_options(argv: list[str]) -> dict | None:
@@ -714,7 +717,12 @@ def run_repl(
                 prior_brief = ctx.recent_workspace_brief()
                 print(f"Started fresh session {C_GREEN}{sid}{C_RESET}")
             elif cmd == "/undo":
-                print(tools_exec.undo_last())
+                if checkpointer.enabled and checkpointer.count() > 0:
+                    ok, msg = checkpointer.undo_last_turn()
+                    color = C_GREEN if ok else C_YELLOW
+                    print(f"{color}{msg}{C_RESET}")
+                else:
+                    print(tools_exec.undo_last())
             elif cmd == "/list":
                 models = fetch_installed_models()
                 cur_def = get_default_model()
@@ -811,10 +819,6 @@ def run_repl(
             elif cmd == "/diff":
                 since_last = arg.strip().lower() != "all"
                 print(checkpointer.colorized_diff(since_last_turn=since_last))
-            elif cmd == "/undo":
-                ok, msg = checkpointer.undo_last_turn()
-                color = C_GREEN if ok else C_YELLOW
-                print(f"{color}{msg}{C_RESET}")
             elif cmd == "/parallel":
                 # Usage: /parallel task1 ;; task2 [;; task3]
                 raw_tasks = [t.strip() for t in arg.split(";;") if t.strip()]

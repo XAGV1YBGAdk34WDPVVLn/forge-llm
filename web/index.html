@@ -254,6 +254,7 @@
     function switchTab(tabName) {
       document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
       document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${tabName}`));
+      if (tabName === 'engine' && typeof refreshEngine === 'function') refreshEngine();
     }
     document.querySelectorAll('.tab').forEach(btn => { btn.onclick = () => switchTab(btn.dataset.tab); });
     $('bannerViewBtn').onclick = () => switchTab('jobs');
