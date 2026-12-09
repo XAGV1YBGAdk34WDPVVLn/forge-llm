@@ -103,6 +103,7 @@
       <button class="tab active" data-tab="discover">Model Explorer</button>
       <button class="tab" data-tab="jobs" id="jobsTabBtn">Jobs (<span id="jobsCount">0</span>)</button>
       <button class="tab" data-tab="chat">Chat Playground</button>
+      <button class="tab" data-tab="engine">Engine &amp; Arena</button>
       <button class="tab" data-tab="installed">Installed (<span id="instCount">0</span>)</button>
     </nav>
   </header>
@@ -154,6 +155,9 @@
           <select id="modelSelect"></select>
           <input id="maxTokens" type="number" value="512" min="16" max="4096" style="max-width:110px;" title="Max tokens">
           <input id="temperature" type="number" value="0.7" step="0.1" min="0" max="2" style="max-width:100px;" title="Temperature">
+          <label class="muted" style="display:flex;align-items:center;gap:5px;font-size:12.5px;white-space:nowrap;">
+            <input id="jsonMode" type="checkbox" style="width:auto;"> JSON mode
+          </label>
           <button id="refreshBtn" class="sec">Refresh</button>
         </div>
         <div class="row">
@@ -161,6 +165,49 @@
           <button id="sendBtn" style="align-self:stretch;">Send</button>
         </div>
         <pre id="output"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 3B: ENGINE, VRAM, CONTEXT & A/B ARENA -->
+    <section id="view-engine" class="view">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <strong style="font-size:16px;">Engine, VRAM &amp; Context Window</strong>
+          <button id="refreshEngineBtn" class="sec">Refresh Telemetry</button>
+        </div>
+        <div id="engineTelemetry" class="muted" style="margin-bottom:10px;">Loading telemetry...</div>
+        <div style="background:#0b1020;border:1px solid #26314a;border-radius:8px;height:14px;overflow:hidden;margin-bottom:12px;">
+          <div id="vramBar" style="height:100%;width:0%;background:linear-gradient(90deg,#22c55e,#38bdf8);transition:width .3s;"></div>
+        </div>
+        <div class="row">
+          <label class="muted" for="ctxSelect">Context Window:</label>
+          <select id="ctxSelect" style="max-width:180px;">
+            <option value="auto">auto (recommended)</option>
+            <option value="4096">4k (4,096)</option>
+            <option value="8192">8k (8,192)</option>
+            <option value="16384">16k (16,384)</option>
+            <option value="32768">32k (32,768)</option>
+            <option value="65536">64k (65,536)</option>
+            <option value="131072">128k (131,072)</option>
+          </select>
+          <button id="applyCtxBtn">Apply Context</button>
+          <span id="ctxStatus" class="muted"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <strong style="font-size:16px;">Multi-Slot Prefix KV Cache</strong>
+        <div id="cacheTelemetry" class="muted" style="margin-top:8px;">No model loaded yet.</div>
+      </div>
+
+      <div class="card">
+        <strong style="font-size:16px;">Model A/B Benchmark Arena</strong>
+        <div class="row" style="margin-top:10px;">
+          <select id="arenaModelA"></select>
+          <select id="arenaModelB"></select>
+          <button id="runArenaBtn">Run A/B Bench</button>
+        </div>
+        <pre id="arenaOutput" style="margin-top:10px;min-height:48px;">Select two installed models and click Run A/B Bench.</pre>
       </div>
     </section>
 
@@ -520,16 +567,20 @@
       $('output').textContent = '';
       $('sendBtn').disabled = true;
       try {
+        const reqBody = {
+          model,
+          messages: [{role: 'user', content}],
+          max_tokens: parseInt($('maxTokens').value, 10) || 512,
+          temperature: parseFloat($('temperature').value) || 0.7,
+          stream: true
+        };
+        if ($('jsonMode').checked) {
+          reqBody.response_format = {type: 'json_object'};
+        }
         const resp = await fetch('/v1/chat/completions', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            model,
-            messages: [{role: 'user', content}],
-            max_tokens: parseInt($('maxTokens').value, 10) || 512,
-            temperature: parseFloat($('temperature').value) || 0.7,
-            stream: true
-          })
+          body: JSON.stringify(reqBody)
         });
         const reader = resp.body.getReader();
         const dec = new TextDecoder();
@@ -563,8 +614,90 @@
       }
     };
 
+    async function refreshEngine() {
+      try {
+        const [diag, ctx, cache] = await Promise.all([
+          fetch('/api/diagnostics').then(r => r.json()),
+          fetch('/api/config/ctx').then(r => r.json()),
+          fetch('/api/cache/stats').then(r => r.json()),
+        ]);
+        const vramTot = diag.vram_total_mib || 0;
+        const vramUsed = vramTot > 0 ? Math.max(0, vramTot - (diag.vram_free_mib || 0)) : 0;
+        const pct = vramTot > 0 ? Math.min(100, Math.round((vramUsed / vramTot) * 100)) : 0;
+        $('vramBar').style.width = `${pct}%`;
+        const ctxMode = ctx.ctx_mode || 'auto';
+        const activeCtx = ctx.active_max_seq || 0;
+        const recCtx = ctx.recommended_max_seq || 0;
+        $('engineTelemetry').textContent =
+          `Backend: ${diag.backend || 'cpu'} (${diag.device || 'host'}) | ` +
+          `VRAM: ${vramUsed}/${vramTot} MiB (${pct}%) | ` +
+          `Ctx: ${activeCtx.toLocaleString()} (${ctxMode}, rec ${recCtx.toLocaleString()})`;
+        $('ctxSelect').value = ctxMode === 'auto' ? 'auto' : String(activeCtx);
+        if (cache.loaded) {
+          $('cacheTelemetry').textContent =
+            `Model: ${cache.model} | Hits: ${cache.cache_hits ?? 0} (pool: ${cache.prefix_pool_hits ?? 0}, slots: ${cache.prefix_slots ?? 0}) | ` +
+            `Reused: ${(cache.tokens_reused ?? 0).toLocaleString()} tok | Live KV: ${cache.cached_tokens ?? 0}/${cache.max_seq_len ?? 0}`;
+        } else {
+          $('cacheTelemetry').textContent = 'No model currently loaded in VRAM/RAM.';
+        }
+        const opts = Array.from($('modelSelect').options).map(o => `<option value="${o.value}">${o.textContent}</option>`).join('');
+        if (opts && !$('arenaModelA').innerHTML) {
+          $('arenaModelA').innerHTML = opts;
+          $('arenaModelB').innerHTML = opts;
+          if ($('arenaModelB').options.length > 1) $('arenaModelB').selectedIndex = 1;
+        }
+      } catch (e) {
+        $('engineTelemetry').textContent = `Telemetry error: ${e}`;
+      }
+    }
+
+    $('refreshEngineBtn').onclick = refreshEngine;
+    $('applyCtxBtn').onclick = async () => {
+      const v = $('ctxSelect').value;
+      const body = v === 'auto' ? {max_ctx: 'auto'} : {max_ctx: parseInt(v, 10)};
+      $('ctxStatus').textContent = 'Applying...';
+      try {
+        const res = await fetch('/api/config/ctx', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(body)
+        }).then(r => r.json());
+        $('ctxStatus').textContent = `Active: ${(res.active_max_seq || 0).toLocaleString()} (${res.ctx_mode || 'auto'})`;
+        await refreshEngine();
+      } catch (e) {
+        $('ctxStatus').textContent = `Error: ${e}`;
+      }
+    };
+    $('runArenaBtn').onclick = async () => {
+      const mA = $('arenaModelA').value;
+      const mB = $('arenaModelB').value;
+      if (!mA) return;
+      $('runArenaBtn').disabled = true;
+      $('arenaOutput').textContent = `Benchmarking ${mA}...`;
+      const runOne = async (m) => fetch('/api/bench', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({model: m, prompt_tokens: 128, gen_tokens: 32})
+      }).then(r => r.json());
+      try {
+        const rA = await runOne(mA);
+        let txt = `Model A (${mA}): prefill=${(rA.prefill_tok_s || 0).toFixed(1)} tok/s | decode=${(rA.decode_tok_s || 0).toFixed(1)} tok/s\n`;
+        if (mB && mB !== mA) {
+          $('arenaOutput').textContent = txt + `Benchmarking ${mB}...`;
+          const rB = await runOne(mB);
+          txt += `Model B (${mB}): prefill=${(rB.prefill_tok_s || 0).toFixed(1)} tok/s | decode=${(rB.decode_tok_s || 0).toFixed(1)} tok/s`;
+        }
+        $('arenaOutput').textContent = txt;
+      } catch (e) {
+        $('arenaOutput').textContent = `Arena bench error: ${e}`;
+      } finally {
+        $('runArenaBtn').disabled = false;
+      }
+    };
+
     renderFilterPills();
     await Promise.all([refreshInstalled(), loadDiscover()]);
+    await refreshEngine();
     const active = await refreshJobs();
     if (active > 0) ensurePolling();
   </script>
