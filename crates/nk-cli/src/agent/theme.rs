@@ -224,6 +224,28 @@ impl StreamColorizer {
         0
     }
 
+    fn inside_code_after(mut in_fence: bool, mut in_inline: bool, text: &str) -> bool {
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '`' {
+                let mut n = 1usize;
+                while chars.peek() == Some(&'`') {
+                    chars.next();
+                    n += 1;
+                }
+                if n >= 3 {
+                    in_fence = !in_fence;
+                    in_inline = false;
+                } else if !in_fence {
+                    in_inline = !in_inline;
+                }
+            } else if c == '\n' && !in_fence {
+                in_inline = false;
+            }
+        }
+        in_fence || in_inline
+    }
+
     pub fn push(&mut self, chunk: &str, verbose: bool) -> String {
         const OPEN: &[&str] = &["<think>", "[THINK]"];
         const CLOSE: &[&str] = &["</think>", "[/THINK]"];
@@ -242,8 +264,18 @@ impl StreamColorizer {
                     .min_by_key(|(i, _)| *i)
                     && OPEN.iter().all(|&o| self.tag_buf.find(o).is_none_or(|oi| cidx < oi))
                 {
-                    visible.push_str(&self.tag_buf[..cidx]);
-                    self.tag_buf.drain(..cidx + ctag.len());
+                    let in_code = Self::inside_code_after(
+                        self.in_code_fence,
+                        self.in_inline,
+                        &format!("{visible}{}", &self.tag_buf[..cidx]),
+                    );
+                    if in_code {
+                        visible.push_str(&self.tag_buf[..cidx + ctag.len()]);
+                        self.tag_buf.drain(..cidx + ctag.len());
+                    } else {
+                        visible.push_str(&self.tag_buf[..cidx]);
+                        self.tag_buf.drain(..cidx + ctag.len());
+                    }
                     continue;
                 }
                 if let Some((idx, tag)) = OPEN
@@ -251,9 +283,19 @@ impl StreamColorizer {
                     .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
                     .min_by_key(|(i, _)| *i)
                 {
-                    visible.push_str(&self.tag_buf[..idx]);
-                    self.tag_buf.drain(..idx + tag.len());
-                    self.in_think = true;
+                    let in_code = Self::inside_code_after(
+                        self.in_code_fence,
+                        self.in_inline,
+                        &format!("{visible}{}", &self.tag_buf[..idx]),
+                    );
+                    if in_code {
+                        visible.push_str(&self.tag_buf[..idx + tag.len()]);
+                        self.tag_buf.drain(..idx + tag.len());
+                    } else {
+                        visible.push_str(&self.tag_buf[..idx]);
+                        self.tag_buf.drain(..idx + tag.len());
+                        self.in_think = true;
+                    }
                     continue;
                 }
                 let hold = Self::trailing_tag_prefix_len(&self.tag_buf, OPEN)
@@ -588,5 +630,10 @@ mod tests {
         let mut c4 = StreamColorizer::new();
         assert!(c4.push("<think>hidden thoughts only", false).is_empty());
         assert!(c4.flush(false).is_empty(), "hidden-only think must flush empty");
+
+        // Literal `<think>` quoted inside inline code or a code fence must NOT swallow subsequent prose!
+        let mut c5 = StreamColorizer::new();
+        let quoted = c5.push("```rust\nlet tag = \"<think>\";\n```\nAfter fence.", false);
+        assert!(quoted.contains("After fence."), "code-fenced <think> swallowed prose: {quoted:?}");
     }
 }

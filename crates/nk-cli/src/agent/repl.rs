@@ -579,14 +579,34 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         let cancel = Arc::new(AtomicBool::new(false));
                         let mut col = StreamColorizer::new();
                         let v_now = verbose.load(Ordering::Relaxed);
-                        let _ = client
+                        let mut printed_btw = false;
+                        match client
                             .stream_chat(&model, &side, None, 0.5, 512, Some("low"), &cancel, |_| {}, || {}, |t| {
-                                print!("{}", col.push(t, v_now));
-                                let _ = io::stdout().flush();
+                                let r = col.push(t, v_now);
+                                if !r.is_empty() {
+                                    printed_btw = true;
+                                    print!("{r}");
+                                    let _ = io::stdout().flush();
+                                }
                             })
-                            .await;
-                        print!("{}", col.flush(v_now));
-                        println!();
+                            .await
+                        {
+                            Ok(res) => {
+                                let tail = col.flush(v_now);
+                                if !tail.is_empty() {
+                                    print!("{tail}");
+                                    let _ = io::stdout().flush();
+                                }
+                                if !printed_btw {
+                                    let clean = session::strip_think_blocks(&res.content);
+                                    if !clean.is_empty() {
+                                        print!("{clean}");
+                                    }
+                                }
+                                println!();
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
                         side.clear();
                     }
                 }
@@ -721,6 +741,28 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Return true if `rendered` contains at least one visible non-whitespace character
+/// (ignoring ANSI CSI escape sequences like `\x1b[97m` or `\x1b[0m`).
+fn has_visible_non_ws(rendered: &str) -> bool {
+    let mut in_esc = false;
+    for ch in rendered.chars() {
+        if in_esc {
+            if ('@'..='~').contains(&ch) {
+                in_esc = false;
+            }
+            continue;
+        }
+        if ch == '\x1b' {
+            in_esc = true;
+            continue;
+        }
+        if !ch.is_whitespace() {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_agent_turn(
     client: &NkClient,
@@ -777,8 +819,9 @@ async fn run_agent_turn(
     let active_detail = Arc::new(Mutex::new(String::new()));
     let mut empty_retry_used = false;
     let mut step_effort_override: Option<&'static str> = None;
+    let mut finished_normally = false;
 
-    for _step in 0..24 {
+    'steps: for _step in 0..24 {
         if let Some(note) = session::auto_enforce_budget(
             messages,
             *known_max_ctx,
@@ -801,6 +844,7 @@ async fn run_agent_turn(
         );
         let mut colorizer = StreamColorizer::new();
         let printed_any = std::cell::Cell::new(false);
+        let printed_non_ws = std::cell::Cell::new(false);
         let ended_with_newline = std::cell::Cell::new(true);
         let status_on_line = std::cell::Cell::new(false);
         let streaming_started = std::cell::Cell::new(false);
@@ -899,7 +943,14 @@ async fn run_agent_turn(
                     }
                     let v_now = v_flag.load(Ordering::Relaxed);
                     let rendered = colorizer.push(chunk, v_now);
-                    if !rendered.is_empty() {
+                    let chunk_has_non_ws = !rendered.is_empty() && has_visible_non_ws(&rendered);
+                    // Suppress leading whitespace-only chunks (like `\n\n` emitted right after `</think>`)
+                    // until the first real non-whitespace visible character arrives — prevents ghost `nk › `
+                    // lines AND ensures empty-response auto-recovery fires reliably!
+                    if !rendered.is_empty() && (printed_non_ws.get() || chunk_has_non_ws) {
+                        if chunk_has_non_ws {
+                            printed_non_ws.set(true);
+                        }
                         if status_on_line.get() {
                             DockTerminal::clear_status_line_if_tty(is_tty);
                             status_on_line.set(false);
@@ -915,7 +966,7 @@ async fn run_agent_turn(
                             // storm AND prevents tick_thread from interleaving `\x1b7..\x1b8` mid-chunk!
                             let mut out = io::stdout().lock();
                             if !printed_any.get() {
-                                let _ = write!(out, "{} ", theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"));
+                                let _ = write!(out, "{} {}", theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"), WHITE);
                                 printed_any.set(true);
                             }
                             let _ = out.write_all(rendered.as_bytes());
@@ -958,8 +1009,11 @@ async fn run_agent_turn(
 
         let tail = colorizer.flush(verbose.load(Ordering::Relaxed));
         if !tail.is_empty() {
-            let only_reset = tail == theme::RESET;
-            if !printed_any.get() && !only_reset {
+            let tail_has_non_ws = has_visible_non_ws(&tail);
+            if tail_has_non_ws {
+                printed_non_ws.set(true);
+            }
+            if !printed_any.get() && tail_has_non_ws {
                 print!("{} ", theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"));
                 printed_any.set(true);
             }
@@ -994,6 +1048,7 @@ async fn run_agent_turn(
         if turn.cancelled {
             typeahead.clear_all();
             println!("{}", theme::warn_msg("Generation cancelled (Esc)."));
+            finished_normally = true;
             break;
         }
 
@@ -1005,10 +1060,13 @@ async fn run_agent_turn(
             let visible_clean = session::strip_think_blocks(&turn.content);
             let gen_toks = turn.perf.as_ref().map_or(0, |p| p.generated_tokens);
             let fin_label = turn.finish_reason.as_deref().unwrap_or("stop");
+            let missing_answer = !printed_non_ws.get()
+                || (unclosed_think && hit_length)
+                || (!unclosed_think && visible_clean.trim().is_empty());
 
             // Case 1: Model finished speaking (`finish_reason=stop`) but omitted `</think>`, so
             // compact mode hid its answer. Recover and render the text cleanly immediately!
-            if !printed_any.get() && unclosed_think && !hit_length {
+            if !printed_non_ws.get() && unclosed_think && !hit_length {
                 let recovered = trimmed_raw
                     .strip_prefix("<think>")
                     .or_else(|| trimmed_raw.strip_prefix("[THINK]"))
@@ -1045,15 +1103,16 @@ async fn run_agent_turn(
                         }
                         continue;
                     }
+                    finished_normally = true;
                     break;
                 }
             }
 
-            // Case 2: No visible text was printed (e.g. `<think>` exhausted `max_tokens`/`max_seq`,
-            // closed `</think>` then stopped empty, or immediate EOS). Auto-retry ONCE with
-            // `effort=off` (which emits `<think></think>` so the model answers directly) instead
-            // of silently dropping back to the prompt!
-            if !printed_any.get() && (hit_length || visible_clean.is_empty() || unclosed_think) {
+            // Case 2: No visible non-whitespace answer was printed (e.g. `<think>` exhausted
+            // `max_tokens`/`max_seq`, emitted `<think>...</think>\n\n` then stopped, or immediate EOS).
+            // Auto-retry ONCE with `effort=off` (which emits `<think></think>` so the model answers
+            // directly) instead of silently dropping back to the prompt!
+            if missing_answer && (hit_length || visible_clean.trim().is_empty() || unclosed_think) {
                 if !empty_retry_used {
                     empty_retry_used = true;
                     step_effort_override = Some("off");
@@ -1080,6 +1139,7 @@ async fn run_agent_turn(
                         "Model returned no visible output ({gen_toks} tok, finish={fin_label}). Try /effort low, /ctx 32k, or /clear."
                     ))
                 );
+                finished_normally = true;
                 break;
             }
 
@@ -1106,6 +1166,7 @@ async fn run_agent_turn(
                 }
                 continue;
             }
+            finished_normally = true;
             break;
         }
 
@@ -1137,7 +1198,8 @@ async fn run_agent_turn(
         // so a 5-tool burst avoids 5 OS thread spawns + 10 raw-mode `tcsetattr` transitions!)
         let tool_cancel = Arc::new(AtomicBool::new(false));
         let mut tool_guard: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
-        for tc in &turn.tool_calls {
+        let mut cancelled_tools = false;
+        for (tc_idx, tc) in turn.tool_calls.iter().enumerate() {
             let parsed_args: serde_json::Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
             let is_write = matches!(tc.name.as_str(), "edit_file" | "write_file" | "run_command");
@@ -1212,8 +1274,25 @@ async fn run_agent_turn(
                     stop_flag.store(true, Ordering::Relaxed);
                     let _ = handle.join();
                 }
+                // Record cancellation tool outputs for remaining tool_calls so conversation history
+                // stays structurally valid (every assistant tool_call has a matching tool response!).
+                for rem_tc in &turn.tool_calls[tc_idx..] {
+                    let cancel_msg = serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": rem_tc.id,
+                        "name": rem_tc.name,
+                        "content": "Tool execution cancelled by user (Esc)."
+                    });
+                    messages.push(cancel_msg.clone());
+                    if let Some(st) = store
+                        && !session_id.is_empty()
+                    {
+                        let _ = st.append_message(session_id, &cancel_msg);
+                    }
+                }
                 typeahead.clear_all();
                 println!("{}", theme::warn_msg("Tool cancelled (Esc)."));
+                cancelled_tools = true;
                 break;
             }
 
@@ -1252,6 +1331,10 @@ async fn run_agent_turn(
             stop_flag.store(true, Ordering::Relaxed);
             let _ = handle.join();
         }
+        if cancelled_tools {
+            finished_normally = true;
+            break 'steps;
+        }
 
         // Inject any Alt-M live steering messages right after the tool step so the model works them in!
         let steers = typeahead.pop_steer_all();
@@ -1269,6 +1352,12 @@ async fn run_agent_turn(
                 let _ = st.append_message(session_id, &steer_msg);
             }
         }
+    }
+    if !finished_normally {
+        println!(
+            "{}",
+            theme::warn_msg("Reached 24-step agent turn limit — send another message to continue.")
+        );
     }
     Ok(())
 }

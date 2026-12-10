@@ -981,7 +981,8 @@ impl Sampler {
             return logits
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, &l)| (i, if l.is_finite() { l } else { f32::NEG_INFINITY }))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(i, _)| i as u32)
                 .unwrap_or(0);
         }
@@ -990,7 +991,10 @@ impl Sampler {
         let mut pairs: Vec<(u32, f32)> = logits
             .iter()
             .enumerate()
-            .map(|(i, &l)| (i as u32, l * inv_t))
+            .map(|(i, &l)| {
+                let v = if l.is_finite() { l * inv_t } else { f32::NEG_INFINITY };
+                (i as u32, v)
+            })
             .collect();
         let k = self.cfg.top_k.max(1).min(pairs.len());
         if k < pairs.len() {

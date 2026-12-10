@@ -483,6 +483,17 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
             elif "turn1" in last_user and eff == "off":
                 send_evt({"choices": [{"delta": {"content": "Recovered direct answer after length retry."}}]})
                 send_evt({"choices": [{"delta": {}, "finish_reason": "stop"}], "nk_perf": {"prompt_tokens": 100, "generated_tokens": 12, "decode_tok_s": 50.0, "max_seq_len": 65536}})
+            elif "turn3" in last_user and eff != "off":
+                # Simulate `</think>\n\n` followed by EOS (whitespace-only visible output!)
+                send_evt({"choices": [{"delta": {"content": "<think>thinking done</think>\n\n"}}]})
+                send_evt({"choices": [{"delta": {}, "finish_reason": "stop"}], "nk_perf": {"prompt_tokens": 130, "generated_tokens": 10, "decode_tok_s": 50.0, "max_seq_len": 65536}})
+            elif "turn3" in last_user and eff == "off":
+                send_evt({"choices": [{"delta": {"content": "Recovered after whitespace-only think."}}]})
+                send_evt({"choices": [{"delta": {}, "finish_reason": "stop"}], "nk_perf": {"prompt_tokens": 130, "generated_tokens": 9, "decode_tok_s": 50.0, "max_seq_len": 65536}})
+            elif "turn4" in last_user:
+                # Simulate server crash/drop mid-<think> without [DONE] or nk_perf!
+                send_evt({"choices": [{"delta": {"content": "<think>partial crash"}}]})
+                return
             else:
                 # Simulate model omitting `</think>` on a normal `finish_reason="stop"` turn!
                 send_evt({"choices": [{"delta": {"content": "<think>Direct answer emitted without closing tag."}}]})
@@ -529,6 +540,14 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
         os.write(m3, b"turn2 test\r")
         assert drain3_until(b"Direct answer emitted without closing tag.", 3.0), (
             f"Recovery on omitted </think> with stop failed! out={cap3.decode('utf-8','replace')[-500:]}"
+        )
+        os.write(m3, b"turn3 ws\r")
+        assert drain3_until(b"Recovered after whitespace-only think.", 3.0), (
+            f"Recovery on </think>\\n\\n whitespace-only failed! out={cap3.decode('utf-8','replace')[-500:]}"
+        )
+        os.write(m3, b"turn4 drop\r")
+        assert drain3_until(b"unexpectedly mid-response", 3.0), (
+            f"Mid-stream SSE drop did not surface explicit error! out={cap3.decode('utf-8','replace')[-500:]}"
         )
         os.write(m3, b"/exit\r")
         proc3.wait(timeout=3.0)

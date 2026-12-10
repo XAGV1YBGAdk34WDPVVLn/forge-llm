@@ -171,6 +171,7 @@ impl NkClient {
             return Err(format!("server error {st}: {txt}"));
         }
 
+        let mut raw_tail: Vec<u8> = Vec::with_capacity(8);
         let mut buf = String::with_capacity(4096);
         let mut batch_text = String::with_capacity(512);
         let mut content = String::new();
@@ -202,9 +203,85 @@ impl NkClient {
                 }
             };
             let Some(chunk) = next_chunk else {
+                // Flush any leftover UTF-8 bytes and trailing non-newline SSE line on EOF.
+                if !raw_tail.is_empty() {
+                    buf.push_str(&String::from_utf8_lossy(&raw_tail));
+                    raw_tail.clear();
+                }
+                if !buf.trim().is_empty() {
+                    buf.push('\n');
+                } else {
+                    break;
+                }
+                // Process final buffered line(s), then exit loop.
+                let mut consumed = 0usize;
+                batch_text.clear();
+                while let Some(rel) = buf[consumed..].find('\n') {
+                    let line = buf[consumed..consumed + rel].trim();
+                    consumed += rel + 1;
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data == "[DONE]" {
+                        saw_done = true;
+                        continue;
+                    }
+                    if let Ok(evt) = serde_json::from_str::<serde_json::Value>(data) {
+                        if let Some(err) = evt.get("error") {
+                            return Err(format!("server error: {err}"));
+                        }
+                        if let Some(c) = evt
+                            .pointer("/choices/0/delta/content")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            content.push_str(c);
+                            batch_text.push_str(c);
+                        }
+                        if let Some(fr) = evt
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            finish_reason = Some(fr.to_string());
+                        }
+                    }
+                }
+                if !batch_text.is_empty() {
+                    on_text(&batch_text);
+                }
                 break;
             };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            // UTF-8-safe chunk decode: carry incomplete trailing multibyte sequences (1-3 bytes)
+            // across TCP packet boundaries so Unicode never corrupts into U+FFFD!
+            let bytes_slice: &[u8] = if raw_tail.is_empty() {
+                &chunk
+            } else {
+                raw_tail.extend_from_slice(&chunk);
+                &raw_tail
+            };
+            match std::str::from_utf8(bytes_slice) {
+                Ok(s) => {
+                    buf.push_str(s);
+                    raw_tail.clear();
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        buf.push_str(&String::from_utf8_lossy(&bytes_slice[..valid]));
+                    }
+                    if e.error_len().is_none() {
+                        // Incomplete UTF-8 sequence at end of TCP packet: carry into next chunk.
+                        let rem = bytes_slice[valid..].to_vec();
+                        raw_tail = rem;
+                    } else {
+                        // Truly invalid byte sequence: lossy-decode the rest.
+                        buf.push_str(&String::from_utf8_lossy(&bytes_slice[valid..]));
+                        raw_tail.clear();
+                    }
+                }
+            }
             let mut consumed = 0usize;
             batch_text.clear();
             while let Some(rel) = buf[consumed..].find('\n') {
@@ -365,10 +442,15 @@ impl NkClient {
         }
 
         let tool_calls: Vec<ToolCallDelta> = tc_map.into_iter().filter(|t| !t.name.is_empty()).collect();
-        if !cancelled && !saw_done && content.is_empty() && tool_calls.is_empty() && perf.is_none() {
-            return Err(
-                "server closed SSE stream before responding (run `docker logs --tail 30 nulkast-llm-ui` — possible GPU OOM, CUDA fault, or container restart)".into()
-            );
+        if !cancelled && !saw_done && tool_calls.is_empty() && perf.is_none() && finish_reason.is_none() {
+            let stage = if content.is_empty() {
+                "before responding"
+            } else {
+                "unexpectedly mid-response"
+            };
+            return Err(format!(
+                "server closed SSE stream {stage} (run `docker logs --tail 30 nulkast-llm-ui` — possible GPU OOM, CUDA fault, or container restart)"
+            ));
         }
 
         Ok(StreamTurnResult {
