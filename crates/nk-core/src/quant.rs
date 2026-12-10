@@ -88,6 +88,27 @@ pub fn dequantize_row(dtype: DType, raw: &[u8], out: &mut [f32]) -> Result<()> {
                 }
             }
         }
+        DType::IQ4XS => {
+            // llama.cpp `block_iq4_xs` (136 bytes / 256 elements):
+            //   d: f16 [0..2], scales_h: u16 [2..4], scales_l: [u8; 4] [4..8], qs: [u8; 128] [8..136]
+            for (blk, dst) in raw.chunks_exact(136).zip(out.chunks_exact_mut(256)) {
+                let d = f16_to_f32(read_u16_le(&blk[0..2]));
+                let scales_h = read_u16_le(&blk[2..4]);
+                let scales_l = &blk[4..8];
+                let qs = &blk[8..136];
+                for ib in 0..8 {
+                    let lo4 = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32;
+                    let hi2 = (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                    let dl = d * ((lo4 | hi2) - 32) as f32;
+                    let q = &qs[ib * 16..(ib + 1) * 16];
+                    let base = ib * 32;
+                    for j in 0..16 {
+                        dst[base + j] = dl * (KVALUES_IQ4NL[(q[j] & 0x0F) as usize] as f32);
+                        dst[base + 16 + j] = dl * (KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32);
+                    }
+                }
+            }
+        }
         DType::Q4_1 => {
             for (blk, dst) in raw.chunks_exact(20).zip(out.chunks_exact_mut(32)) {
                 let d = f16_to_f32(read_u16_le(&blk[0..2]));
@@ -323,6 +344,28 @@ pub fn vec_dot_scalar(dtype: DType, raw: &[u8], x: &[f32]) -> Result<f32> {
                     local += lo * xs[i] + hi * xs[i + 16];
                 }
                 sum += local * d;
+            }
+        }
+        DType::IQ4XS => {
+            for (blk, xs) in raw.chunks_exact(136).zip(x.chunks_exact(256)) {
+                let d = f16_to_f32(read_u16_le(&blk[0..2]));
+                let scales_h = read_u16_le(&blk[2..4]);
+                let scales_l = &blk[4..8];
+                let qs = &blk[8..136];
+                for ib in 0..8 {
+                    let lo4 = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32;
+                    let hi2 = (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                    let dl = d * ((lo4 | hi2) - 32) as f32;
+                    let q = &qs[ib * 16..(ib + 1) * 16];
+                    let xb = &xs[ib * 32..(ib + 1) * 32];
+                    let mut local = 0.0f32;
+                    for j in 0..16 {
+                        let lo = KVALUES_IQ4NL[(q[j] & 0x0F) as usize] as f32;
+                        let hi = KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32;
+                        local += lo * xb[j] + hi * xb[j + 16];
+                    }
+                    sum += local * dl;
+                }
             }
         }
         DType::Q4_1 => {
@@ -1832,6 +1875,30 @@ mod q8k_tests {
             max_f32_diff / max_abs_f32 < 0.03,
             "moe_q4_k_expert_batch mismatch vs FP32 ref: rel={} max_diff={max_f32_diff} max_abs={max_abs_f32}",
             max_f32_diff / max_abs_f32
+        );
+    }
+
+    #[test]
+    fn iq4_xs_dequant_matches_vec_dot() {
+        let mut blk = vec![0u8; 136];
+        // d = 0.5 (f16 = 0x3800)
+        blk[0..2].copy_from_slice(&0x3800u16.to_le_bytes());
+        // scales_h: mixed 2-bit high scale bits
+        blk[2..4].copy_from_slice(&0xA5C3u16.to_le_bytes());
+        // scales_l: 4-bit low scale bits
+        blk[4..8].copy_from_slice(&[0x37, 0x92, 0xE1, 0x4B]);
+        for (i, b) in blk[8..136].iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF) as u8;
+        }
+        let x: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.17).sin()).collect();
+        let mut deq = vec![0.0f32; 256];
+        dequantize_row(DType::IQ4XS, &blk, &mut deq).unwrap();
+        let ref_dot: f32 = deq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        let fast_dot = vec_dot_scalar(DType::IQ4XS, &blk, &x).unwrap();
+        let rel = (ref_dot - fast_dot).abs() / ref_dot.abs().max(1.0);
+        assert!(
+            rel < 1e-5,
+            "IQ4_XS parity mismatch: ref={ref_dot} fast={fast_dot} rel={rel}"
         );
     }
 }

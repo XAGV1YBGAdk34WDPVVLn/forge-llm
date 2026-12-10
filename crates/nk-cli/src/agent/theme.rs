@@ -188,6 +188,17 @@ impl StreamColorizer {
 
         while !self.tag_buf.is_empty() {
             if !self.in_think {
+                // Strip stray closing tags if a template prefilled `<think>` without echoing it.
+                if let Some((cidx, ctag)) = CLOSE
+                    .iter()
+                    .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
+                    .min_by_key(|(i, _)| *i)
+                    && OPEN.iter().all(|&o| self.tag_buf.find(o).is_none_or(|oi| cidx < oi))
+                {
+                    visible.push_str(&self.tag_buf[..cidx]);
+                    self.tag_buf.drain(..cidx + ctag.len());
+                    continue;
+                }
                 if let Some((idx, tag)) = OPEN
                     .iter()
                     .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
@@ -198,7 +209,8 @@ impl StreamColorizer {
                     self.in_think = true;
                     continue;
                 }
-                let hold = Self::trailing_tag_prefix_len(&self.tag_buf, OPEN);
+                let hold = Self::trailing_tag_prefix_len(&self.tag_buf, OPEN)
+                    .max(Self::trailing_tag_prefix_len(&self.tag_buf, CLOSE));
                 let safe = self.tag_buf.len() - hold;
                 if safe > 0 {
                     visible.push_str(&self.tag_buf[..safe]);

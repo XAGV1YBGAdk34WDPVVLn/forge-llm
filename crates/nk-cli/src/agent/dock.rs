@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::theme::{self, CYAN, DIM, GRAY, GREEN, MAGENTA, YELLOW};
+use super::theme::{self, CYAN, DIM, GRAY, MAGENTA, YELLOW};
 use super::tools::ActiveCommandHandle;
 use super::typeahead::TypeaheadQueue;
 
@@ -221,24 +221,32 @@ impl DockTerminal {
         if now.duration_since(self.last_render) < Duration::from_millis(100) {
             return;
         }
+        #[cfg(unix)]
+        let max_cols = tty_ffi::terminal_size().0.saturating_sub(2).max(20);
+        #[cfg(not(unix))]
+        let max_cols = 98usize;
+
         let v_tag = if verbose { "verbose" } else { "compact" };
         let ta_badge = typeahead.status_badge();
-        let ta_part = if ta_badge.is_empty() {
-            String::new()
-        } else if typeahead.steer_count() > 0 {
-            format!(" │ {}", theme::paint(MAGENTA, &ta_badge))
+        let plain_body = if ta_badge.is_empty() {
+            format!("  {} · {} · {} · {}  (^O · Alt-M · Esc)", self.model_short, self.mode, v_tag, self.status_text)
         } else {
-            format!(" │ {}", theme::paint(YELLOW, &ta_badge))
+            format!("  {} · {} · {} │ {}", self.model_short, v_tag, self.status_text, ta_badge)
         };
-        let bar = format!(
-            "  {} · {} · {} · {}{}  {}",
-            theme::paint(CYAN, &self.model_short),
-            theme::paint(GREEN, &self.mode),
-            theme::paint(YELLOW, v_tag),
-            theme::paint(GRAY, &self.status_text),
-            ta_part,
-            theme::paint(&format!("{DIM}{GRAY}"), "(Alt-M steer · ↑ recall · ^O expand · Esc stop)")
-        );
+        let fitted: String = if plain_body.chars().count() > max_cols {
+            let mut s: String = plain_body.chars().take(max_cols.saturating_sub(1)).collect();
+            s.push('…');
+            s
+        } else {
+            plain_body
+        };
+        let bar = if typeahead.steer_count() > 0 {
+            theme::paint(MAGENTA, &fitted)
+        } else if !ta_badge.is_empty() {
+            theme::paint(YELLOW, &fitted)
+        } else {
+            theme::paint(CYAN, &fitted)
+        };
         if bar == self.last_frame {
             return;
         }

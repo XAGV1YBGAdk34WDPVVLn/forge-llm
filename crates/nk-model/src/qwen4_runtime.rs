@@ -18,6 +18,7 @@ use nk_backend::{DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams, GpuGra
 use nk_core::quant::{
     BlockQ8K, MoeVnniScratch, dequantize_row, moe_q4_k_down_accum_rows_cpu,
     moe_q4_k_expert_batch_out_cpu, moe_q4_k_gate_up_silu_block256_cpu, quantize_row_q8_k,
+    vec_dot_scalar,
 };
 use nk_core::{DType, NkError, Result, TensorView};
 use nk_gguf::{GgufFile, TensorHandle};
@@ -1201,7 +1202,10 @@ impl Qwen4ModelWeights {
             let h_up = gguf.tensor_handle(&format!("blk.{l}.ffn_up_exps.weight"))?;
             let h_down = gguf.tensor_handle(&format!("blk.{l}.ffn_down_exps.weight"))?;
 
-            let moe = if tier0_loaded < n_tier0 {
+            let is_pure_q4k = h_gate.dtype == DType::Q4K
+                && h_up.dtype == DType::Q4K
+                && h_down.dtype == DType::Q4K;
+            let moe = if is_pure_q4k && tier0_loaded < n_tier0 {
                 let tg = gguf.tensor_from_handle(&h_gate);
                 let tu = gguf.tensor_from_handle(&h_up);
                 let td = gguf.tensor_from_handle(&h_down);
@@ -2653,19 +2657,33 @@ fn forward_qwen4_batch(
                     *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 }
 
-                quantize_row_q8_k(&st.h_x_decode, &mut st.h_x_q8k);
-                qw.cpu_pool.run_moe_q4_k_decode(
-                    tg.data,
-                    tu.data,
-                    td.data,
-                    &st.h_x_q8k,
-                    &top_idx_i32[..k_used],
-                    &st.h_top_w,
-                    qcfg.exp_ff,
-                    dim,
-                    &mut st.h_act_q8k,
-                    &mut st.h_moe_out,
-                );
+                if tg.dtype == DType::Q4K && tu.dtype == DType::Q4K && td.dtype == DType::Q4K {
+                    quantize_row_q8_k(&st.h_x_decode, &mut st.h_x_q8k);
+                    qw.cpu_pool.run_moe_q4_k_decode(
+                        tg.data,
+                        tu.data,
+                        td.data,
+                        &st.h_x_q8k,
+                        &top_idx_i32[..k_used],
+                        &st.h_top_w,
+                        qcfg.exp_ff,
+                        dim,
+                        &mut st.h_act_q8k,
+                        &mut st.h_moe_out,
+                    );
+                } else {
+                    run_moe_generic_cpu_decode(
+                        &tg,
+                        &tu,
+                        &td,
+                        &st.h_x_decode,
+                        &top_idx_i32[..k_used],
+                        &st.h_top_w,
+                        qcfg.exp_ff,
+                        dim,
+                        &mut st.h_moe_out,
+                    )?;
+                }
                 gpu.upload_decode_x_async(st.d_block_out, &st.h_moe_out)?;
                 if j < st.t1_bridge_graphs.len() {
                     gpu.graph_launch(st.t1_bridge_graphs[j])?;
@@ -3152,19 +3170,33 @@ fn forward_qwen4_batch(
                         *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     }
 
-                    quantize_row_q8_k(&st.h_x_decode, &mut st.h_x_q8k);
-                    qw.cpu_pool.run_moe_q4_k_decode(
-                        tg.data,
-                        tu.data,
-                        td.data,
-                        &st.h_x_q8k,
-                        &top_idx_i32[..k_used],
-                        &st.h_top_w,
-                        qcfg.exp_ff,
-                        dim,
-                        &mut st.h_act_q8k,
-                        &mut st.h_moe_out,
-                    );
+                    if tg.dtype == DType::Q4K && tu.dtype == DType::Q4K && td.dtype == DType::Q4K {
+                        quantize_row_q8_k(&st.h_x_decode, &mut st.h_x_q8k);
+                        qw.cpu_pool.run_moe_q4_k_decode(
+                            tg.data,
+                            tu.data,
+                            td.data,
+                            &st.h_x_q8k,
+                            &top_idx_i32[..k_used],
+                            &st.h_top_w,
+                            qcfg.exp_ff,
+                            dim,
+                            &mut st.h_act_q8k,
+                            &mut st.h_moe_out,
+                        );
+                    } else {
+                        run_moe_generic_cpu_decode(
+                            &tg,
+                            &tu,
+                            &td,
+                            &st.h_x_decode,
+                            &top_idx_i32[..k_used],
+                            &st.h_top_w,
+                            qcfg.exp_ff,
+                            dim,
+                            &mut st.h_moe_out,
+                        )?;
+                    }
                     gpu.upload_decode_x_async(st.d_block_out, &st.h_moe_out)?;
                     gpu.gpu_shared_expert_gate_add(
                         st.d_cur,
@@ -3239,7 +3271,10 @@ fn forward_qwen4_batch(
                     let h_out = &mut st.h_pre_out[..batch * dim];
                     h_out.fill(0.0);
 
-                    if let Some(ppool) = &qw.prefill_pool {
+                    let is_pure_q4k = tg.dtype == DType::Q4K
+                        && tu.dtype == DType::Q4K
+                        && td.dtype == DType::Q4K;
+                    if is_pure_q4k && let Some(ppool) = &qw.prefill_pool {
                         ppool.run_moe_q4_k_prefill(
                             tg.data,
                             tu.data,
@@ -3256,6 +3291,20 @@ fn forward_qwen4_batch(
                             dim,
                             qcfg.exp_ff,
                         );
+                    } else if !is_pure_q4k {
+                        run_moe_generic_cpu_prefill(
+                            &tg,
+                            &tu,
+                            &td,
+                            h_x,
+                            h_out,
+                            &active_exps,
+                            &exp_off,
+                            &flat_toks,
+                            &flat_ws,
+                            dim,
+                            qcfg.exp_ff,
+                        )?;
                     }
 
                     gpu.upload_f32(st.d_block_out, h_out)?;
@@ -3554,6 +3603,150 @@ where
         decode_ms,
         text: full_text,
     })
+}
+
+/// Generic multi-threaded CPU MoE decode for mixed-quant layers (e.g. Unsloth `UD-Q4_K_M`
+/// combining `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` experts). Runs in parallel across active experts.
+#[allow(clippy::too_many_arguments)]
+fn run_moe_generic_cpu_decode(
+    tg: &nk_core::TensorView<'_>,
+    tu: &nk_core::TensorView<'_>,
+    td: &nk_core::TensorView<'_>,
+    x: &[f32],
+    top_idx: &[i32],
+    top_w: &[f32],
+    exp_ff: usize,
+    dim: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    let gate_rb = tg.dtype.byte_size(dim)?;
+    let up_rb = tu.dtype.byte_size(dim)?;
+    let down_rb = td.dtype.byte_size(exp_ff)?;
+    let gate_eb = exp_ff * gate_rb;
+    let up_eb = exp_ff * up_rb;
+    let down_eb = dim * down_rb;
+
+    let k = top_idx.len();
+    let partials: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(k);
+        for slot in 0..k {
+            let eid = top_idx[slot];
+            let w = top_w[slot];
+            handles.push(s.spawn(move || -> Result<Vec<f32>> {
+                if eid < 0 {
+                    return Ok(vec![0.0f32; dim]);
+                }
+                let e = eid as usize;
+                let g_base = e * gate_eb;
+                let u_base = e * up_eb;
+                let d_base = e * down_eb;
+                let mut act = vec![0.0f32; exp_ff];
+                for r in 0..exp_ff {
+                    let gv = vec_dot_scalar(tg.dtype, &tg.data[g_base + r * gate_rb..g_base + (r + 1) * gate_rb], x)?;
+                    let uv = vec_dot_scalar(tu.dtype, &tu.data[u_base + r * up_rb..u_base + (r + 1) * up_rb], x)?;
+                    act[r] = (gv / (1.0 + (-gv).exp())) * uv;
+                }
+                let mut local_out = vec![0.0f32; dim];
+                for r in 0..dim {
+                    let dv = vec_dot_scalar(td.dtype, &td.data[d_base + r * down_rb..d_base + (r + 1) * down_rb], &act)?;
+                    local_out[r] = w * dv;
+                }
+                Ok(local_out)
+            }));
+        }
+        let mut res = Vec::with_capacity(k);
+        for h in handles {
+            res.push(h.join().expect("generic moe decode worker panicked")?);
+        }
+        Ok::<_, NkError>(res)
+    })?;
+
+    out.fill(0.0);
+    for p in &partials {
+        for (o, &v) in out.iter_mut().zip(p.iter()) {
+            *o += v;
+        }
+    }
+    Ok(())
+}
+
+/// Generic multi-threaded CPU MoE prefill for mixed-quant layers (`IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K`).
+#[allow(clippy::too_many_arguments)]
+fn run_moe_generic_cpu_prefill(
+    tg: &nk_core::TensorView<'_>,
+    tu: &nk_core::TensorView<'_>,
+    td: &nk_core::TensorView<'_>,
+    h_x: &[f32],
+    h_out: &mut [f32],
+    active_exps: &[usize],
+    exp_off: &[usize],
+    flat_toks: &[u32],
+    flat_ws: &[f32],
+    dim: usize,
+    exp_ff: usize,
+) -> Result<()> {
+    let gate_rb = tg.dtype.byte_size(dim)?;
+    let up_rb = tu.dtype.byte_size(dim)?;
+    let down_rb = td.dtype.byte_size(exp_ff)?;
+    let gate_eb = exp_ff * gate_rb;
+    let up_eb = exp_ff * up_rb;
+    let down_eb = dim * down_rb;
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 16))
+        .unwrap_or(8);
+    let cursor = AtomicUsize::new(0);
+    let out_len = h_out.len();
+    let partials: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let cur = &cursor;
+            handles.push(s.spawn(move || -> Result<Vec<f32>> {
+                let mut local = vec![0.0f32; out_len];
+                let mut act = vec![0.0f32; exp_ff];
+                loop {
+                    let idx = cur.fetch_add(1, Ordering::Relaxed);
+                    if idx >= active_exps.len() {
+                        break;
+                    }
+                    let eid = active_exps[idx];
+                    let g_base = eid * gate_eb;
+                    let u_base = eid * up_eb;
+                    let d_base = eid * down_eb;
+                    let beg = exp_off[eid];
+                    let end = exp_off[eid + 1];
+                    for p in beg..end {
+                        let tok = flat_toks[p] as usize;
+                        let w = flat_ws[p];
+                        let xt = &h_x[tok * dim..(tok + 1) * dim];
+                        for r in 0..exp_ff {
+                            let gv = vec_dot_scalar(tg.dtype, &tg.data[g_base + r * gate_rb..g_base + (r + 1) * gate_rb], xt)?;
+                            let uv = vec_dot_scalar(tu.dtype, &tu.data[u_base + r * up_rb..u_base + (r + 1) * up_rb], xt)?;
+                            act[r] = (gv / (1.0 + (-gv).exp())) * uv;
+                        }
+                        let dst = &mut local[tok * dim..(tok + 1) * dim];
+                        for r in 0..dim {
+                            let dv = vec_dot_scalar(td.dtype, &td.data[d_base + r * down_rb..d_base + (r + 1) * down_rb], &act)?;
+                            dst[r] += w * dv;
+                        }
+                    }
+                }
+                Ok(local)
+            }));
+        }
+        let mut res = Vec::with_capacity(n_threads);
+        for h in handles {
+            res.push(h.join().expect("generic moe prefill worker panicked")?);
+        }
+        Ok::<_, NkError>(res)
+    })?;
+
+    for p in &partials {
+        for (o, &v) in h_out.iter_mut().zip(p.iter()) {
+            *o += v;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

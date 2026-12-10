@@ -19,6 +19,7 @@ pub enum DType {
     Q6K = 14,
     Q8K = 15,
     IQ4NL = 20,
+    IQ4XS = 23,
     BF16 = 30,
 }
 
@@ -40,6 +41,7 @@ impl DType {
             14 => Ok(Self::Q6K),
             15 => Ok(Self::Q8K),
             20 => Ok(Self::IQ4NL),
+            23 => Ok(Self::IQ4XS),
             30 => Ok(Self::BF16),
             other => Err(NkError::UnsupportedDType(format!("ggml type id {other}"))),
         }
@@ -50,7 +52,7 @@ impl DType {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 | Self::IQ4NL => 32,
-            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => 256,
+            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K | Self::IQ4XS => 256,
         }
     }
 
@@ -71,6 +73,7 @@ impl DType {
             Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Q8K => 292,
+            Self::IQ4XS => 136,
         }
     }
 

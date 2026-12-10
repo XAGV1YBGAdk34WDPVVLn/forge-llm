@@ -20,10 +20,16 @@ const DEFAULT_SYSTEM_PROMPT: &str = "You are NulKast, a concise, accurate local 
 Use the available workspace tools to inspect files before editing them. Make clean, minimal changes.";
 
 fn short_model(name: &str) -> String {
-    let tail = name.rsplit('/').next().unwrap_or(name);
-    let tail = tail.strip_prefix("ollama:").unwrap_or(tail);
-    if tail.chars().count() > 26 {
-        let head: String = tail.chars().take(25).collect();
+    let mut tail = name.rsplit('/').next().unwrap_or(name);
+    if let Some(after_colon) = tail.rsplit(':').next()
+        && after_colon.ends_with(".gguf")
+    {
+        tail = after_colon.trim_end_matches(".gguf");
+    } else {
+        tail = tail.strip_prefix("ollama:").unwrap_or(tail);
+    }
+    if tail.chars().count() > 24 {
+        let head: String = tail.chars().take(23).collect();
         format!("{head}…")
     } else {
         tail.to_string()

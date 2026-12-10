@@ -1084,7 +1084,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 grammar: grammar_constraint.clone(),
                 ..Default::default()
             };
-            let prefilled_think = prompt.ends_with("<think>");
+            let prefilled_think = prompt.trim_end().ends_with("<think>");
             let mut full_out = if prefilled_think {
                 "<think>".to_owned()
             } else {
