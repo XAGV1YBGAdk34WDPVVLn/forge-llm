@@ -278,15 +278,18 @@ docker run -d \
   nulkast-llm-dev:cpu \
   /workspace/target/release/nk serve >/dev/null
 
-# 6. Install `nk` CLI symlink into ~/.local/bin (prefer native Rust binary when runnable on host)
+# 6. Install `nk` CLI into ~/.local/bin (export native Rust binary from Docker volume when runnable on host)
 mkdir -p "$HOME/.local/bin"
 chmod +x "$REPO_DIR/tools/nk_shell.py"
-if [[ -x "$REPO_DIR/target/release/nk" ]] && "$REPO_DIR/target/release/nk" --version >/dev/null 2>&1; then
-  ln -sfn "$REPO_DIR/target/release/nk" "$HOME/.local/bin/nk"
+if docker cp "${CONTAINER_NAME}:/workspace/target/release/nk" "$HOME/.local/bin/nk.tmp" >/dev/null 2>&1 \
+  && chmod +x "$HOME/.local/bin/nk.tmp" \
+  && "$HOME/.local/bin/nk.tmp" --version >/dev/null 2>&1; then
+  mv -f "$HOME/.local/bin/nk.tmp" "$HOME/.local/bin/nk"
   ok "Installed native Rust 'nk' CLI -> $HOME/.local/bin/nk"
 else
+  rm -f "$HOME/.local/bin/nk.tmp"
   ln -sfn "$REPO_DIR/tools/nk_shell.py" "$HOME/.local/bin/nk"
-  ok "Installed 'nk' CLI -> $HOME/.local/bin/nk"
+  ok "Installed Python fallback 'nk' CLI -> $HOME/.local/bin/nk"
 fi
 
 if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
