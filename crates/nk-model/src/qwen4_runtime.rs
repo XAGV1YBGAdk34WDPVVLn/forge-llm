@@ -75,12 +75,15 @@ struct MoeCpuJob {
 unsafe impl Send for MoeCpuJob {}
 unsafe impl Sync for MoeCpuJob {}
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 struct SpinPoolShared {
-    generation: AtomicUsize,
-    p1_cursor: AtomicUsize,
-    p2_cursor: AtomicUsize,
-    phase1_done: AtomicUsize,
-    done_count: AtomicUsize,
+    generation: CachePadded<AtomicUsize>,
+    p1_cursor: CachePadded<AtomicUsize>,
+    p2_cursor: CachePadded<AtomicUsize>,
+    phase1_done: CachePadded<AtomicUsize>,
+    done_count: CachePadded<AtomicUsize>,
     sleeping_workers: AtomicUsize,
     shutdown: AtomicBool,
     job_ptr: AtomicPtr<MoeCpuJob>,
@@ -90,6 +93,7 @@ struct SpinPoolShared {
 
 struct CpuMoePool {
     n_threads: usize,
+    n_helpers: usize,
     shared: Arc<SpinPoolShared>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
@@ -110,20 +114,23 @@ impl CpuMoePool {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n >= 1)
             .unwrap_or_else(|| avail.clamp(4, 8));
+        // Main thread participates as Worker 0 so `n_threads == 8` spawns 7 helpers + main = 8 total
+        // active threads (ZERO 9-on-8 P-core oversubscription on Core Ultra 9 275HX!).
+        let n_helpers = n_threads.saturating_sub(1);
         let shared = Arc::new(SpinPoolShared {
-            generation: AtomicUsize::new(0),
-            p1_cursor: AtomicUsize::new(0),
-            p2_cursor: AtomicUsize::new(0),
-            phase1_done: AtomicUsize::new(0),
-            done_count: AtomicUsize::new(0),
+            generation: CachePadded(AtomicUsize::new(0)),
+            p1_cursor: CachePadded(AtomicUsize::new(0)),
+            p2_cursor: CachePadded(AtomicUsize::new(0)),
+            phase1_done: CachePadded(AtomicUsize::new(0)),
+            done_count: CachePadded(AtomicUsize::new(0)),
             sleeping_workers: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             job_ptr: AtomicPtr::new(std::ptr::null_mut()),
             sleep_mtx: Mutex::new(()),
             sleep_cv: Condvar::new(),
         });
-        let mut handles = Vec::with_capacity(n_threads);
-        for _tid in 0..n_threads {
+        let mut handles = Vec::with_capacity(n_helpers);
+        for _tid in 0..n_helpers {
             let s = Arc::clone(&shared);
             let nt = n_threads;
             handles.push(std::thread::spawn(move || {
@@ -131,7 +138,7 @@ impl CpuMoePool {
                 loop {
                     // Hybrid spin-wait (~80k spins ~= 0.8ms) keeps workers hot across all layers with ZERO syscalls!
                     let mut spins = 0u32;
-                    let mut cur_gen = s.generation.load(Ordering::Acquire);
+                    let mut cur_gen = s.generation.0.load(Ordering::Acquire);
                     while cur_gen == seen_gen && !s.shutdown.load(Ordering::Relaxed) {
                         if spins < 80_000 {
                             std::hint::spin_loop();
@@ -140,7 +147,7 @@ impl CpuMoePool {
                             let guard = s.sleep_mtx.lock().expect("moe spin sleep lock");
                             // Dekker SeqCst protocol: publish sleeping intent BEFORE re-checking `generation`!
                             s.sleeping_workers.fetch_add(1, Ordering::SeqCst);
-                            if s.generation.load(Ordering::SeqCst) == seen_gen
+                            if s.generation.0.load(Ordering::SeqCst) == seen_gen
                                 && !s.shutdown.load(Ordering::SeqCst)
                             {
                                 drop(s.sleep_cv.wait(guard).expect("moe spin sleep wait"));
@@ -148,22 +155,23 @@ impl CpuMoePool {
                             s.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                             spins = 0;
                         }
-                        cur_gen = s.generation.load(Ordering::Acquire);
+                        cur_gen = s.generation.0.load(Ordering::Acquire);
                     }
                     if s.shutdown.load(Ordering::Acquire) {
                         return;
                     }
                     seen_gen = cur_gen;
                     let jp = s.job_ptr.load(Ordering::Acquire);
-                    // SAFETY: Main thread keeps `MoeCpuJob` alive until `done_count == nt`.
+                    // SAFETY: Main thread keeps `MoeCpuJob` alive until `done_count == n_helpers`.
                     let job = unsafe { &*jp };
                     Self::run_fused_phases(job, &s, nt);
-                    s.done_count.fetch_add(1, Ordering::Release);
+                    s.done_count.0.fetch_add(1, Ordering::Release);
                 }
             }));
         }
         Self {
             n_threads,
+            n_helpers,
             shared,
             handles,
         }
@@ -179,14 +187,14 @@ impl CpuMoePool {
         let down_row_bytes = nb_ff * job.down_dt.block_bytes();
         let down_exp_bytes = job.dim * down_row_bytes;
 
-        // Phase 1: Dynamic work-stealing over `k * nb_ff` 256-row units (zero E-core straggler tail!)
+        // Phase 1: L1-local 256-row units (`k * nb_ff` units, zero cross-core act_f32 coherence traffic!)
         let total_units = job.k * nb_ff;
         // SAFETY: `x_q8k` points to `nb_dim` valid `BlockQ8K` blocks.
         let x_q8k = unsafe { std::slice::from_raw_parts(job.x_q8k, nb_dim) };
         let g_blk_bytes = 256 * gate_row_bytes;
         let u_blk_bytes = 256 * up_row_bytes;
         loop {
-            let unit = s.p1_cursor.fetch_add(1, Ordering::Relaxed);
+            let unit = s.p1_cursor.0.fetch_add(1, Ordering::Relaxed);
             if unit >= total_units {
                 break;
             }
@@ -215,13 +223,13 @@ impl CpuMoePool {
             );
         }
 
-        // Lock-free atomic spin barrier between Phase 1 and Phase 2 (~100 ns, ZERO futex!)
-        s.phase1_done.fetch_add(1, Ordering::AcqRel);
-        while s.phase1_done.load(Ordering::Acquire) < n_threads {
+        // Cache-line-isolated lock-free atomic spin barrier between Phase 1 and Phase 2 (~100 ns, ZERO futex!)
+        s.phase1_done.0.fetch_add(1, Ordering::AcqRel);
+        while s.phase1_done.0.load(Ordering::Acquire) < n_threads {
             std::hint::spin_loop();
         }
 
-        // Phase 2: Dynamic work-stealing over 64-row output chunks (sequential per-expert AVX2!)
+        // Phase 2: Dynamic work-stealing over 64-row output chunks (sequential per-expert AVX2+F16C!)
         const CHUNK_ROWS: usize = 64;
         // SAFETY: `w_down` holds `w_down_len` bytes, `act_q8k` holds `k * nb_ff` blocks.
         let (wd, act) = unsafe {
@@ -231,7 +239,7 @@ impl CpuMoePool {
             )
         };
         loop {
-            let r_beg = s.p2_cursor.fetch_add(CHUNK_ROWS, Ordering::Relaxed);
+            let r_beg = s.p2_cursor.0.fetch_add(CHUNK_ROWS, Ordering::Relaxed);
             if r_beg >= job.dim {
                 break;
             }
@@ -294,19 +302,21 @@ impl CpuMoePool {
             out: out.as_mut_ptr(),
         };
 
-        self.shared.p1_cursor.store(0, Ordering::Relaxed);
-        self.shared.p2_cursor.store(0, Ordering::Relaxed);
-        self.shared.phase1_done.store(0, Ordering::Relaxed);
-        self.shared.done_count.store(0, Ordering::Relaxed);
+        self.shared.p1_cursor.0.store(0, Ordering::Relaxed);
+        self.shared.p2_cursor.0.store(0, Ordering::Relaxed);
+        self.shared.phase1_done.0.store(0, Ordering::Relaxed);
+        self.shared.done_count.0.store(0, Ordering::Relaxed);
         self.shared.job_ptr.store(&mut job as *mut MoeCpuJob, Ordering::Release);
         // Dekker SeqCst protocol: publish `generation` BEFORE checking `sleeping_workers`!
-        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.generation.0.fetch_add(1, Ordering::SeqCst);
         // Zero-mutex fast path when workers are already spinning during active decode!
         if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
             let _g = self.shared.sleep_mtx.lock().expect("moe wake lock");
             self.shared.sleep_cv.notify_all();
         }
-        while self.shared.done_count.load(Ordering::Acquire) < self.n_threads {
+        // Main thread participates as Worker 0 (zero idle spin on P-core, L1-hot `x_q8k`!)
+        Self::run_fused_phases(&job, &self.shared, self.n_threads);
+        while self.shared.done_count.0.load(Ordering::Acquire) < self.n_helpers {
             std::hint::spin_loop();
         }
         self.shared.job_ptr.store(std::ptr::null_mut(), Ordering::Relaxed);
@@ -425,7 +435,7 @@ impl CpuPrefillPool {
                     let mut spins = 0u32;
                     let mut cur_gen = s.generation.load(Ordering::Acquire);
                     while cur_gen == seen_gen && !s.shutdown.load(Ordering::Relaxed) {
-                        if spins < 40_000 {
+                        if spins < 2_000 {
                             std::hint::spin_loop();
                             spins += 1;
                         } else {

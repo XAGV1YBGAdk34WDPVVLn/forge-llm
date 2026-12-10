@@ -3848,20 +3848,25 @@ impl GpuBackend for CudaBackend {
             );
         }
 
-        // Prefill (`batch >= 16`): INT8 Tensor Core `mma.m16n8k32` Expert-Grouped Q4_K MoE (~5x faster than scalar dp4a!)
+        // Prefill (`batch >= 16`): INT8 Tensor Core `mma.m16n8k32` Expert-Grouped Q4_K Gate+Up (~5x faster than dp4a!)
+        // Supports both pure `Q4_K/Q4_K/Q4_K` (TC down) AND Unsloth `Q4_K/Q4_K/{Q5_K,Q6_K}` (TC gate+up + Q8_1 down)!
         let align256 = |n: usize| (n + 255) & !255;
-        let is_pure_q4k = gate_dt == DType::Q4K && up_dt == DType::Q4K && down_dt == DType::Q4K;
-        if is_pure_q4k && batch >= 16 && st.use_mmq && exp_ff.is_multiple_of(256) && dim.is_multiple_of(256) {
+        let is_tc_gu = gate_dt == DType::Q4K && up_dt == DType::Q4K;
+        if is_tc_gu && batch >= 16 && st.use_mmq && exp_ff.is_multiple_of(256) && dim.is_multiple_of(256) {
             const BLOCK_Q8_K_BYTES: usize = 304;
             let total_pairs = batch * k;
             let x_q8k_bytes = align256(batch * (dim / 256) * BLOCK_Q8_K_BYTES);
             let act_f32_bytes = align256(total_pairs * exp_ff * 4);
-            let act_q8k_bytes = align256(total_pairs * (exp_ff / 256) * BLOCK_Q8_K_BYTES);
+            let act_q_bytes = if down_dt == DType::Q4K {
+                align256(total_pairs * (exp_ff / 256) * BLOCK_Q8_K_BYTES)
+            } else {
+                align256(total_pairs * (exp_ff / 32) * 36)
+            };
             let exp_off_bytes = align256((n_exp + 1) * 4);
             let sorted_tok_bytes = align256(total_pairs * 4);
             let sorted_w_bytes = align256(total_pairs * 4);
             let total_scratch =
-                x_q8k_bytes + act_f32_bytes + act_q8k_bytes + exp_off_bytes + sorted_tok_bytes + sorted_w_bytes;
+                x_q8k_bytes + act_f32_bytes + act_q_bytes + exp_off_bytes + sorted_tok_bytes + sorted_w_bytes;
 
             let mut pm = st.d_moe_scratch;
             let mut capm = st.d_moe_scratch_cap;
@@ -3871,8 +3876,8 @@ impl GpuBackend for CudaBackend {
 
             let d_x_q8k = base;
             let d_act_f32 = d_x_q8k + x_q8k_bytes as u64;
-            let d_act_q8k = d_act_f32 + act_f32_bytes as u64;
-            let d_exp_off = d_act_q8k + act_q8k_bytes as u64;
+            let d_act_q = d_act_f32 + act_f32_bytes as u64;
+            let d_exp_off = d_act_q + act_q_bytes as u64;
             let d_sorted_tok = d_exp_off + exp_off_bytes as u64;
             let d_sorted_w = d_sorted_tok + sorted_tok_bytes as u64;
 
@@ -3933,9 +3938,9 @@ impl GpuBackend for CudaBackend {
                     "moe_tc_gate_up",
                 )?;
             }
-            // 4. Quantize `d_act_f32 [total_pairs, exp_ff]` -> `d_act_q8k`
-            {
-                let (mut sa, mut dst) = (d_act_f32, d_act_q8k);
+            // 4. Quantize `d_act_f32 [total_pairs, exp_ff]` -> `BlockQ8_K` (for Q4_K TC down) or `BlockQ8_1` (for Q5_K/Q6_K dp4a down)
+            if down_dt == DType::Q4K {
+                let (mut sa, mut dst) = (d_act_f32, d_act_q);
                 let mut ff_i = exp_ff as c_int;
                 let mut p: [*mut c_void; 3] = [
                     (&mut sa as *mut u64).cast(),
@@ -3949,27 +3954,42 @@ impl GpuBackend for CudaBackend {
                     &mut p,
                     "q8_k",
                 )?;
+            } else {
+                let (mut sa, mut dst) = (d_act_f32, d_act_q);
+                let mut ff_i = exp_ff as c_int;
+                let mut p: [*mut c_void; 3] = [
+                    (&mut sa as *mut u64).cast(),
+                    (&mut dst as *mut u64).cast(),
+                    (&mut ff_i as *mut c_int).cast(),
+                ];
+                st.launch(
+                    st.k.quantize_x_q8_1_batch,
+                    ((exp_ff / 32) as u32, total_pairs as u32, 1),
+                    (32, 1, 1),
+                    &mut p,
+                    "q8_1_act",
+                )?;
             }
-            // 5. Zero `out` asynchronously and run INT8 Tensor Core Down + Weighted Scatter-Add
+            // 5. Zero `out` asynchronously and run Down + Weighted Scatter-Add
             // SAFETY: `out` holds `batch * dim` floats; async zero on `compute_stream`.
             CudaState::check(
                 unsafe { (st.api.cu_memset_d32_async)(out.0, 0, batch * dim, st.compute_stream) },
                 "cuMemsetD32Async(moe_out)",
             )?;
-            {
-                let (mut dwd, mut daq, mut deo, mut dstok, mut dsw, mut dout) =
-                    (w_down.0, d_act_q8k, d_exp_off, d_sorted_tok, d_sorted_w, out.0);
-                let (mut dim_i, mut ff_i) = (dim as c_int, exp_ff as c_int);
-                let mut p: [*mut c_void; 8] = [
-                    (&mut dwd as *mut u64).cast(),
-                    (&mut daq as *mut u64).cast(),
-                    (&mut deo as *mut u64).cast(),
-                    (&mut dstok as *mut u64).cast(),
-                    (&mut dsw as *mut u64).cast(),
-                    (&mut dout as *mut u64).cast(),
-                    (&mut dim_i as *mut c_int).cast(),
-                    (&mut ff_i as *mut c_int).cast(),
-                ];
+            let (mut dwd, mut daq, mut deo, mut dstok, mut dsw, mut dout) =
+                (w_down.0, d_act_q, d_exp_off, d_sorted_tok, d_sorted_w, out.0);
+            let (mut dim_i, mut ff_i) = (dim as c_int, exp_ff as c_int);
+            let mut p: [*mut c_void; 8] = [
+                (&mut dwd as *mut u64).cast(),
+                (&mut daq as *mut u64).cast(),
+                (&mut deo as *mut u64).cast(),
+                (&mut dstok as *mut u64).cast(),
+                (&mut dsw as *mut u64).cast(),
+                (&mut dout as *mut u64).cast(),
+                (&mut dim_i as *mut c_int).cast(),
+                (&mut ff_i as *mut c_int).cast(),
+            ];
+            if down_dt == DType::Q4K {
                 return st.launch(
                     st.k.moe_q4_k_tc_down_scatter,
                     ((dim / 64) as u32, n_exp as u32, 1),
@@ -3978,6 +3998,19 @@ impl GpuBackend for CudaBackend {
                     "moe_tc_down",
                 );
             }
+            let down_fn = match down_dt {
+                DType::Q5K => st.k.moe_q5_k_grouped_down_scatter,
+                DType::Q6K => st.k.moe_q6_k_grouped_down_scatter,
+                DType::IQ4XS => st.k.moe_iq4_xs_grouped_down_scatter,
+                _ => unreachable!(),
+            };
+            return st.launch(
+                down_fn,
+                ((dim as u32).div_ceil(4), n_exp as u32, 1),
+                (32, 4, 1),
+                &mut p,
+                "moe_down_grouped",
+            );
         }
 
         // Small-batch prefill (`2..16`): Expert-Grouped dp4a Q4_K MoE
@@ -5428,7 +5461,7 @@ mod tests {
             cuda.upload_bytes(d_wu, &wu).unwrap();
             cuda.upload_bytes(d_wd, &wd).unwrap();
 
-            for batch in [1usize, 8usize] {
+            for batch in [1usize, 8usize, 20usize] {
                 let x: Vec<f32> = (0..batch * dim)
                     .map(|i| ((i as f32) * 0.11).sin() * 0.8)
                     .collect();
