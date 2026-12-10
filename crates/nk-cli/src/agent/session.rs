@@ -41,6 +41,7 @@ impl SessionStore {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS sessions (
                  id TEXT PRIMARY KEY,
                  model TEXT NOT NULL,
@@ -56,6 +57,7 @@ impl SessionStore {
                  raw_json TEXT NOT NULL,
                  created_at INTEGER NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);
              CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                  content,
                  session_id UNINDEXED,
@@ -218,6 +220,71 @@ impl SessionStore {
     }
 }
 
+/// Strip `<think>...</think>` and `[THINK]...[/THINK]` reasoning blocks from completed assistant text
+/// so `xhigh` multi-thousand-token thinking traces never bloat subsequent user turns.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for (open, close) in [("<think>", "</think>"), ("[THINK]", "[/THINK]")] {
+        while let Some(start) = s.find(open) {
+            if let Some(rel_end) = s[start + open.len()..].find(close) {
+                let end = start + open.len() + rel_end + close.len();
+                s.replace_range(start..end, "");
+            } else {
+                // Unclosed trailing think block: drop from `<think>` onward if visible prose precedes it.
+                if start > 0 {
+                    s.truncate(start);
+                }
+                break;
+            }
+        }
+    }
+    s.trim().to_string()
+}
+
+/// Strip `<think>...</think>` blocks from all older assistant messages once a user turn completes
+/// (matching `jinja.rs` `preserve_thinking=false` and preventing quadratic context bloat across turns).
+pub fn strip_completed_turn_thinking(messages: &mut [serde_json::Value]) -> usize {
+    let mut stripped = 0usize;
+    for msg in messages.iter_mut() {
+        if msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
+            && let Some(content) = msg.get("content").and_then(|v| v.as_str())
+            && (content.contains("<think>") || content.contains("[THINK]"))
+        {
+            let clean = strip_think_blocks(content);
+            if clean.len() < content.len() {
+                msg["content"] = serde_json::Value::String(clean);
+                stripped += 1;
+            }
+        }
+    }
+    stripped
+}
+
+/// Supersede stale `read_file` tool outputs for `path` after a mutating `edit_file` / `write_file`.
+pub fn supersede_file_reads(messages: &mut [serde_json::Value], path: &str) -> usize {
+    if path.is_empty() {
+        return 0;
+    }
+    let needle = format!("{path} ");
+    let mut count = 0usize;
+    // Keep the last 2 messages intact (just in case) and scan older tool outputs.
+    let limit = messages.len().saturating_sub(1);
+    for msg in messages.iter_mut().take(limit) {
+        if msg.get("role").and_then(|v| v.as_str()) == Some("tool")
+            && msg.get("name").and_then(|v| v.as_str()) == Some("read_file")
+            && let Some(content) = msg.get("content").and_then(|v| v.as_str())
+            && content.len() > 240
+            && (content.contains(&needle) || content.starts_with(&format!("[file:{path}]")))
+        {
+            msg["content"] = serde_json::Value::String(format!(
+                "[superseded read_file({path}): file was subsequently modified; re-read if needed]"
+            ));
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Tier-1 observation masking (`/shake`): masks bulky old tool outputs while keeping recent turns intact.
 pub fn shake_messages(messages: &mut [serde_json::Value], keep_tail: usize) -> usize {
     let cutoff = messages.len().saturating_sub(keep_tail);
@@ -242,7 +309,9 @@ pub fn shake_messages(messages: &mut [serde_json::Value], keep_tail: usize) -> u
     masked
 }
 
-/// Tier-2 structured handoff compaction (`/compact`): keeps system prompt + summary + last `keep_tail` messages.
+/// Tier-2 structured handoff compaction (`/compact`): keeps immutable `messages[0]` system prompt +
+/// a balanced `user`/`assistant` compaction boundary pair (preserving strict role alternation and
+/// 100% server `system_checkpoint` KV prefix cache reuse!) + last `keep_tail` messages.
 pub fn compact_messages(messages: &mut Vec<serde_json::Value>, keep_tail: usize) -> usize {
     if messages.len() <= keep_tail + 2 {
         return 0;
@@ -253,7 +322,13 @@ pub fn compact_messages(messages: &mut Vec<serde_json::Value>, keep_tail: usize)
         .and_then(|r| r.as_str())
         == Some("system");
     let start = usize::from(has_sys);
-    let split = messages.len().saturating_sub(keep_tail);
+    // Align `split` forward so we never leave an orphaned `tool` message without its preceding `assistant` tool_call.
+    let mut split = messages.len().saturating_sub(keep_tail);
+    while split < messages.len()
+        && messages[split].get("role").and_then(|r| r.as_str()) == Some("tool")
+    {
+        split += 1;
+    }
     if split <= start {
         return 0;
     }
@@ -261,76 +336,137 @@ pub fn compact_messages(messages: &mut Vec<serde_json::Value>, keep_tail: usize)
     let mut bullets = Vec::new();
     for m in &messages[start..split] {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("msg");
-        let text = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
-        let preview: String = text.chars().take(120).collect();
+        let raw = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+        let clean = if role == "assistant" {
+            strip_think_blocks(raw)
+        } else {
+            raw.to_string()
+        };
+        let preview: String = clean.chars().take(140).collect();
         if !preview.trim().is_empty() {
             bullets.push(format!("- [{role}] {}", preview.replace('\n', " ")));
         }
     }
-    let summary_msg = serde_json::json!({
+    let summary_user = serde_json::json!({
         "role": "user",
         "content": format!(
-            "[Compacted earlier conversation ({dropped} messages)]:\n{}",
-            bullets.into_iter().take(24).collect::<Vec<_>>().join("\n")
+            "[Compacted earlier conversation ({dropped} messages; full verbatim log in SQLite /history)]:\n{}",
+            bullets.into_iter().take(28).collect::<Vec<_>>().join("\n")
         )
     });
-    let mut next = Vec::with_capacity(keep_tail + 2);
+    let summary_ack = serde_json::json!({
+        "role": "assistant",
+        "content": "Understood — continuing from the compacted context above."
+    });
+    let mut next = Vec::with_capacity(keep_tail + 3);
     if has_sys {
         next.push(messages[0].clone());
     }
-    next.push(summary_msg);
+    next.push(summary_user);
+    // Only insert assistant ack if the next kept message isn't already an assistant message, keeping strict alternation.
+    let next_is_assistant = messages
+        .get(split)
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("assistant");
+    if !next_is_assistant {
+        next.push(summary_ack);
+    }
     next.extend_from_slice(&messages[split..]);
     *messages = next;
     dropped
 }
 
-/// Rough char-based token estimator (~3.6 chars/tok) for pre-send auto-budget checks.
-pub fn estimate_messages_tokens(messages: &[serde_json::Value]) -> usize {
+/// Conservative char-based token estimator (~3.0 chars/tok for code/JSON + optional tool schema overhead).
+pub fn estimate_messages_tokens_with_tools(messages: &[serde_json::Value], tool_schema_tokens: usize) -> usize {
     let chars: usize = messages
         .iter()
         .map(|m| {
-            m.get("content")
-                .map(|c| c.to_string().len())
-                .unwrap_or(0)
-                + m.get("tool_calls")
-                    .map(|tc| tc.to_string().len())
-                    .unwrap_or(0)
-                + 24
+            let content_len = match m.get("content") {
+                Some(serde_json::Value::String(s)) => s.len(),
+                Some(other) => other.to_string().len(),
+                None => 0,
+            };
+            let tc_len = m
+                .get("tool_calls")
+                .map(|tc| tc.to_string().len())
+                .unwrap_or(0);
+            content_len + tc_len + 24
         })
         .sum();
-    (chars / 4).max(1)
+    (chars / 3).saturating_add(tool_schema_tokens).max(1)
 }
 
-/// Auto-enforce context budget before sending: shakes bulky tool outputs and compacts older
-/// turns down to ~55% when estimated or last-reported prompt tokens approach `max_ctx`.
-/// Returns `Some(summary_note)` if any compaction occurred.
+/// Rough char-based token estimator (~3.0 chars/tok) for pre-send auto-budget checks.
+#[allow(dead_code)]
+pub fn estimate_messages_tokens(messages: &[serde_json::Value]) -> usize {
+    estimate_messages_tokens_with_tools(messages, 0)
+}
+
+/// Stage-3 safety net: proportionally trim oversized recent `tool` outputs if the conversation STILL
+/// exceeds `threshold` after `/shake` and `/compact` (e.g. a burst of multi-file reads on Step 1).
+fn trim_oversized_recent(messages: &mut [serde_json::Value], max_tool_chars: usize) -> usize {
+    let mut trimmed = 0usize;
+    for msg in messages.iter_mut() {
+        if msg.get("role").and_then(|v| v.as_str()) == Some("tool")
+            && let Some(content) = msg.get("content").and_then(|v| v.as_str())
+            && content.len() > max_tool_chars
+        {
+            let head: String = content.chars().take(max_tool_chars).collect();
+            msg["content"] = serde_json::Value::String(format!(
+                "{head}\n...[auto-trimmed {} bytes to fit context; full verbatim output in SQLite /history]",
+                content.len().saturating_sub(head.len())
+            ));
+            trimmed += 1;
+        }
+    }
+    trimmed
+}
+
+/// Anti-sawtooth 3-stage context budget enforcement before sending to `:8205`:
+/// 1. Strip old `<think>` blocks + `/shake` bulky old tool outputs.
+/// 2. Anti-sawtooth escalation: if still >= 68% of threshold, immediately `/compact` down to ~40%
+///    so the next 10+ steps hit 100% server KV/SSM prefix cache instead of thrashing every step!
+/// 3. Stage-3 `trim_oversized_recent` if a single turn's tool burst still exceeds budget.
 pub fn auto_enforce_budget(
     messages: &mut Vec<serde_json::Value>,
     max_ctx: usize,
     last_prompt_tokens: Option<usize>,
+    tool_schema_tokens: usize,
 ) -> Option<String> {
     if max_ctx < 1024 {
         return None;
     }
-    let reserve = (max_ctx / 6).clamp(1024, 3072);
+    let reserve = (max_ctx / 5).clamp(1024, 4096);
     let threshold = max_ctx.saturating_sub(reserve);
-    let est = estimate_messages_tokens(messages);
+    let est = estimate_messages_tokens_with_tools(messages, tool_schema_tokens);
     let current = est.max(last_prompt_tokens.unwrap_or(0));
     if current < threshold {
         return None;
     }
+    // Strip any bulky `<think>` traces from older assistant messages (preserve the very latest assistant message if in-turn).
+    let older_end = messages.len().saturating_sub(2);
+    let thinks_stripped = strip_completed_turn_thinking(&mut messages[..older_end]);
     let shook = shake_messages(messages, 4);
-    let est_after_shake = estimate_messages_tokens(messages);
+    let est_after_shake = estimate_messages_tokens_with_tools(messages, tool_schema_tokens);
     let mut compacted = 0usize;
-    if est_after_shake >= (threshold * 60 / 100) && messages.len() > 6 {
+    // Anti-sawtooth escalation: if shake leaves usage >= 68% of threshold, compact aggressively NOW
+    // to avoid busting the KV prefix cache on every single subsequent tool step!
+    if est_after_shake >= (threshold * 68 / 100) && messages.len() > 5 {
         compacted = compact_messages(messages, 4);
     }
-    if shook == 0 && compacted == 0 {
+    let mut trimmed = 0usize;
+    let est_after_compact = estimate_messages_tokens_with_tools(messages, tool_schema_tokens);
+    if est_after_compact >= threshold {
+        let cap_chars = (threshold.saturating_sub(tool_schema_tokens) * 3 / 4).clamp(1200, 4800);
+        trimmed = trim_oversized_recent(messages, cap_chars);
+    }
+    if thinks_stripped == 0 && shook == 0 && compacted == 0 && trimmed == 0 {
         return None;
     }
-    let after = estimate_messages_tokens(messages);
+    let after = estimate_messages_tokens_with_tools(messages, tool_schema_tokens);
     Some(format!(
-        "auto-budget: {current} -> ~{after} tok (shook {shook}, compacted {compacted}; full FTS5 history in SQLite)"
+        "auto-budget: {current} -> ~{after} tok (shook {shook}, compacted {compacted}, trimmed {trimmed}; full FTS5 history in SQLite)"
     ))
 }
 
@@ -369,11 +505,23 @@ mod tests {
         let mut big_msgs = vec![serde_json::json!({"role":"system","content":"sys"})];
         for i in 0..12 {
             big_msgs.push(serde_json::json!({"role":"user","content": format!("u{i}")}));
+            big_msgs.push(serde_json::json!({"role":"assistant","content": format!("<think>{}</think>answer {i}", "t".repeat(400))}));
             big_msgs.push(serde_json::json!({"role":"tool","name":"read_file","content":"y".repeat(600)}));
         }
-        let note = auto_enforce_budget(&mut big_msgs, 2048, Some(1900));
+        let note = auto_enforce_budget(&mut big_msgs, 2048, Some(1900), 256);
         assert!(note.is_some(), "expected auto_enforce_budget to compact near threshold");
-        assert!(estimate_messages_tokens(&big_msgs) < 1500);
+        assert!(estimate_messages_tokens_with_tools(&big_msgs, 256) < 1600);
+        // Verify Stage-3 trims giant single-turn burst even when messages.len() <= 5
+        let mut burst = vec![
+            serde_json::json!({"role":"system","content":"sys"}),
+            serde_json::json!({"role":"user","content":"inspect big file"}),
+            serde_json::json!({"role":"tool","name":"read_file","content":"z".repeat(12000)}),
+        ];
+        let bnote = auto_enforce_budget(&mut burst, 2048, None, 256);
+        assert!(bnote.is_some(), "expected Stage-3 trim on giant single-turn tool output");
+        assert!(burst[2]["content"].as_str().unwrap().len() < 4000);
+        // Verify strip_think_blocks preserves visible answer
+        assert_eq!(strip_think_blocks("<think>long chain</think>\nFinal answer."), "Final answer.");
 
         let _ = std::fs::remove_file(&p);
     }

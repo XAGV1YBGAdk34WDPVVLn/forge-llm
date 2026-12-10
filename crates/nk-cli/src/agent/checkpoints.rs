@@ -1,8 +1,10 @@
 //! Git-backed per-turn checkpoints for `/diff` and `/undo`.
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 pub struct TurnCheckpointer {
@@ -10,6 +12,7 @@ pub struct TurnCheckpointer {
     is_git: bool,
     untracked_before: BTreeSet<String>,
     had_snapshot: bool,
+    turn_snapshotted: bool,
 }
 
 impl TurnCheckpointer {
@@ -24,6 +27,7 @@ impl TurnCheckpointer {
             is_git,
             untracked_before: BTreeSet::new(),
             had_snapshot: false,
+            turn_snapshotted: false,
         }
     }
 
@@ -33,14 +37,42 @@ impl TurnCheckpointer {
     }
 
     fn list_untracked(&self) -> BTreeSet<String> {
-        let Ok(out) = Command::new("git")
+        let Ok(mut child) = Command::new("git")
             .args(["ls-files", "--others", "--exclude-standard"])
             .current_dir(&self.workspace)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
         else {
             return BTreeSet::new();
         };
-        String::from_utf8_lossy(&out.stdout)
+        let mut out_pipe = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut p) = out_pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        // Never block the interactive CLI for more than 2 seconds on massive repos or WSL2 `/mnt/c` DrvFS!
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let finished = loop {
+            if child.try_wait().ok().flatten().is_some() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stdout = reader.join().unwrap_or_default();
+        if !finished {
+            return BTreeSet::new();
+        }
+        String::from_utf8_lossy(&stdout)
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
@@ -48,13 +80,27 @@ impl TurnCheckpointer {
             .collect()
     }
 
-    /// Record untracked files right before an agent turn begins.
-    pub fn snapshot_before_turn(&mut self) {
-        if !self.is_git {
+    /// O(1) start-of-turn marker: defers `git ls-files` until the first mutating tool runs so
+    /// chat / read-only turns have ZERO git latency!
+    pub fn begin_turn(&mut self) {
+        self.turn_snapshotted = false;
+    }
+
+    /// Lazily snapshot untracked files right before the first mutating tool (`edit_file`/`write_file`/`run_command`).
+    pub fn ensure_snapshot_before_write(&mut self) {
+        if !self.is_git || self.turn_snapshotted {
             return;
         }
         self.untracked_before = self.list_untracked();
         self.had_snapshot = true;
+        self.turn_snapshotted = true;
+    }
+
+    /// Record untracked files right before an agent turn begins (eager form used by tests).
+    #[allow(dead_code)]
+    pub fn snapshot_before_turn(&mut self) {
+        self.begin_turn();
+        self.ensure_snapshot_before_write();
     }
 
     /// Return unified git diff of working-tree changes.

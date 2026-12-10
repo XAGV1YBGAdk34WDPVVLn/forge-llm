@@ -45,6 +45,15 @@ mod tty_ffi {
         pub ws_ypixel: u16,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct PollFd {
+        pub fd: i32,
+        pub events: i16,
+        pub revents: i16,
+    }
+
+    const POLLIN: i16 = 0x0001;
     const TCSANOW: i32 = 0;
     const TIOCGWINSZ: u64 = 0x5413;
     const ICANON: u32 = 0x0002;
@@ -61,6 +70,7 @@ mod tty_ffi {
         fn tcsetattr(fd: i32, optional_actions: i32, termios: *const Termios) -> i32;
         fn ioctl(fd: i32, request: u64, ...) -> i32;
         fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
     }
 
     pub fn is_tty() -> bool {
@@ -102,7 +112,7 @@ mod tty_ffi {
                 raw.c_iflag &= !ICRNL;
             }
             raw.c_cc[VMIN] = 0;
-            raw.c_cc[VTIME] = 1; // 100ms poll timeout
+            raw.c_cc[VTIME] = 0; // Non-blocking read; waiting is driven by `poll(2)` for <15ms wakeups!
             // SAFETY: `tcsetattr` applies the valid modified `Termios` struct to stdin fd 0.
             if unsafe { tcsetattr(0, TCSANOW, &raw) } != 0 {
                 return None;
@@ -120,7 +130,21 @@ mod tty_ffi {
         }
     }
 
-    pub fn read_byte_timeout() -> Option<u8> {
+    pub fn poll_stdin_ms(timeout_ms: i32) -> bool {
+        let mut pfd = PollFd {
+            fd: 0,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid 1-element `PollFd` struct on the stack for stdin fd 0.
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms) };
+        rc > 0 && (pfd.revents & POLLIN) != 0
+    }
+
+    pub fn read_byte_poll(timeout_ms: i32) -> Option<u8> {
+        if !poll_stdin_ms(timeout_ms) {
+            return None;
+        }
         let mut b = 0u8;
         // SAFETY: `read(0, &mut b, 1)` reads at most 1 byte into a valid 1-byte stack buffer.
         let n = unsafe { read(0, (&mut b as *mut u8).cast::<std::ffi::c_void>(), 1) };
@@ -144,16 +168,16 @@ mod tty_ffi {
         let mut bytes = [0u8; 4];
         bytes[0] = first;
         for slot in bytes.iter_mut().take(need + 1).skip(1) {
-            *slot = read_byte_timeout()?;
+            *slot = read_byte_poll(15)?;
         }
         std::str::from_utf8(&bytes[..=need]).ok()?.chars().next()
     }
 
-    /// Read the remainder of an ANSI escape sequence after `\x1b` (non-blocking timeout).
+    /// Read the remainder of an ANSI escape sequence after `\x1b` (12ms timeout for crisp bare-Esc detection).
     pub fn read_escape_seq() -> Vec<u8> {
         let mut seq = Vec::with_capacity(16);
         while seq.len() < 16 {
-            let Some(b) = read_byte_timeout() else {
+            let Some(b) = read_byte_poll(12) else {
                 break;
             };
             seq.push(b);
@@ -287,11 +311,22 @@ struct DockState {
     ctx_pct: f32,
     phase_started: Instant,
     spinner_idx: usize,
-    last_frame: String,
+    last_top: String,
+    last_inp: String,
+    last_bot: String,
+    last_status: String,
+    last_layout: (usize, usize, usize),
     last_render: Instant,
 }
 
 impl DockState {
+    fn invalidate_frame(&mut self) {
+        self.last_top.clear();
+        self.last_inp.clear();
+        self.last_bot.clear();
+        self.last_status.clear();
+        self.last_layout = (0, 0, 0);
+    }
     fn max_input_rows(&self) -> usize {
         self.rows.saturating_sub(6).div_ceil(2).clamp(1, 6)
     }
@@ -408,7 +443,10 @@ impl DockState {
         fit_plain(&raw, max_c)
     }
 
-    fn build_dock_frame(&self, verbose: bool, typeahead: &TypeaheadQueue) -> String {
+    /// Build a minimal row-diffed ANSI update for the pinned bottom dock.
+    /// During steady streaming/spinner ticks, ONLY Row `H` (status bar, ~95 bytes) is emitted instead
+    /// of rewriting all 4 dock rows (~600 bytes) on every tick!
+    fn build_dock_diff(&mut self, verbose: bool, typeahead: &TypeaheadQueue) -> Option<String> {
         let cols = self.cols.max(20);
         let rule_len = cols.saturating_sub(1).max(1);
         let q_cnt = typeahead.queued_count();
@@ -467,23 +505,43 @@ impl DockState {
             " ".repeat(pad_len)
         );
 
-        let inp_seq = if self.reading_input {
+        let inp_row_content = if self.reading_input {
             String::new()
         } else {
             let (input_plain, has_draft) = self.format_input_line(typeahead);
             let inp_color = if has_draft { GREEN } else { GRAY };
-            format!(
-                "\x1b[{};1H\x1b[2K{inp_color}{input_plain}{RESET}",
-                self.input_top_row()
-            )
+            format!("{inp_color}{input_plain}{RESET}")
         };
 
-        format!(
-            "\x1b7\x1b[{};1H\x1b[2K{top_border}{inp_seq}\x1b[{};1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{status_bar}\x1b8",
-            self.divider_row(),
-            self.bottom_border_row(),
-            self.status_row()
-        )
+        let div_r = self.divider_row();
+        let inp_r = self.input_top_row();
+        let bot_r = self.bottom_border_row();
+        let st_r = self.status_row();
+        let cur_layout = (div_r, inp_r, st_r);
+        let layout_changed = cur_layout != self.last_layout;
+
+        let mut body = String::with_capacity(256);
+        if layout_changed || top_border != self.last_top {
+            body.push_str(&format!("\x1b[{div_r};1H\x1b[2K{top_border}"));
+            self.last_top = top_border;
+        }
+        if !self.reading_input && (layout_changed || inp_row_content != self.last_inp) {
+            body.push_str(&format!("\x1b[{inp_r};1H\x1b[2K{inp_row_content}"));
+            self.last_inp = inp_row_content;
+        }
+        if layout_changed || rule != self.last_bot {
+            body.push_str(&format!("\x1b[{bot_r};1H\x1b[2K{rule}"));
+            self.last_bot = rule;
+        }
+        if layout_changed || status_bar != self.last_status {
+            body.push_str(&format!("\x1b[{st_r};1H\x1b[2K{status_bar}"));
+            self.last_status = status_bar;
+        }
+        self.last_layout = cur_layout;
+        if body.is_empty() {
+            return None;
+        }
+        Some(format!("\x1b7{body}\x1b8"))
     }
 }
 
@@ -535,7 +593,11 @@ impl DockTerminal {
                 ctx_pct: 0.0,
                 phase_started: now,
                 spinner_idx: 0,
-                last_frame: String::new(),
+                last_top: String::new(),
+                last_inp: String::new(),
+                last_bot: String::new(),
+                last_status: String::new(),
+                last_layout: (0, 0, 0),
                 last_render: now - Duration::from_secs(1),
             })),
             typeahead: TypeaheadQueue::new(),
@@ -574,7 +636,7 @@ impl DockTerminal {
             st.cols = cols;
             st.rows = rows;
             st.input_rows = 1;
-            st.last_frame.clear();
+            st.invalidate_frame();
             let tb = st.transcript_bottom_row();
             let pad = "\n".repeat(st.dock_rows());
             let mut out = io::stdout().lock();
@@ -591,22 +653,24 @@ impl DockTerminal {
         let v_bg = Arc::clone(&self.verbose);
         let stop_bg = Arc::clone(&self.stop_tick);
         self.tick_thread = Some(thread::spawn(move || {
+            let mut ticks = 0u32;
             while !stop_bg.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(140));
+                thread::sleep(Duration::from_millis(180));
                 if stop_bg.load(Ordering::Relaxed) || !active_bg.load(Ordering::Relaxed) {
                     break;
                 }
+                ticks = ticks.wrapping_add(1);
                 let mut resized = false;
                 let mut need_refresh = false;
                 if let Ok(mut st) = state_bg.lock() {
                     #[cfg(unix)]
-                    {
+                    if ticks.is_multiple_of(4) {
                         let (nc, nr) = tty_ffi::terminal_size();
                         if nr >= 10 && nc >= 28 && (nr != st.rows || nc != st.cols) {
                             st.rows = nr;
                             st.cols = nc;
                             st.input_rows = st.input_rows.min(st.max_input_rows()).max(1);
-                            st.last_frame.clear();
+                            st.invalidate_frame();
                             let tb = st.transcript_bottom_row();
                             let mut out = io::stdout().lock();
                             let _ = write!(out, "\x1b[1;{tb}r\x1b[{tb};1H");
@@ -620,7 +684,7 @@ impl DockTerminal {
                     }
                 }
                 if resized || need_refresh {
-                    Self::refresh_shared(&active_bg, &state_bg, &ta_bg, &v_bg, true);
+                    Self::refresh_shared(&active_bg, &state_bg, &ta_bg, &v_bg, resized);
                 }
             }
         }));
@@ -665,17 +729,14 @@ impl DockTerminal {
                 return;
             };
             let now = Instant::now();
-            if !force && now.duration_since(st.last_render) < Duration::from_millis(80) {
+            if !force && now.duration_since(st.last_render) < Duration::from_millis(120) {
                 return;
             }
-            let frame = st.build_dock_frame(v_now, typeahead);
-            if frame == st.last_frame {
-                None
-            } else {
-                st.last_frame = frame.clone();
+            let diff = st.build_dock_diff(v_now, typeahead);
+            if diff.is_some() {
                 st.last_render = now;
-                Some(frame)
             }
+            diff
         };
         if let Some(frame) = frame_opt {
             let mut out = io::stdout().lock();
@@ -750,10 +811,10 @@ impl DockTerminal {
         } else {
             theme::paint(CYAN, &plain)
         };
-        if bar == st.last_frame {
+        if bar == st.last_status {
             return;
         }
-        st.last_frame = bar.clone();
+        st.last_status = bar.clone();
         st.last_render = now;
         let mut out = io::stdout().lock();
         let _ = write!(out, "\r\x1b[2K{bar}\r");
@@ -768,7 +829,7 @@ impl DockTerminal {
             return;
         }
         if let Ok(mut st) = self.state.lock() {
-            st.last_frame.clear();
+            st.invalidate_frame();
         }
         Self::clear_status_line_if_tty(self.is_tty);
     }
@@ -791,7 +852,7 @@ impl DockTerminal {
                 let old_tb = st.transcript_bottom_row();
                 let old_div = st.divider_row();
                 st.input_rows = target;
-                st.last_frame.clear();
+                st.invalidate_frame();
                 let new_tb = st.transcript_bottom_row();
                 let new_div = st.divider_row();
                 let bot_r = st.bottom_border_row();
@@ -830,7 +891,7 @@ impl DockTerminal {
         }
         if let Ok(mut st) = self.state.lock() {
             st.reading_input = true;
-            st.last_frame.clear();
+            st.invalidate_frame();
         }
         self.refresh_force();
         if let Ok(st) = self.state.lock() {
@@ -851,7 +912,7 @@ impl DockTerminal {
         }
         if let Ok(mut st) = self.state.lock() {
             st.reading_input = false;
-            st.last_frame.clear();
+            st.invalidate_frame();
             let mut seq = String::new();
             for r in st.divider_row()..st.bottom_border_row() {
                 seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
@@ -988,157 +1049,175 @@ impl DockTerminal {
         render_box(self, &buf, cursor, &mut scroll_top);
 
         let result: Option<String> = loop {
-            let Some(b) = tty_ffi::read_byte_timeout() else {
+            let Some(first_b) = tty_ffi::read_byte_poll(50) else {
                 continue;
             };
-            match b {
-                0x03 => break None, // Ctrl-C
-                0x04 => {
-                    // Ctrl-D: EOF on empty buffer, otherwise forward-delete
-                    if buf.is_empty() {
-                        break None;
+            // Drain all immediately buffered stdin bytes (e.g. fast typing or multi-KB paste)
+            // BEFORE calling `render_box` ONCE — eliminates O(N^2) paste freezes completely!
+            let mut dirty = false;
+            let mut done: Option<Option<String>> = None;
+            let mut cur_opt = Some(first_b);
+            let mut burst_count = 0usize;
+            while let Some(b) = cur_opt {
+                match b {
+                    0x03 => {
+                        done = Some(None);
+                        break;
                     }
-                    let len = buf.chars().count();
-                    if cursor < len {
-                        let start_b = char_to_byte_idx(&buf, cursor);
-                        let end_b = char_to_byte_idx(&buf, cursor + 1);
-                        buf.replace_range(start_b..end_b, "");
-                        render_box(self, &buf, cursor, &mut scroll_top);
+                    0x04 => {
+                        if buf.is_empty() {
+                            done = Some(None);
+                            break;
+                        }
+                        let len = buf.chars().count();
+                        if cursor < len {
+                            let start_b = char_to_byte_idx(&buf, cursor);
+                            let end_b = char_to_byte_idx(&buf, cursor + 1);
+                            buf.replace_range(start_b..end_b, "");
+                            dirty = true;
+                        }
                     }
-                }
-                b'\r' | b'\n' => {
-                    if in_paste {
-                        let idx = char_to_byte_idx(&buf, cursor);
-                        buf.insert(idx, '\n');
-                        cursor += 1;
-                        render_box(self, &buf, cursor, &mut scroll_top);
-                        continue;
-                    }
-                    // Support trailing `\` line continuation
-                    if cursor > 0 && buf.chars().nth(cursor - 1) == Some('\\') {
-                        let bs_b = char_to_byte_idx(&buf, cursor - 1);
-                        let end_b = char_to_byte_idx(&buf, cursor);
-                        buf.replace_range(bs_b..end_b, "\n");
-                        render_box(self, &buf, cursor, &mut scroll_top);
-                        continue;
-                    }
-                    break Some(buf.clone());
-                }
-                0x01 => {
-                    // Ctrl-A Home
-                    cursor = 0;
-                    render_box(self, &buf, cursor, &mut scroll_top);
-                }
-                0x05 => {
-                    // Ctrl-E End
-                    cursor = buf.chars().count();
-                    render_box(self, &buf, cursor, &mut scroll_top);
-                }
-                0x15 => {
-                    // Ctrl-U clear line
-                    buf.clear();
-                    cursor = 0;
-                    render_box(self, &buf, cursor, &mut scroll_top);
-                }
-                0x0F => {
-                    // Ctrl-O live verbose toggle
-                    let next = !verbose.load(Ordering::Relaxed);
-                    verbose.store(next, Ordering::Relaxed);
-                    self.refresh_force();
-                    render_box(self, &buf, cursor, &mut scroll_top);
-                }
-                0x7f | 0x08 => {
-                    if cursor > 0 {
-                        let start_b = char_to_byte_idx(&buf, cursor - 1);
-                        let end_b = char_to_byte_idx(&buf, cursor);
-                        buf.replace_range(start_b..end_b, "");
-                        cursor -= 1;
-                        render_box(self, &buf, cursor, &mut scroll_top);
-                    }
-                }
-                0x1b => {
-                    let seq = tty_ffi::read_escape_seq();
-                    match seq.as_slice() {
-                        b"[200~" => in_paste = true,
-                        b"[201~" => in_paste = false,
-                        b"\r" | b"\n" | b"[13;2u" | b"[27;2;13~" => {
-                            // Alt-Enter / Shift-Enter inserts explicit newline
+                    b'\r' | b'\n' => {
+                        if in_paste {
                             let idx = char_to_byte_idx(&buf, cursor);
                             buf.insert(idx, '\n');
                             cursor += 1;
-                            render_box(self, &buf, cursor, &mut scroll_top);
+                            dirty = true;
+                        } else if cursor > 0 && buf.chars().nth(cursor - 1) == Some('\\') {
+                            let bs_b = char_to_byte_idx(&buf, cursor - 1);
+                            let end_b = char_to_byte_idx(&buf, cursor);
+                            buf.replace_range(bs_b..end_b, "\n");
+                            dirty = true;
+                        } else {
+                            done = Some(Some(buf.clone()));
+                            break;
                         }
-                        b"[A" | b"OA" => {
-                            if hist_idx > 0 {
-                                if hist_idx == self.history.len() {
-                                    saved_draft = buf.clone();
-                                }
-                                hist_idx -= 1;
-                                buf = self.history[hist_idx].clone();
-                                cursor = buf.chars().count();
-                                render_box(self, &buf, cursor, &mut scroll_top);
+                    }
+                    0x01 => {
+                        cursor = 0;
+                        dirty = true;
+                    }
+                    0x05 => {
+                        cursor = buf.chars().count();
+                        dirty = true;
+                    }
+                    0x15 => {
+                        buf.clear();
+                        cursor = 0;
+                        dirty = true;
+                    }
+                    0x0F => {
+                        let next = !verbose.load(Ordering::Relaxed);
+                        verbose.store(next, Ordering::Relaxed);
+                        self.refresh_force();
+                        dirty = true;
+                    }
+                    0x7f | 0x08 => {
+                        if cursor > 0 {
+                            let start_b = char_to_byte_idx(&buf, cursor - 1);
+                            let end_b = char_to_byte_idx(&buf, cursor);
+                            buf.replace_range(start_b..end_b, "");
+                            cursor -= 1;
+                            dirty = true;
+                        }
+                    }
+                    0x1b => {
+                        let seq = tty_ffi::read_escape_seq();
+                        match seq.as_slice() {
+                            b"[200~" => in_paste = true,
+                            b"[201~" => {
+                                in_paste = false;
+                                dirty = true;
                             }
-                        }
-                        b"[B" | b"OB" => {
-                            if hist_idx < self.history.len() {
-                                hist_idx += 1;
-                                buf = if hist_idx == self.history.len() {
-                                    saved_draft.clone()
-                                } else {
-                                    self.history[hist_idx].clone()
-                                };
-                                cursor = buf.chars().count();
-                                render_box(self, &buf, cursor, &mut scroll_top);
-                            }
-                        }
-                        b"[C" | b"OC" => {
-                            let len = buf.chars().count();
-                            if cursor < len {
+                            b"\r" | b"\n" | b"[13;2u" | b"[27;2;13~" => {
+                                let idx = char_to_byte_idx(&buf, cursor);
+                                buf.insert(idx, '\n');
                                 cursor += 1;
-                                render_box(self, &buf, cursor, &mut scroll_top);
+                                dirty = true;
                             }
-                        }
-                        b"[D" | b"OD" => {
-                            if cursor > 0 {
-                                cursor -= 1;
-                                render_box(self, &buf, cursor, &mut scroll_top);
+                            b"[A" | b"OA" => {
+                                if hist_idx > 0 {
+                                    if hist_idx == self.history.len() {
+                                        saved_draft = buf.clone();
+                                    }
+                                    hist_idx -= 1;
+                                    buf = self.history[hist_idx].clone();
+                                    cursor = buf.chars().count();
+                                    dirty = true;
+                                }
                             }
-                        }
-                        b"[H" | b"OH" | b"[1~" => {
-                            cursor = 0;
-                            render_box(self, &buf, cursor, &mut scroll_top);
-                        }
-                        b"[F" | b"OF" | b"[4~" => {
-                            cursor = buf.chars().count();
-                            render_box(self, &buf, cursor, &mut scroll_top);
-                        }
-                        b"[3~" => {
-                            let len = buf.chars().count();
-                            if cursor < len {
-                                let start_b = char_to_byte_idx(&buf, cursor);
-                                let end_b = char_to_byte_idx(&buf, cursor + 1);
-                                buf.replace_range(start_b..end_b, "");
-                                render_box(self, &buf, cursor, &mut scroll_top);
+                            b"[B" | b"OB" => {
+                                if hist_idx < self.history.len() {
+                                    hist_idx += 1;
+                                    buf = if hist_idx == self.history.len() {
+                                        saved_draft.clone()
+                                    } else {
+                                        self.history[hist_idx].clone()
+                                    };
+                                    cursor = buf.chars().count();
+                                    dirty = true;
+                                }
                             }
+                            b"[C" | b"OC" => {
+                                let len = buf.chars().count();
+                                if cursor < len {
+                                    cursor += 1;
+                                    dirty = true;
+                                }
+                            }
+                            b"[D" | b"OD" => {
+                                if cursor > 0 {
+                                    cursor -= 1;
+                                    dirty = true;
+                                }
+                            }
+                            b"[H" | b"OH" | b"[1~" => {
+                                cursor = 0;
+                                dirty = true;
+                            }
+                            b"[F" | b"OF" | b"[4~" => {
+                                cursor = buf.chars().count();
+                                dirty = true;
+                            }
+                            b"[3~" => {
+                                let len = buf.chars().count();
+                                if cursor < len {
+                                    let start_b = char_to_byte_idx(&buf, cursor);
+                                    let end_b = char_to_byte_idx(&buf, cursor + 1);
+                                    buf.replace_range(start_b..end_b, "");
+                                    dirty = true;
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                b'\t' => {
-                    let idx = char_to_byte_idx(&buf, cursor);
-                    buf.insert(idx, ' ');
-                    cursor += 1;
-                    render_box(self, &buf, cursor, &mut scroll_top);
-                }
-                c if c >= 0x20 => {
-                    if let Some(ch) = tty_ffi::finish_utf8_char(c) {
+                    b'\t' => {
                         let idx = char_to_byte_idx(&buf, cursor);
-                        buf.insert(idx, ch);
+                        buf.insert(idx, ' ');
                         cursor += 1;
-                        render_box(self, &buf, cursor, &mut scroll_top);
+                        dirty = true;
                     }
+                    c if c >= 0x20 => {
+                        if let Some(ch) = tty_ffi::finish_utf8_char(c) {
+                            let idx = char_to_byte_idx(&buf, cursor);
+                            buf.insert(idx, ch);
+                            cursor += 1;
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                burst_count += 1;
+                if burst_count >= 1024 {
+                    break;
+                }
+                cur_opt = tty_ffi::read_byte_poll(0);
+            }
+            if let Some(res) = done {
+                break res;
+            }
+            if dirty && (!in_paste || !tty_ffi::poll_stdin_ms(0)) {
+                render_box(self, &buf, cursor, &mut scroll_top);
             }
         };
 
@@ -1188,51 +1267,66 @@ impl DockTerminal {
                     return;
                 };
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let Some(b) = tty_ffi::read_byte_timeout() else {
+                    let Some(first_b) = tty_ffi::read_byte_poll(15) else {
                         continue;
                     };
                     let mut touched = false;
-                    match b {
-                        0x03 => {
-                            cancel.store(true, Ordering::Relaxed);
-                            active_cmd.abort();
-                            break;
-                        }
-                        0x1b => {
-                            let seq = tty_ffi::read_escape_seq();
-                            if seq.is_empty() {
+                    let mut aborted = false;
+                    let mut cur_opt = Some(first_b);
+                    let mut burst = 0usize;
+                    while let Some(b) = cur_opt {
+                        match b {
+                            0x03 => {
                                 cancel.store(true, Ordering::Relaxed);
                                 active_cmd.abort();
+                                aborted = true;
                                 break;
                             }
-                            if matches!(seq.as_slice(), [b'm'] | [b'M']) {
-                                let _ = typeahead.submit_steer();
+                            0x1b => {
+                                let seq = tty_ffi::read_escape_seq();
+                                if seq.is_empty() {
+                                    cancel.store(true, Ordering::Relaxed);
+                                    active_cmd.abort();
+                                    aborted = true;
+                                    break;
+                                }
+                                if matches!(seq.as_slice(), [b'm'] | [b'M']) {
+                                    let _ = typeahead.submit_steer();
+                                    touched = true;
+                                } else if matches!(
+                                    seq.as_slice(),
+                                    b"[A" | b"OA" | b"[1;3A" | b"[1;2A"
+                                ) {
+                                    let _ = typeahead.recall_last_queued();
+                                    touched = true;
+                                }
+                            }
+                            0x0F => {
+                                let next = !verbose.load(Ordering::Relaxed);
+                                verbose.store(next, Ordering::Relaxed);
                                 touched = true;
-                            } else if matches!(
-                                seq.as_slice(),
-                                b"[A" | b"OA" | b"[1;3A" | b"[1;2A"
-                            ) {
-                                let _ = typeahead.recall_last_queued();
-                                touched = true;
+                                if next
+                                    && let Ok(d) = active_detail.lock()
+                                    && !d.is_empty()
+                                {
+                                    println!("\n{}", theme::paint(YELLOW, &format!("▸ [running] {d}")));
+                                }
+                            }
+                            other => {
+                                if let Some(ch) = tty_ffi::finish_utf8_char(other) {
+                                    let _ = typeahead.feed_char(ch);
+                                    touched = true;
+                                }
                             }
                         }
-                        0x0F => {
-                            let next = !verbose.load(Ordering::Relaxed);
-                            verbose.store(next, Ordering::Relaxed);
-                            touched = true;
-                            if next
-                                && let Ok(d) = active_detail.lock()
-                                && !d.is_empty()
-                            {
-                                println!("\n{}", theme::paint(YELLOW, &format!("▸ [running] {d}")));
-                            }
+                        burst += 1;
+                        if burst >= 512 {
+                            break;
                         }
-                        other => {
-                            if let Some(ch) = tty_ffi::finish_utf8_char(other) {
-                                let _ = typeahead.feed_char(ch);
-                                touched = true;
-                            }
-                        }
+                        cur_opt = tty_ffi::read_byte_poll(0);
+                    }
+                    if aborted {
+                        break;
                     }
                     if touched {
                         Self::refresh_shared(&active_bg, &state_bg, &typeahead, &verbose, true);
@@ -1281,7 +1375,7 @@ mod tests {
         for ch in "check tests".chars() {
             ta.feed_char(ch);
         }
-        let st = DockState {
+        let mut st = DockState {
             rows: 30,
             cols: 100,
             input_rows: 1,
@@ -1293,7 +1387,11 @@ mod tests {
             ctx_pct: 12.0,
             phase_started: Instant::now(),
             spinner_idx: 0,
-            last_frame: String::new(),
+            last_top: String::new(),
+            last_inp: String::new(),
+            last_bot: String::new(),
+            last_status: String::new(),
+            last_layout: (0, 0, 0),
             last_render: Instant::now(),
         };
         let (inp, has_draft) = st.format_input_line(&ta);
@@ -1302,5 +1400,14 @@ mod tests {
         assert!(inp.contains("Alt-M steer"));
         let status = st.format_status_line(false, &ta);
         assert!(status.contains("Loading Qwen4-35B-A3B into GPU..."));
+
+        // Row-level diffing: first draw emits all 4 dock rows; spinner tick emits ONLY Row 30!
+        let first = st.build_dock_diff(false, &ta).expect("initial draw");
+        assert!(first.contains("\x1b[27;1H") && first.contains("\x1b[28;1H") && first.contains("\x1b[29;1H") && first.contains("\x1b[30;1H"));
+        assert!(st.build_dock_diff(false, &ta).is_none(), "unchanged frame must emit nothing");
+        st.spinner_idx += 1;
+        let tick = st.build_dock_diff(false, &ta).expect("spinner tick diff");
+        assert!(tick.contains("\x1b[30;1H"), "status row must update on spinner tick");
+        assert!(!tick.contains("\x1b[27;1H") && !tick.contains("\x1b[28;1H") && !tick.contains("\x1b[29;1H"), "unchanged borders/input must not redraw on spinner tick");
     }
 }

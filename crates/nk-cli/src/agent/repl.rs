@@ -140,6 +140,19 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let typeahead = TypeaheadQueue::new();
     let active_cmd = ActiveCommandHandle::new();
 
+    let diag = client.get_json("/api/diagnostics").await.ok();
+    let mut known_max_ctx: usize = diag
+        .as_ref()
+        .and_then(|d| d.pointer("/loaded_model/max_seq_len").and_then(|v| v.as_u64()))
+        .or_else(|| {
+            diag.as_ref()
+                .and_then(|d| d.pointer("/ctx_configured").and_then(|v| v.as_u64()))
+        })
+        .map(|n| n as usize)
+        .filter(|&n| n >= 1024)
+        .unwrap_or(16384);
+    let mut last_prompt_tokens: Option<usize> = None;
+
     // Single-shot `-p` execution
     if let Some(prompt) = args.prompt.clone() {
         run_agent_turn(
@@ -160,13 +173,14 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &effort,
             &prompt,
             &mut pending_images,
+            &mut known_max_ctx,
+            &mut last_prompt_tokens,
         )
         .await?;
         return Ok(());
     }
 
     // Print sleek header banner
-    let diag = client.get_json("/api/diagnostics").await.ok();
     let backend_s = diag
         .as_ref()
         .and_then(|d| d.pointer("/backend/name").and_then(|v| v.as_str()))
@@ -226,6 +240,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 "/help" => print_help(),
                 "/clear" => {
                     messages.truncate(1);
+                    last_prompt_tokens = None;
+                    dock.set_ctx_pct(0.0);
                     println!("{}", theme::ok_msg("Cleared conversation context."));
                 }
                 "/mode" => {
@@ -317,6 +333,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                     .await
                                 {
                                     Ok(_) => {
+                                        if let Some(n) = parsed {
+                                            known_max_ctx = n;
+                                        }
                                         cfg.ctx = Some(arg.to_string());
                                         let _ = config::save_config(&cfg);
                                         println!("{}", theme::ok_msg(&format!("Context limit -> {arg}")));
@@ -399,6 +418,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         {
                             messages = loaded;
                             session_id = tid.clone();
+                            last_prompt_tokens = None;
                             println!("{}", theme::ok_msg(&format!("Resumed session {tid} ({} msgs)", messages.len())));
                         } else {
                             println!("{}", theme::warn_msg("No matching session found."));
@@ -554,11 +574,16 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &effort,
             trimmed,
             &mut pending_images,
+            &mut known_max_ctx,
+            &mut last_prompt_tokens,
         )
         .await
         {
             println!("{}", theme::err_msg(&e));
         }
+        // Strip cross-turn `<think>...</think>` reasoning traces from completed user turns so `xhigh`
+        // reasoning doesn't bloat Turn 2+ or trigger repeated full re-prefills!
+        session::strip_completed_turn_thinking(&mut messages);
         dock.set_idle();
     }
     dock.stop();
@@ -584,8 +609,10 @@ async fn run_agent_turn(
     effort: &str,
     user_text: &str,
     pending_images: &mut Vec<String>,
+    known_max_ctx: &mut usize,
+    last_prompt_tokens: &mut Option<usize>,
 ) -> Result<(), String> {
-    ckpt.snapshot_before_turn();
+    ckpt.begin_turn();
 
     let user_msg = if pending_images.is_empty() {
         serde_json::json!({"role": "user", "content": user_text})
@@ -611,15 +638,24 @@ async fn run_agent_turn(
     if mode == "agent" {
         tool_defs.extend_from_slice(mcp.tool_schemas());
     }
+    let tool_schema_tokens: usize = if tool_defs.is_empty() {
+        0
+    } else {
+        let chars: usize = tool_defs.iter().map(|t| t.to_string().len()).sum();
+        (chars / 3).max(400)
+    };
 
     let active_detail = Arc::new(Mutex::new(String::new()));
-    let mut last_prompt_tokens: Option<usize> = None;
-    let mut known_max_ctx: usize = 16384;
 
     for _step in 0..24 {
-        if let Some(note) = session::auto_enforce_budget(messages, known_max_ctx, last_prompt_tokens) {
+        if let Some(note) = session::auto_enforce_budget(
+            messages,
+            *known_max_ctx,
+            *last_prompt_tokens,
+            tool_schema_tokens,
+        ) {
             println!("{}", theme::warn_msg(&note));
-            last_prompt_tokens = None;
+            *last_prompt_tokens = None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut d) = active_detail.lock() {
@@ -638,6 +674,7 @@ async fn run_agent_turn(
         let status_on_line = std::cell::Cell::new(false);
         let streaming_started = std::cell::Cell::new(false);
         let loading_started: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
+        let last_think_status = std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
         let v_flag = Arc::clone(verbose);
         let is_tty = dock.is_tty();
         let dock_active = dock.is_dock_active();
@@ -702,8 +739,9 @@ async fn run_agent_turn(
                     }
                 },
                 || {
-                    // Keep the animated spinner + elapsed timer ticking live during long GPU loads / prefills!
-                    if status_on_line.get() || dock_active {
+                    // Only tick inline non-dock status here; when `dock_active`, `DockTerminal`'s
+                    // dedicated 180ms `tick_thread` owns spinner/timer updates with ZERO lock contention!
+                    if status_on_line.get() && !dock_active {
                         dock_cell
                             .borrow_mut()
                             .render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, false);
@@ -743,7 +781,12 @@ async fn run_agent_turn(
                         print!("{rendered}");
                         let _ = io::stdout().flush();
                         ended_with_newline.set(rendered.ends_with('\n'));
-                    } else if !v_now && colorizer.is_in_think() && is_tty && colorizer.think_chunks() % 4 == 1 {
+                    } else if !v_now
+                        && colorizer.is_in_think()
+                        && is_tty
+                        && last_think_status.get().elapsed() >= std::time::Duration::from_millis(250)
+                    {
+                        last_think_status.set(std::time::Instant::now());
                         if !dock_active && printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
                             println!();
                             ended_with_newline.set(true);
@@ -766,7 +809,9 @@ async fn run_agent_turn(
         // CRITICAL: Only erase the current line if a non-dock status bar is actually sitting on it!
         // Never run `\r\x1b[2K` on top of streamed assistant text!
         if status_on_line.get() {
-            dock.clear_status_line();
+            if !dock.is_dock_active() {
+                dock.clear_status_line();
+            }
             status_on_line.set(false);
         }
 
@@ -787,15 +832,15 @@ async fn run_agent_turn(
         let turn = res?;
         if let Some(p) = &turn.perf {
             if p.prompt_tokens > 0 {
-                last_prompt_tokens = Some(p.prompt_tokens + p.generated_tokens);
+                *last_prompt_tokens = Some(p.prompt_tokens + p.generated_tokens);
             }
             if p.max_seq_len >= 512 {
-                known_max_ctx = p.max_seq_len;
+                *known_max_ctx = p.max_seq_len;
             }
-            if let Some(used) = last_prompt_tokens
-                && known_max_ctx > 0
+            if let Some(used) = *last_prompt_tokens
+                && *known_max_ctx > 0
             {
-                dock.set_ctx_pct((used as f32 / known_max_ctx as f32) * 100.0);
+                dock.set_ctx_pct((used as f32 / *known_max_ctx as f32) * 100.0);
             }
             println!(
                 "{}",
@@ -864,6 +909,9 @@ async fn run_agent_turn(
             let parsed_args: serde_json::Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
             let is_write = matches!(tc.name.as_str(), "edit_file" | "write_file" | "run_command");
+            if is_write {
+                ckpt.ensure_snapshot_before_write();
+            }
             if is_write && !auto_yes {
                 println!("{}", theme::tool_header(&tc.name, &tc.arguments));
                 print!("  Approve tool `{}`? [y/N] ", tc.name);
@@ -922,7 +970,9 @@ async fn run_agent_turn(
                 stop_flag.store(true, Ordering::Relaxed);
                 let _ = handle.join();
             }
-            dock.clear_status_line();
+            if !dock.is_dock_active() {
+                dock.clear_status_line();
+            }
 
             if tool_cancel.load(Ordering::Relaxed) {
                 typeahead.clear_all();
@@ -931,7 +981,14 @@ async fn run_agent_turn(
             }
 
             let (summary, output) = match exec_res {
-                Ok((s, o)) => (s, o),
+                Ok((s, o)) => {
+                    if matches!(tc.name.as_str(), "edit_file" | "write_file")
+                        && let Some(p) = parsed_args.get("path").and_then(|v| v.as_str())
+                    {
+                        session::supersede_file_reads(messages, p);
+                    }
+                    (s, o)
+                }
                 Err(e) => (format!("error: {e}"), format!("ERROR: {e}")),
             };
             if verbose.load(Ordering::Relaxed) {

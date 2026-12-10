@@ -198,9 +198,11 @@ impl NkClient {
                 break;
             };
             buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim().to_string();
-                buf.drain(..=nl);
+            let mut consumed = 0usize;
+            let mut batch_text = String::new();
+            while let Some(rel) = buf[consumed..].find('\n') {
+                let line = buf[consumed..consumed + rel].trim();
+                consumed += rel + 1;
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;
                 };
@@ -216,9 +218,16 @@ impl NkClient {
                     continue;
                 };
                 if let Some(err) = evt.get("error") {
+                    if !batch_text.is_empty() {
+                        on_text(&batch_text);
+                    }
                     return Err(format!("server error: {err}"));
                 }
                 if let Some(st) = evt.get("nk_status") {
+                    if !batch_text.is_empty() {
+                        on_text(&batch_text);
+                        batch_text.clear();
+                    }
                     let phase = st.get("phase").and_then(|v| v.as_str()).unwrap_or("");
                     match phase {
                         "loading" => on_status("Loading model into GPU..."),
@@ -292,13 +301,13 @@ impl NkClient {
                     if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str())
                         && !rc.is_empty()
                     {
-                        on_text(rc);
+                        batch_text.push_str(rc);
                     }
                     if let Some(c) = delta.get("content").and_then(|v| v.as_str())
                         && !c.is_empty()
                     {
                         content.push_str(c);
-                        on_text(c);
+                        batch_text.push_str(c);
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                         for tc in tcs {
@@ -326,6 +335,12 @@ impl NkClient {
                         }
                     }
                 }
+            }
+            if consumed > 0 {
+                buf.drain(..consumed);
+            }
+            if !batch_text.is_empty() {
+                on_text(&batch_text);
             }
         }
 

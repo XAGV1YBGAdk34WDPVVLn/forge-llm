@@ -140,6 +140,7 @@ pub struct StreamColorizer {
     in_inline: bool,
     in_heading: bool,
     in_think: bool,
+    prose_color_active: bool,
     think_chunks: usize,
     at_line_start: bool,
     fence_buf: String,
@@ -159,6 +160,7 @@ impl StreamColorizer {
             in_inline: false,
             in_heading: false,
             in_think: false,
+            prose_color_active: false,
             think_chunks: 0,
             at_line_start: true,
             fence_buf: String::new(),
@@ -255,6 +257,7 @@ impl StreamColorizer {
         let mut out = String::new();
         if !think_text.is_empty() {
             out.push_str(&paint(THINK_COLOR, &think_text));
+            self.prose_color_active = false;
         }
         if !visible.is_empty() {
             out.push_str(&self.colorize_chars(&visible));
@@ -283,6 +286,7 @@ impl StreamColorizer {
         self.in_code_fence = false;
         self.in_inline = false;
         self.in_heading = false;
+        self.prose_color_active = false;
         self.at_line_start = true;
         out
     }
@@ -292,9 +296,10 @@ impl StreamColorizer {
             return text.to_string();
         }
         let mut out = String::with_capacity(text.len() + 24);
-        // Ensure crisp bright-white prose on black backgrounds (never dim/dark-grey terminal defaults).
-        if !self.in_code_fence && !self.in_inline && !self.in_heading {
+        // Emit crisp bright-white prose ONCE when entering prose (never repeat `\x1b[97m` on every 2-byte token!).
+        if !self.prose_color_active && !self.in_code_fence && !self.in_inline && !self.in_heading {
             out.push_str(WHITE);
+            self.prose_color_active = true;
         }
         for ch in text.chars() {
             if self.at_line_start && ch == '`' {
@@ -308,12 +313,14 @@ impl StreamColorizer {
                         out.push_str("```");
                         out.push_str(RESET);
                         out.push_str(BRIGHT_CYAN);
+                        self.prose_color_active = false;
                     } else {
                         out.push_str(RESET);
                         out.push_str(BORDER_GRAY);
                         out.push_str("```");
                         out.push_str(RESET);
                         out.push_str(WHITE);
+                        self.prose_color_active = true;
                     }
                 }
                 continue;
@@ -327,10 +334,12 @@ impl StreamColorizer {
                         if self.in_inline {
                             out.push_str(BRIGHT_CYAN);
                             out.push(bch);
+                            self.prose_color_active = false;
                         } else {
                             out.push(bch);
                             out.push_str(RESET);
                             out.push_str(WHITE);
+                            self.prose_color_active = true;
                         }
                     } else {
                         out.push(bch);
@@ -342,18 +351,23 @@ impl StreamColorizer {
                     out.push_str(RESET);
                     self.in_heading = false;
                     self.in_inline = false;
-                }
-                out.push('\n');
-                if self.in_code_fence {
-                    out.push_str(BRIGHT_CYAN);
+                    out.push('\n');
+                    if self.in_code_fence {
+                        out.push_str(BRIGHT_CYAN);
+                        self.prose_color_active = false;
+                    } else {
+                        out.push_str(WHITE);
+                        self.prose_color_active = true;
+                    }
                 } else {
-                    out.push_str(WHITE);
+                    out.push('\n');
                 }
                 self.at_line_start = true;
                 continue;
             }
             if self.at_line_start && !self.in_code_fence && ch == '#' {
                 self.in_heading = true;
+                self.prose_color_active = false;
                 self.at_line_start = false;
                 out.push_str(RESET);
                 out.push_str(BOLD);
@@ -367,10 +381,12 @@ impl StreamColorizer {
                 if self.in_inline {
                     out.push_str(BRIGHT_CYAN);
                     out.push('`');
+                    self.prose_color_active = false;
                 } else {
                     out.push('`');
                     out.push_str(RESET);
                     out.push_str(WHITE);
+                    self.prose_color_active = true;
                 }
                 continue;
             }
@@ -405,5 +421,14 @@ mod tests {
         let thought = c.push("<think>reasoning</think>Answer", true);
         assert!(!thought.contains("\x1b[90m") && !thought.contains("\x1b[2m"));
         assert!(thought.contains(THINK_COLOR) && thought.contains(WHITE));
+
+        // Verify WHITE is emitted ONCE across consecutive prose tokens (no redundant ANSI flood!)
+        let mut c2 = StreamColorizer::new();
+        let first = c2.push("Hello", false);
+        let second = c2.push(" world", false);
+        let third = c2.push(" again", false);
+        assert!(first.contains(WHITE));
+        assert!(!second.contains(WHITE), "redundant WHITE emitted on token 2: {second:?}");
+        assert!(!third.contains(WHITE), "redundant WHITE emitted on token 3: {third:?}");
     }
 }

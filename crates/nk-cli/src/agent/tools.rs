@@ -213,6 +213,8 @@ pub fn execute_tool(
             Ok((format!("{rel} ({count} entries)"), entries.join("\n")))
         }
         "read_file" => {
+            const MAX_READ_CHARS: usize = 6000;
+            const MAX_LINE_CHARS: usize = 400;
             let rel = args
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -232,13 +234,34 @@ pub fn execute_tool(
                 .and_then(|v| v.as_u64())
                 .map(|v| (v as usize).min(total))
                 .unwrap_or((start + 250).min(total));
-            let mut out = String::new();
+            let mut out = format!("[file:{rel} L{}-L{}/{total}]\n", start + 1, end);
+            let mut actual_end = start;
+            let mut truncated = false;
             for (i, line) in lines[start..end].iter().enumerate() {
-                out.push_str(&format!("{:>4}: {line}\n", start + i + 1));
+                let clipped: String = if line.chars().count() > MAX_LINE_CHARS {
+                    let head: String = line.chars().take(MAX_LINE_CHARS).collect();
+                    format!("{head}…[line truncated]")
+                } else {
+                    (*line).to_string()
+                };
+                let entry = format!("{:>4}: {clipped}\n", start + i + 1);
+                if out.len() + entry.len() > MAX_READ_CHARS && i > 0 {
+                    truncated = true;
+                    break;
+                }
+                out.push_str(&entry);
+                actual_end = start + i + 1;
             }
-            Ok((format!("{rel} (L{}-L{}/{total})", start + 1, end), out))
+            if truncated && actual_end < total {
+                out.push_str(&format!(
+                    "...[output capped at {MAX_READ_CHARS} chars; call read_file(path=\"{rel}\", start_line={}) for more]\n",
+                    actual_end + 1
+                ));
+            }
+            Ok((format!("{rel} (L{}-L{actual_end}/{total})", start + 1), out))
         }
         "grep_search" => {
+            const MAX_GREP_CHARS: usize = 6000;
             let query = args
                 .get("query")
                 .and_then(|v| v.as_str())
@@ -248,7 +271,12 @@ pub fn execute_tool(
             let mut hits = Vec::new();
             grep_walk(&target, root, query, &mut hits, 80);
             let summary = format!("'{query}' ({} match(es))", hits.len());
-            Ok((summary, hits.join("\n")))
+            let mut joined = hits.join("\n");
+            if joined.chars().count() > MAX_GREP_CHARS {
+                joined = joined.chars().take(MAX_GREP_CHARS).collect();
+                joined.push_str("\n...[grep output capped at 6000 chars]");
+            }
+            Ok((summary, joined))
         }
         "edit_file" => {
             let rel = args.get("path").and_then(|v| v.as_str()).ok_or("missing `path`")?;
@@ -293,22 +321,43 @@ pub fn execute_tool(
             if let Some(h) = active_cmd {
                 h.set(pid);
             }
-            let mut out_pipe = child.stdout.take();
-            let mut err_pipe = child.stderr.take();
-            let t_out = std::thread::spawn(move || {
-                let mut s = Vec::new();
-                if let Some(ref mut p) = out_pipe {
-                    let _ = p.read_to_end(&mut s);
+            const MAX_PIPE_CAPTURE: usize = 256 * 1024;
+            let drain_bounded = |pipe: Option<std::process::ChildStdout>| -> Vec<u8> {
+                let mut captured = Vec::new();
+                if let Some(mut p) = pipe {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = p.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        if captured.len() < MAX_PIPE_CAPTURE {
+                            let keep = (MAX_PIPE_CAPTURE - captured.len()).min(n);
+                            captured.extend_from_slice(&buf[..keep]);
+                        }
+                    }
                 }
-                s
-            });
-            let t_err = std::thread::spawn(move || {
-                let mut s = Vec::new();
-                if let Some(ref mut p) = err_pipe {
-                    let _ = p.read_to_end(&mut s);
+                captured
+            };
+            let drain_bounded_err = |pipe: Option<std::process::ChildStderr>| -> Vec<u8> {
+                let mut captured = Vec::new();
+                if let Some(mut p) = pipe {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = p.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        if captured.len() < MAX_PIPE_CAPTURE {
+                            let keep = (MAX_PIPE_CAPTURE - captured.len()).min(n);
+                            captured.extend_from_slice(&buf[..keep]);
+                        }
+                    }
                 }
-                s
-            });
+                captured
+            };
+            let out_pipe = child.stdout.take();
+            let err_pipe = child.stderr.take();
+            let t_out = std::thread::spawn(move || drain_bounded(out_pipe));
+            let t_err = std::thread::spawn(move || drain_bounded_err(err_pipe));
 
             let deadline = Instant::now() + Duration::from_secs(60);
             let mut timed_out = false;
@@ -395,7 +444,14 @@ fn grep_file(path: &Path, root: &Path, query: &str, hits: &mut Vec<String>, max_
     let rel = path.strip_prefix(root).unwrap_or(path).display();
     for (idx, line) in txt.lines().enumerate() {
         if line.contains(query) {
-            hits.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
+            let trimmed = line.trim();
+            let clipped: String = if trimmed.chars().count() > 240 {
+                let h: String = trimmed.chars().take(240).collect();
+                format!("{h}…")
+            } else {
+                trimmed.to_string()
+            };
+            hits.push(format!("{rel}:{}: {clipped}", idx + 1));
             if hits.len() >= max_hits {
                 break;
             }
@@ -419,6 +475,16 @@ mod tests {
         execute_tool(&dir, "edit_file", &serde_json::json!({"path": "demo.txt", "target": "beta", "replacement": "gamma"}), None).unwrap();
         let (_, grep_out) = execute_tool(&dir, "grep_search", &serde_json::json!({"query": "gamma"}), None).unwrap();
         assert!(grep_out.contains("demo.txt:2: gamma"));
+
+        // Verify read_file enforces 6000-char cap + minified line truncation cleanly
+        let huge_line = "a".repeat(20_000);
+        let huge_file = (0..100).map(|i| format!("line{i}: {}", "x".repeat(120))).collect::<Vec<_>>().join("\n");
+        execute_tool(&dir, "write_file", &serde_json::json!({"path": "min.js", "content": huge_line}), None).unwrap();
+        execute_tool(&dir, "write_file", &serde_json::json!({"path": "big.txt", "content": huge_file}), None).unwrap();
+        let (_, min_out) = execute_tool(&dir, "read_file", &serde_json::json!({"path": "min.js"}), None).unwrap();
+        assert!(min_out.len() < 800 && min_out.contains("line truncated"));
+        let (_, big_out) = execute_tool(&dir, "read_file", &serde_json::json!({"path": "big.txt"}), None).unwrap();
+        assert!(big_out.len() < 6400 && big_out.contains("start_line="));
 
         // Verify instant process-group abort on a sleeping shell command
         let handle = ActiveCommandHandle::new();
