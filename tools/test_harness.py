@@ -1019,6 +1019,10 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
                 (b"/verbose\r", b"Output mode -> compact"),
                 (b"/yes\r", b"Auto-approve tools -> OFF"),
                 (b"/yes\r", b"Auto-approve tools -> ON"),
+                (b"/max-steps\r", b"Agent step limit:"),
+                (b"/max-steps unlimited\r", b"Agent step limit -> unlimited"),
+                (b"/max-steps 100\r", b"Agent step limit -> 100"),
+                (b"/max-steps bogus\r", b"invalid step limit"),
                 (b"/mode ask\r", b"Mode -> ask"),
                 (b"/mode agent\r", b"Mode -> agent"),
                 (b"/pull ollama:qwen:1b\r", b"Pull queued:"),
@@ -1132,7 +1136,7 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
         assert rc_z == 0 and hup_ms < 1500.0, f"POLLHUP zombie regression! rc={rc_z} ms={hup_ms:.0f}"
 
         return (
-            f"8/8 subcommands, 11/11 CLI flags, 29/29 slash cmds, 6/6 tools+y/N+/diff+/undo, "
+            f"8/8 subcommands, 12/12 CLI flags, 30/30 slash cmds, 6/6 tools+y/N+/diff+/undo, "
             f"Enter-queue/↑-recall/Esc-cancel/Ctrl-D, POLLHUP exit {hup_ms:.0f}ms PASS"
         )
     finally:

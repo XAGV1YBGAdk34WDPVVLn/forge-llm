@@ -115,6 +115,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         .or(cfg.reasoning_effort.as_deref())
         .and_then(|e| config::normalize_effort(e).ok())
         .unwrap_or_else(|| "xhigh".to_string());
+    let mut max_steps: usize = args
+        .max_steps
+        .or(cfg.max_steps)
+        .unwrap_or(config::DEFAULT_MAX_STEPS);
     let mut auto_yes = args.yes;
     let verbose = Arc::new(AtomicBool::new(
         args.verbose || cfg.verbose.unwrap_or(false),
@@ -207,6 +211,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &typeahead,
             &active_cmd,
             &effort,
+            max_steps,
             &prompt,
             &mut pending_images,
             &mut known_max_ctx,
@@ -371,6 +376,36 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         "{}",
                         theme::ok_msg(&format!("Auto-approve tools -> {}", if auto_yes { "ON" } else { "OFF" }))
                     );
+                }
+                "/max-steps" | "/steps" => {
+                    if arg.is_empty() {
+                        let lbl = if max_steps == 0 {
+                            "unlimited".to_string()
+                        } else {
+                            max_steps.to_string()
+                        };
+                        println!(
+                            "Agent step limit: {} — set with `/max-steps <N>` or `/max-steps unlimited`",
+                            theme::paint(CYAN, &lbl)
+                        );
+                    } else {
+                        let parsed = if matches!(arg.to_ascii_lowercase().as_str(), "0" | "unlimited" | "inf" | "none") {
+                            Ok(0usize)
+                        } else {
+                            arg.parse::<usize>()
+                                .map_err(|_| format!("invalid step limit `{arg}` (use a positive number or `unlimited`)"))
+                        };
+                        match parsed {
+                            Ok(n) => {
+                                max_steps = n;
+                                cfg.max_steps = Some(n);
+                                let _ = config::save_config(&cfg);
+                                let lbl = if n == 0 { "unlimited".to_string() } else { n.to_string() };
+                                println!("{}", theme::ok_msg(&format!("Agent step limit -> {lbl}")));
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
                 }
                 "/list" => match client.list_models().await {
                     Ok(list) => {
@@ -723,6 +758,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &typeahead,
             &active_cmd,
             &effort,
+            max_steps,
             trimmed,
             &mut pending_images,
             &mut known_max_ctx,
@@ -781,6 +817,7 @@ async fn run_agent_turn(
     typeahead: &TypeaheadQueue,
     active_cmd: &ActiveCommandHandle,
     effort: &str,
+    max_steps: usize,
     user_text: &str,
     pending_images: &mut Vec<String>,
     known_max_ctx: &mut usize,
@@ -820,8 +857,12 @@ async fn run_agent_turn(
     let mut empty_retry_used = false;
     let mut step_effort_override: Option<&'static str> = None;
     let mut finished_normally = false;
+    let mut total_tool_calls: usize = 0;
+    let mut last_tool_sig = String::new();
+    let mut same_tool_streak: usize = 0;
+    let step_cap = if max_steps == 0 { usize::MAX } else { max_steps };
 
-    'steps: for _step in 0..24 {
+    'steps: for _step in 0..step_cap {
         if let Some(note) = session::auto_enforce_budget(
             messages,
             *known_max_ctx,
@@ -1296,7 +1337,7 @@ async fn run_agent_turn(
                 break;
             }
 
-            let (summary, output) = match exec_res {
+            let (summary, mut output) = match exec_res {
                 Ok((s, o)) => {
                     if matches!(tc.name.as_str(), "edit_file" | "write_file")
                         && let Some(p) = parsed_args.get("path").and_then(|v| v.as_str())
@@ -1307,6 +1348,21 @@ async fn run_agent_turn(
                 }
                 Err(e) => (format!("error: {e}"), format!("ERROR: {e}")),
             };
+            total_tool_calls += 1;
+            // Doom-loop guard: detect 3 consecutive identical tool calls and nudge the model to change strategy.
+            let sig = format!("{}:{}", tc.name, tc.arguments.trim());
+            if sig == last_tool_sig {
+                same_tool_streak += 1;
+                if same_tool_streak >= 3 {
+                    output.push_str(&format!(
+                        "\n[System note: you have called `{}` with identical arguments {} times in a row. Stop repeating this call and either try a different approach or summarize your findings for the user.]",
+                        tc.name, same_tool_streak
+                    ));
+                }
+            } else {
+                last_tool_sig = sig;
+                same_tool_streak = 1;
+            }
             if verbose.load(Ordering::Relaxed) {
                 println!("{}", theme::tool_header(&tc.name, &summary));
                 print!("{}", theme::tool_output_block(&output, 700));
@@ -1356,7 +1412,9 @@ async fn run_agent_turn(
     if !finished_normally {
         println!(
             "{}",
-            theme::warn_msg("Reached 24-step agent turn limit — send another message to continue.")
+            theme::warn_msg(&format!(
+                "Reached {max_steps}-step agent turn limit ({total_tool_calls} tool calls) — send `continue` to keep going, or adjust with `/max-steps <N|unlimited>`."
+            ))
         );
     }
     Ok(())
@@ -1412,7 +1470,7 @@ fn print_help() {
         )
     };
     println!(
-        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         hdr("Models & Engine"),
         row("/model [#|name]", "Switch & save default model"),
         row("/list", "List installed local models"),
@@ -1433,6 +1491,7 @@ fn print_help() {
         row("/parallel a ; b", "Run parallel subagents"),
         row("/mcp [reload] | /image", "Reload MCP tools | attach image"),
         row("/verbose | /yes", "Toggle verbose (^O) | auto-approve tools"),
+        row("/max-steps [N|unlimited]", "Set agent tool-step limit (default 100)"),
         row("/diag | /bench | /exit", "Diagnostics | speed bench | quit"),
     );
 }

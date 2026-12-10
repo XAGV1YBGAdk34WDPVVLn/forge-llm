@@ -28,7 +28,11 @@ pub struct AgentConfig {
     pub ctx: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
 }
+
+pub const DEFAULT_MAX_STEPS: usize = 100;
 
 /// Normalize reasoning effort level (`off` | `low` | `medium` | `high` | `xhigh`; default `xhigh`).
 pub fn normalize_effort(raw: &str) -> Result<String, String> {

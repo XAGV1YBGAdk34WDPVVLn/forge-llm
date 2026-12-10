@@ -57,6 +57,10 @@ pub struct AgentArgs {
     #[arg(long)]
     pub effort: Option<String>,
 
+    /// Max agent tool-call steps per turn (default: 100; 0 = unlimited)
+    #[arg(long)]
+    pub max_steps: Option<usize>,
+
     /// Custom system prompt override
     #[arg(long)]
     pub system: Option<String>,
