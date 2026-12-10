@@ -5,14 +5,52 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+fn deserialize_ctx_compat<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        Some(other) => Some(other.to_string()),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AgentConfig {
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
     pub verbose: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_ctx_compat")]
     pub ctx: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Normalize reasoning effort level (`off` | `low` | `medium` | `high` | `xhigh`).
+pub fn normalize_effort(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "0" => Ok("off".into()),
+        "low" | "l" => Ok("low".into()),
+        "medium" | "med" | "m" | "default" | "auto" => Ok("medium".into()),
+        "high" | "h" => Ok("high".into()),
+        "xhigh" | "xh" | "max" | "extra" => Ok("xhigh".into()),
+        other => Err(format!(
+            "invalid effort `{other}` (use: off, low, medium, high, xhigh)"
+        )),
+    }
+}
+
+pub fn effort_max_tokens(effort: &str) -> usize {
+    match effort {
+        "off" | "low" => 2048,
+        "high" => 8192,
+        "xhigh" => 16384,
+        _ => 4096,
+    }
 }
 
 pub fn nk_home_dir() -> PathBuf {
@@ -91,5 +129,13 @@ mod tests {
         assert_eq!(format_ctx_short(32768), "32k");
         assert_eq!(format_ctx_short(16384), "16k");
         assert_eq!(format_ctx_short(512), "512");
+
+        // Legacy Python config.json stored `ctx` as an integer (e.g. 65536)
+        let legacy: AgentConfig = serde_json::from_str(
+            r#"{"ctx": 65536, "default_model": "qwen4-35b-a3b:q4_k_m"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.default_model.as_deref(), Some("qwen4-35b-a3b:q4_k_m"));
+        assert_eq!(legacy.ctx.as_deref(), Some("65536"));
     }
 }

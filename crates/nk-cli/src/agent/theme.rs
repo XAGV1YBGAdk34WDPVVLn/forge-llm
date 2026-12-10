@@ -131,6 +131,7 @@ pub struct StreamColorizer {
     in_inline: bool,
     in_heading: bool,
     in_think: bool,
+    think_chunks: usize,
     at_line_start: bool,
     fence_buf: String,
     tag_buf: String,
@@ -149,10 +150,19 @@ impl StreamColorizer {
             in_inline: false,
             in_heading: false,
             in_think: false,
+            think_chunks: 0,
             at_line_start: true,
             fence_buf: String::new(),
             tag_buf: String::new(),
         }
+    }
+
+    pub fn is_in_think(&self) -> bool {
+        self.in_think
+    }
+
+    pub fn think_chunks(&self) -> usize {
+        self.think_chunks
     }
 
     fn trailing_tag_prefix_len(text: &str, tags: &[&str]) -> usize {
@@ -211,6 +221,7 @@ impl StreamColorizer {
                 let hold = Self::trailing_tag_prefix_len(&self.tag_buf, CLOSE);
                 let safe = self.tag_buf.len() - hold;
                 if safe > 0 {
+                    self.think_chunks += 1;
                     if verbose {
                         think_text.push_str(&self.tag_buf[..safe]);
                     }

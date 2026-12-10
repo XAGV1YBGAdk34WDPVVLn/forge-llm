@@ -110,6 +110,7 @@ impl NkClient {
         tools: Option<&[serde_json::Value]>,
         temperature: f32,
         max_tokens: usize,
+        reasoning_effort: Option<&str>,
         cancel: &Arc<AtomicBool>,
         mut on_status: FStatus,
         mut on_text: FText,
@@ -129,6 +130,11 @@ impl NkClient {
             && !t.is_empty()
         {
             payload["tools"] = serde_json::Value::Array(t.to_vec());
+        }
+        if let Some(eff) = reasoning_effort
+            && !eff.is_empty()
+        {
+            payload["reasoning_effort"] = serde_json::Value::String(eff.to_string());
         }
 
         let url = format!("{}/v1/chat/completions", self.base_url);
@@ -151,11 +157,18 @@ impl NkClient {
         let mut perf: Option<StreamPerf> = None;
         let mut cancelled = false;
 
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
+            let next_chunk = tokio::select! {
+                res = resp.chunk() => res.map_err(|e| e.to_string())?,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             buf.push_str(&String::from_utf8_lossy(&chunk));
             while let Some(nl) = buf.find('\n') {
                 let line = buf[..nl].trim().to_string();
@@ -170,6 +183,9 @@ impl NkClient {
                 let Ok(evt) = serde_json::from_str::<serde_json::Value>(data) else {
                     continue;
                 };
+                if let Some(err) = evt.get("error") {
+                    return Err(format!("server error: {err}"));
+                }
                 if let Some(st) = evt.get("nk_status") {
                     let phase = st.get("phase").and_then(|v| v.as_str()).unwrap_or("");
                     match phase {

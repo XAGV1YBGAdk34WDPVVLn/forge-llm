@@ -81,6 +81,12 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     }
 
     let mut mode = args.mode.clone();
+    let mut effort = args
+        .effort
+        .as_deref()
+        .or(cfg.reasoning_effort.as_deref())
+        .and_then(|e| config::normalize_effort(e).ok())
+        .unwrap_or_else(|| "medium".to_string());
     let mut auto_yes = args.yes;
     let verbose = Arc::new(AtomicBool::new(
         args.verbose || cfg.verbose.unwrap_or(false),
@@ -145,6 +151,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &mut dock,
             &typeahead,
             &active_cmd,
+            &effort,
             &prompt,
             &mut pending_images,
         )
@@ -169,11 +176,12 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         .unwrap_or_else(|| ctx_mode.to_string());
 
     println!(
-        "{}  {} · {} · ctx {} · mode {} · session {}",
+        "{}  {} · {} · ctx {} · effort {} · mode {} · session {}",
         theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Native Rust CLI"),
         theme::paint(GREEN, &short_model(&model)),
         theme::paint(YELLOW, backend_s),
         theme::paint(CYAN, &ctx_num),
+        theme::paint(MAGENTA, &effort),
         theme::paint(GREEN, &mode),
         theme::paint(GRAY, &session_id)
     );
@@ -221,6 +229,32 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     };
                     dock.set_meta(short_model(&model), mode.clone());
                     println!("{}", theme::ok_msg(&format!("Mode -> {mode}")));
+                }
+                "/effort" | "/think" => {
+                    if arg.is_empty() {
+                        println!(
+                            "Reasoning effort: {} (max_tokens={}) — options: off | low | medium | high | xhigh",
+                            theme::paint(MAGENTA, &effort),
+                            config::effort_max_tokens(&effort)
+                        );
+                    } else {
+                        match config::normalize_effort(arg) {
+                            Ok(norm) => {
+                                effort = norm;
+                                cfg.reasoning_effort = Some(effort.clone());
+                                let _ = config::save_config(&cfg);
+                                println!(
+                                    "{}",
+                                    theme::ok_msg(&format!(
+                                        "Reasoning effort -> {} (max_tokens={})",
+                                        effort,
+                                        config::effort_max_tokens(&effort)
+                                    ))
+                                );
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
                 }
                 "/verbose" => {
                     let next = !verbose.load(Ordering::Relaxed);
@@ -399,7 +433,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         let mut col = StreamColorizer::new();
                         let v_now = verbose.load(Ordering::Relaxed);
                         let _ = client
-                            .stream_chat(&model, &side, None, 0.5, 512, &cancel, |_| {}, |t| {
+                            .stream_chat(&model, &side, None, 0.5, 512, Some("low"), &cancel, |_| {}, |t| {
                                 print!("{}", col.push(t, v_now));
                                 let _ = io::stdout().flush();
                             })
@@ -429,7 +463,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                     serde_json::json!({"role": "user", "content": task.clone()}),
                                 ];
                                 let cancel = Arc::new(AtomicBool::new(false));
-                                let res = c.stream_chat(&m, &msgs, None, 0.4, 512, &cancel, |_| {}, |_| {}).await;
+                                let res = c.stream_chat(&m, &msgs, None, 0.4, 512, Some("low"), &cancel, |_| {}, |_| {}).await;
                                 (i + 1, task, res.map(|r| r.content))
                             }));
                         }
@@ -508,6 +542,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &mut dock,
             &typeahead,
             &active_cmd,
+            &effort,
             trimmed,
             &mut pending_images,
         )
@@ -535,6 +570,7 @@ async fn run_agent_turn(
     dock: &mut DockTerminal,
     typeahead: &TypeaheadQueue,
     active_cmd: &ActiveCommandHandle,
+    effort: &str,
     user_text: &str,
     pending_images: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -591,20 +627,27 @@ async fn run_agent_turn(
         let is_tty = dock.is_tty();
         let ta_ref = typeahead.clone();
 
+        // Immediately show live status the instant the user hits Enter (before first SSE chunk arrives).
+        dock.set_status(&format!("Sending to {}...", short_model(model)));
+        dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref);
+
+        let max_toks = config::effort_max_tokens(effort);
         let res = client
             .stream_chat(
                 model,
                 messages,
                 if tool_defs.is_empty() { None } else { Some(&tool_defs) },
                 0.4,
-                2048,
+                max_toks,
+                Some(effort),
                 &cancel,
                 |st| {
                     dock.set_status(st);
                     dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref);
                 },
                 |chunk| {
-                    let rendered = colorizer.push(chunk, v_flag.load(Ordering::Relaxed));
+                    let v_now = v_flag.load(Ordering::Relaxed);
+                    let rendered = colorizer.push(chunk, v_now);
                     if !rendered.is_empty() {
                         if !printed_any {
                             DockTerminal::clear_status_line_if_tty(is_tty);
@@ -612,6 +655,16 @@ async fn run_agent_turn(
                         }
                         print!("{rendered}");
                         let _ = io::stdout().flush();
+                    } else if !v_now && colorizer.is_in_think() && is_tty && colorizer.think_chunks() % 4 == 1 {
+                        let msg = format!(
+                            "  {} · {} · thinking ({} tok)...  (Ctrl-O show · Esc stop)",
+                            theme::paint(CYAN, &short_model(model)),
+                            theme::paint(YELLOW, "compact"),
+                            colorizer.think_chunks()
+                        );
+                        let mut out = io::stdout();
+                        let _ = write!(out, "\r\x1b[2K{msg}\r");
+                        let _ = out.flush();
                     }
                 },
             )
@@ -827,6 +880,7 @@ fn print_help() {
          /pull <spec>       Pull Ollama or HF model\n\
          /rm <name>         Delete model\n\
          /ctx [auto|32k]    Inspect or set context window\n\
+         /effort [off|low|medium|high|xhigh]  Set reasoning depth (alias: /think)\n\
          /mode [agent|ask]  Toggle workspace tools\n\
          /diff / /undo      Inspect or revert last turn's git changes\n\
          /parallel a ; b    Run parallel subagents\n\
