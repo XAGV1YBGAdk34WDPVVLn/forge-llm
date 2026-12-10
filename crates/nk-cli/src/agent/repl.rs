@@ -359,6 +359,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     verbose.store(next, Ordering::Relaxed);
                     cfg.verbose = Some(next);
                     let _ = config::save_config(&cfg);
+                    dock.refresh_force();
                     println!(
                         "{}",
                         theme::ok_msg(&format!("Output mode -> {}", if next { "verbose" } else { "compact" }))
@@ -425,9 +426,16 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                     .post_json("/api/config/ctx", &serde_json::json!({"max_ctx": parsed}))
                                     .await
                                 {
-                                    Ok(_) => {
+                                    Ok(resp_v) => {
                                         if let Some(n) = parsed {
                                             known_max_ctx = n;
+                                        } else if let Some(rec) = resp_v
+                                            .get("recommended_max_ctx")
+                                            .and_then(|x| x.as_u64())
+                                            .map(|n| n as usize)
+                                            .filter(|&n| n >= 1024)
+                                        {
+                                            known_max_ctx = rec;
                                         }
                                         cfg.ctx = Some(arg.to_string());
                                         let _ = config::save_config(&cfg);
@@ -483,10 +491,22 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 },
                 "/shake" => {
                     let n = session::shake_messages(&mut messages, 4);
+                    last_prompt_tokens = None;
+                    if known_max_ctx > 0 {
+                        let est = session::estimate_messages_tokens_with_tools(&messages, tool_schema_tokens);
+                        dock.set_ctx_pct((est as f32 / known_max_ctx as f32) * 100.0);
+                        dock.refresh_force();
+                    }
                     println!("{}", theme::ok_msg(&format!("Shook {n} bulky tool output(s).")));
                 }
                 "/compact" => {
                     let n = session::compact_messages(&mut messages, 4);
+                    last_prompt_tokens = None;
+                    if known_max_ctx > 0 {
+                        let est = session::estimate_messages_tokens_with_tools(&messages, tool_schema_tokens);
+                        dock.set_ctx_pct((est as f32 / known_max_ctx as f32) * 100.0);
+                        dock.refresh_force();
+                    }
                     println!("{}", theme::ok_msg(&format!("Compacted {n} earlier message(s).")));
                 }
                 "/sessions" => {
@@ -594,10 +614,18 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                 (i + 1, task, res.map(|r| r.content))
                             }));
                         }
+                        let show_think = verbose.load(Ordering::Relaxed);
                         for h in handles {
                             if let Ok((idx, task, res)) = h.await {
                                 match res {
-                                    Ok(txt) => println!("\n{} {}\n{}", theme::paint(CYAN, &format!("[subagent #{idx}]")), task, txt.trim()),
+                                    Ok(txt) => {
+                                        let display = if show_think {
+                                            txt.trim().to_string()
+                                        } else {
+                                            session::strip_think_blocks(&txt)
+                                        };
+                                        println!("\n{} {}\n{}", theme::paint(CYAN, &format!("[subagent #{idx}]")), task, display);
+                                    }
                                     Err(e) => println!("{}", theme::err_msg(&format!("[subagent #{idx}] {e}"))),
                                 }
                             }

@@ -652,6 +652,477 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
     )
 
 
+def test_layer6_exhaustive_cli_options_and_commands() -> str:
+    """Exhaustively test ALL CLI flags, host HTTP subcommands, all 29 REPL slash commands,
+    all 6 built-in agent tools + y/N approval + /diff + /undo, Enter-queueing, Esc cancel,
+    Ctrl-D exit, and detached-PTY POLLHUP exit (anti-zombie regression guard)."""
+    import fcntl
+    import pty
+    import select
+    import signal
+    import struct
+    import tempfile
+    import termios
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    nk_bin = os.path.expanduser("~/.local/bin/nk")
+    assert os.path.isfile(nk_bin) and os.access(nk_bin, os.X_OK), f"missing {nk_bin}"
+
+    state: dict[str, object] = {
+        "models": ["mock:alpha-7b", "mock:beta-35b"],
+        "ctx_override": None,
+        "recommended_ctx": 65536,
+        "chat_reqs": [],
+        "ctx_posts": [],
+        "pulls": [],
+        "deletes": [],
+        "benches": [],
+    }
+
+    class _FullMockHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def _send_json(self, obj: dict, code: int = 200) -> None:
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path == "/api/health":
+                self._send_json({"status": "ok", "backend": "Mock GPU", "simd_isa": "CUDA PTX"})
+            elif self.path == "/v1/models":
+                self._send_json({"object": "list", "data": [{"id": m} for m in state["models"]]})
+            elif self.path == "/api/tags":
+                self._send_json({"models": [{"name": m, "size": 1024 * 1024 * 1024, "vram_fit_label": "100% GPU"} for m in state["models"]]})
+            elif self.path == "/api/diagnostics":
+                ovr = state["ctx_override"]
+                eff_ctx = ovr if ovr is not None else state["recommended_ctx"]
+                self._send_json({
+                    "backend": {"name": "cuda", "device": "Mock RTX", "simd_isa": "CUDA PTX"},
+                    "ctx_mode": "manual" if ovr is not None else "auto",
+                    "max_ctx_override": ovr,
+                    "loaded_model": {"name": state["models"][0], "max_seq": eff_ctx},
+                    "nkstream": {"tier0_layers": 22, "tier1_streamed_layers": 18, "vram_free_mb": 4096, "vram_total_mb": 16384},
+                    "installed_models": len(state["models"]),
+                    "scheduler": {"completed": 1, "active": 0, "queued": 0},
+                })
+            elif self.path == "/api/hardware":
+                self._send_json({
+                    "profile": "16GB VRAM",
+                    "backend": "Mock RTX",
+                    "recommended_max_ctx": 65536,
+                    "recommendations": [{"role": "Coder", "pull": "mock:beta-35b", "size_gb": 12.0, "tier": "GPU"}],
+                })
+            elif self.path == "/api/config/ctx":
+                ovr = state["ctx_override"]
+                self._send_json({
+                    "ctx_mode": "manual" if ovr is not None else "auto",
+                    "max_ctx_override": ovr,
+                    "recommended_max_ctx": state["recommended_ctx"],
+                })
+            elif self.path == "/api/jobs":
+                self._send_json({"active": 0, "jobs": [{"id": 1, "model": "mock:pulled", "status": "completed", "phase": "Complete", "percent": 100.0, "speed_mb_s": 99.0}]})
+            else:
+                self._send_json({})
+
+        def do_DELETE(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln).decode("utf-8", "replace")) if ln else {}
+            state["deletes"].append(body)
+            self._send_json({"status": "deleted", "model": body.get("name", ""), "freed_bytes": 4096})
+
+        def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln).decode("utf-8", "replace")) if ln else {}
+            if self.path == "/api/config/ctx":
+                state["ctx_override"] = body.get("max_ctx")
+                state["ctx_posts"].append(body)
+                self._send_json({
+                    "status": "ok",
+                    "max_ctx_override": state["ctx_override"],
+                    "recommended_max_ctx": state["recommended_ctx"],
+                })
+                return
+            if self.path in ("/api/pull", "/api/jobs/pull"):
+                state["pulls"].append(body)
+                self._send_json({"status": "started", "job": {"id": 1, "model": body.get("name", "")}})
+                return
+            if self.path == "/api/bench":
+                state["benches"].append(body)
+                self._send_json({"model": body.get("model", ""), "decode_tok_s": 88.8, "prefill_tok_s": 777.0})
+                return
+            if self.path != "/v1/chat/completions":
+                self._send_json({})
+                return
+
+            state["chat_reqs"].append(body)
+            msgs = body.get("messages") or []
+            last_msg = msgs[-1] if msgs else {}
+            last_role = last_msg.get("role", "")
+            last_user = ""
+            has_image = False
+            for m in reversed(msgs):
+                if m.get("role") == "user":
+                    c = m.get("content")
+                    if isinstance(c, list):
+                        has_image = any(isinstance(p, dict) and p.get("type") == "image_url" for p in c)
+                        last_user = " ".join(str(p.get("text", "")) for p in c if isinstance(p, dict))
+                    else:
+                        last_user = str(c or "")
+                    break
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            def emit(obj: dict) -> bool:
+                try:
+                    self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+                    self.wfile.flush()
+                    return True
+                except OSError:
+                    return False
+
+            def finish(fr: str = "stop", pt: int = 80, gt: int = 12) -> None:
+                emit({"choices": [{"delta": {}, "finish_reason": fr}], "nk_perf": {"prompt_tokens": pt, "generated_tokens": gt, "decode_tok_s": 75.0, "max_seq_len": 65536}})
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+            # Scripted scenarios driven by prompt keywords:
+            if "TOOL_ALL_6" in last_user and last_role == "user":
+                tcs = [
+                    {"index": 0, "id": "c1", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "demo.txt", "content": "hello alpha\nline two\n"})}},
+                    {"index": 1, "id": "c2", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "demo.txt"})}},
+                    {"index": 2, "id": "c3", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({"path": "tracked.txt", "target": "initial", "replacement": "modified_omega"})}},
+                    {"index": 3, "id": "c4", "type": "function", "function": {"name": "grep_search", "arguments": json.dumps({"query": "modified_omega"})}},
+                    {"index": 4, "id": "c5", "type": "function", "function": {"name": "list_dir", "arguments": json.dumps({"path": "."})}},
+                    {"index": 5, "id": "c6", "type": "function", "function": {"name": "run_command", "arguments": json.dumps({"command": "echo CMD_OK_42"})}},
+                ]
+                emit({"choices": [{"delta": {"tool_calls": tcs}}]})
+                finish("tool_calls", pt=200, gt=30)
+                return
+            if "TOOL_ALL_6" in last_user and last_role == "tool":
+                tool_outs = [str(m.get("content", "")) for m in msgs if m.get("role") == "tool"]
+                ok_all = any("CMD_OK_42" in o for o in tool_outs) and any("modified_omega" in o for o in tool_outs)
+                emit({"choices": [{"delta": {"content": "ALL_6_TOOLS_OK" if ok_all else f"TOOLS_BAD:{tool_outs}"}}]})
+                finish("stop", pt=350, gt=10)
+                return
+            if "APPROVAL_WRITE" in last_user and last_role == "user":
+                tcs = [{"index": 0, "id": "ca1", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "guarded.txt", "content": "approved_body"})}}]
+                emit({"choices": [{"delta": {"tool_calls": tcs}}]})
+                finish("tool_calls")
+                return
+            if "APPROVAL_WRITE" in last_user and last_role == "tool":
+                txt = str(last_msg.get("content", ""))
+                emit({"choices": [{"delta": {"content": f"APPROVAL_RESULT:{txt[:40]}"}}]})
+                finish("stop")
+                return
+            if "SLOW_CANCEL" in last_user:
+                for i in range(40):
+                    if not emit({"choices": [{"delta": {"content": f"chunk{i} "}}]}):
+                        return
+                    time.sleep(0.05)
+                finish("stop")
+                return
+            if "SLOW_QUEUE" in last_user:
+                time.sleep(0.45)
+                emit({"choices": [{"delta": {"content": "FIRST_SLOW_DONE"}}]})
+                finish("stop")
+                return
+            if has_image:
+                emit({"choices": [{"delta": {"content": "IMAGE_PAYLOAD_SEEN"}}]})
+                finish("stop")
+                return
+            if "VERBOSE_THINK" in last_user:
+                emit({"choices": [{"delta": {"content": "<think>SECRET_CHAIN_77</think>VISIBLE_ANSWER_77"}}]})
+                finish("stop")
+                return
+            emit({"choices": [{"delta": {"content": f"<think>hidden</think>ACK:{last_user[:40]}"}}]})
+            finish("stop")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FullMockHandler)
+    port = srv.server_address[1]
+    url = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    tmp_home = tempfile.mkdtemp(prefix="nk-l6-home-")
+    tmp_ws = tempfile.mkdtemp(prefix="nk-l6-ws-")
+    env = dict(os.environ, HOME=tmp_home, TERM="xterm-256color")
+
+    def run_cli(args_list: list[str], cwd: str = tmp_ws, timeout: float = 10.0) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [nk_bin, "--url", url, *args_list],
+            cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout,
+        )
+
+    def run_pty(args_list: list[str], script_fn, cwd: str = tmp_ws) -> tuple[int, str]:
+        mf, sf = pty.openpty()
+        fcntl.ioctl(sf, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
+        p = subprocess.Popen(
+            [nk_bin, "--url", url, *args_list],
+            cwd=cwd, stdin=sf, stdout=sf, stderr=sf, env=env,
+            start_new_session=True, close_fds=True,
+        )
+        os.close(sf)
+        buf = bytearray()
+        try:
+            cursor = [0]
+
+            def wait_for(needle: bytes, timeout: float = 4.0) -> bool:
+                end = time.monotonic() + timeout
+                while time.monotonic() < end:
+                    idx = buf.find(needle, cursor[0])
+                    if idx != -1:
+                        cursor[0] = idx + len(needle)
+                        return True
+                    r, _, _ = select.select([mf], [], [], 0.02)
+                    if not r:
+                        continue
+                    try:
+                        c = os.read(mf, 8192)
+                        if not c:
+                            break
+                        buf.extend(c)
+                    except OSError:
+                        break
+                idx = buf.find(needle, cursor[0])
+                if idx != -1:
+                    cursor[0] = idx + len(needle)
+                    return True
+                return False
+
+            def drain_ms(ms: float) -> None:
+                end = time.monotonic() + ms / 1000.0
+                while time.monotonic() < end:
+                    r, _, _ = select.select([mf], [], [], 0.02)
+                    if not r:
+                        continue
+                    try:
+                        c = os.read(mf, 8192)
+                        if not c:
+                            break
+                        buf.extend(c)
+                    except OSError:
+                        break
+
+            script_fn(mf, wait_for, drain_ms, buf)
+            rc = p.wait(timeout=4.0)
+        finally:
+            try:
+                os.close(mf)
+            except OSError:
+                pass
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=2.0)
+        return rc, buf.decode("utf-8", "replace")
+
+    try:
+        # Init git repo in tmp_ws so /diff and /undo work deterministically
+        subprocess.run(["git", "init", "-q"], cwd=tmp_ws, check=True)
+        subprocess.run(["git", "config", "user.email", "qa@nulkast.local"], cwd=tmp_ws, check=True)
+        subprocess.run(["git", "config", "user.name", "QA"], cwd=tmp_ws, check=True)
+        with open(os.path.join(tmp_ws, "tracked.txt"), "w") as f:
+            f.write("initial\n")
+        subprocess.run(["git", "add", "tracked.txt"], cwd=tmp_ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_ws, check=True)
+
+        # Create a valid 1x1 PNG fixture for `/image`
+        png_path = os.path.join(tmp_ws, "tiny.png")
+        with open(png_path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+
+        # ── A. ALL Host HTTP Subcommands ──
+        for sub, expect in [
+            (["diag"], "Mock RTX"),
+            (["recommend"], "mock:beta-35b"),
+            (["doctor"], "Mock GPU"),
+            (["status"], "server live"),
+            (["opencode-config"], "nulkast"),
+            (["--data-dir", "/nonexistent_nk_dir", "list"], "mock:alpha-7b"),
+            (["--data-dir", "/nonexistent_nk_dir", "pull", "ollama:test:1b"], "downloaded ollama:test:1b"),
+            (["--data-dir", "/nonexistent_nk_dir", "rm", "mock:alpha-7b"], "removed mock:alpha-7b"),
+        ]:
+            r = run_cli(sub)
+            assert r.returncode == 0, f"`nk {' '.join(sub)}` failed rc={r.returncode} stderr={r.stderr} stdout={r.stdout}"
+            assert expect.lower() in (r.stdout + r.stderr).lower(), f"`nk {' '.join(sub)}` missing {expect!r}: {r.stdout}"
+
+        # ── B. ALL Top-Level CLI Flags (`-m #2`, `--ctx`, `--effort`, `--system`, `-v`, `-p`, `--mode`) ──
+        r1 = run_cli([
+            "-m", "2", "--mode", "ask", "--ctx", "32k", "--effort", "low",
+            "--system", "CUSTOM_SYS_99", "-v", "-p", "VERBOSE_THINK check",
+        ])
+        assert r1.returncode == 0, f"single-shot flags failed: {r1.stderr}"
+        assert "SECRET_CHAIN_77" in r1.stdout and "VISIBLE_ANSWER_77" in r1.stdout, f"-v did not show thinking: {r1.stdout}"
+        req_last = state["chat_reqs"][-1]
+        assert req_last["model"] == "mock:beta-35b", f"-m 2 failed: {req_last['model']}"
+        assert req_last["reasoning_effort"] == "low", f"--effort low failed: {req_last}"
+        assert req_last["messages"][0]["content"] == "CUSTOM_SYS_99", f"--system failed: {req_last['messages'][0]}"
+        assert "tools" not in req_last, f"--mode ask must not send tools: {req_last}"
+        assert any(p.get("max_ctx") == 32768 for p in state["ctx_posts"]), f"--ctx 32k not posted: {state['ctx_posts']}"
+
+        # Also verify `--mode agent -y` executes ALL 6 built-in workspace tools end-to-end!
+        r2 = run_cli(["-m", "mock:alpha-7b", "--mode", "agent", "-y", "--effort", "off", "-p", "TOOL_ALL_6"])
+        assert r2.returncode == 0 and "ALL_6_TOOLS_OK" in r2.stdout, f"6-tool agent burst failed: rc={r2.returncode} out={r2.stdout} err={r2.stderr}"
+        assert os.path.isfile(os.path.join(tmp_ws, "demo.txt"))
+        with open(os.path.join(tmp_ws, "tracked.txt")) as f:
+            assert "modified_omega" in f.read(), "edit_file did not update tracked.txt"
+        os.remove(os.path.join(tmp_ws, "demo.txt"))
+        subprocess.run(["git", "checkout", "--", "tracked.txt"], cwd=tmp_ws, check=True)
+
+        # ── C. ALL 29 REPL Slash Commands + `/diff` + `/undo` + `/image` + `/history` + `/turn` + `-r` ──
+        def script_all_slash(mf, wait_for, drain_ms, buf):
+            assert wait_for(b"ready"), "dock not ready"
+            cmds = [
+                (b"/help\r", b"Models & Engine"),
+                (b"/list\r", b"mock:alpha-7b"),
+                (b"/model\r", b"Current model:"),
+                (b"/model 2\r", b"mock:beta-35b"),
+                (b"/model mock:alpha-7b\r", b"mock:alpha-7b"),
+                (b"/ctx\r", b"Context:"),
+                (b"/ctx 24k\r", b"Context limit -> 24k"),
+                (b"/ctx auto\r", b"Context limit -> auto"),
+                (b"/ctx 99\r", b"below minimum 512"),
+                (b"/effort\r", b"Reasoning effort:"),
+                (b"/effort medium\r", b"Reasoning effort -> medium"),
+                (b"/think off\r", b"Reasoning effort -> off"),
+                (b"/effort bogus\r", b"invalid effort"),
+                (b"/verbose\r", b"Output mode -> verbose"),
+                (b"/verbose\r", b"Output mode -> compact"),
+                (b"/yes\r", b"Auto-approve tools -> OFF"),
+                (b"/yes\r", b"Auto-approve tools -> ON"),
+                (b"/mode ask\r", b"Mode -> ask"),
+                (b"/mode agent\r", b"Mode -> agent"),
+                (b"/pull ollama:qwen:1b\r", b"Pull queued:"),
+                (b"/rm 2\r", b"Removed mock:beta-35b"),
+                (b"/doctor\r", b"Mock GPU"),
+                (b"/recommend\r", b"mock:beta-35b"),
+                (b"/diag\r", b"Mock RTX"),
+                (b"/bench\r", b"88.8"),
+                (b"/mcp\r", b"MCP servers:"),
+                (b"/mcp reload\r", b"MCP servers:"),
+                (b"/btw quick tangent\r", b"ACK:quick tangent"),
+                (b"/parallel alpha_job ; beta_job\r", b"[subagent #2]"),
+                (f"/image {png_path}\r".encode(), b"Attached image"),
+                (b"Describe attached img\r", b"IMAGE_PAYLOAD_SEEN"),
+                # Execute all 6 tools -> check /diff & /undo!
+                (b"TOOL_ALL_6\r", b"ALL_6_TOOLS_OK"),
+                (b"/diff\r", b"modified_omega"),
+                (b"/undo\r", b"Reverted"),
+                (b"/shake\r", b"Shook"),
+                (b"/compact\r", b"Compacted"),
+                (b"/sessions\r", b"msgs)"),
+                (b"/history TOOL_ALL_6\r", b"TOOL_ALL_6"),
+                (b"/turn 1\r", b"[#1 "),
+                (b"/boguscmd\r", b"Unknown command"),
+                (b"/clear\r", b"Cleared conversation context."),
+                (b"/quit\r", b""),
+            ]
+            for send_b, expect_b in cmds:
+                os.write(mf, send_b)
+                if expect_b:
+                    assert wait_for(expect_b, timeout=5.0), (
+                        f"slash cmd {send_b!r} missing {expect_b!r}; tail={buf.decode('utf-8','replace')[-500:]}"
+                    )
+
+        rc_s, out_s = run_pty(["-m", "mock:alpha-7b", "--mode", "agent", "-y"], script_all_slash)
+        assert rc_s == 0, f"all-slash PTY exited rc={rc_s}"
+        assert not os.path.exists(os.path.join(tmp_ws, "demo.txt")), "/undo did not remove created demo.txt!"
+        with open(os.path.join(tmp_ws, "tracked.txt")) as f:
+            assert f.read().strip() == "initial", "/undo did not revert tracked.txt!"
+        assert "<think>hidden</think>" not in out_s, "/parallel leaked raw <think> in compact mode!"
+
+        # Verify `-r <nonexistent>` warns cleanly & `-r <real_id>` resumes!
+        r_bad_r = run_cli(["-m", "mock:alpha-7b", "--mode", "ask", "-r", "no-such-id", "-p", "hi"])
+        assert r_bad_r.returncode == 0
+        import sqlite3
+        con = sqlite3.connect(os.path.join(tmp_home, ".nk", "sessions.db"))
+        real_sid = con.execute("SELECT id FROM sessions WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id=sessions.id AND m.role='user') ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+        con.close()
+        def script_resume_id(mf, wait_for, drain_ms, buf):
+            assert wait_for(f"Resumed session {real_sid}".encode()), f"-r {real_sid} missing resume banner: {buf.decode('utf-8','replace')[:400]}"
+            os.write(mf, b"\x04")  # Ctrl-D clean exit on empty prompt!
+        rc_r, _ = run_pty(["-m", "mock:alpha-7b", "--mode", "ask", "-r", real_sid], script_resume_id)
+        assert rc_r == 0, f"-r + Ctrl-D exit failed rc={rc_r}"
+
+        # ── D. Non-`-y` Tool Approval (`n` declines, `y` approves) ──
+        def script_approval(mf, wait_for, drain_ms, buf):
+            assert wait_for(b"ready")
+            os.write(mf, b"APPROVAL_WRITE first\r")
+            assert wait_for(b"Approve tool `write_file`?")
+            os.write(mf, b"n\r")
+            assert wait_for(b"APPROVAL_RESULT:User declined")
+            assert wait_for(b"ready")
+            assert not os.path.exists(os.path.join(tmp_ws, "guarded.txt")), "declined write_file still wrote file!"
+            os.write(mf, b"APPROVAL_WRITE second\r")
+            assert wait_for(b"Approve tool `write_file`?")
+            os.write(mf, b"y\r")
+            assert wait_for(b"APPROVAL_RESULT:Wrote")
+            assert wait_for(b"ready")
+            os.write(mf, b"/exit\r")
+        rc_a, _ = run_pty(["-m", "mock:alpha-7b", "--mode", "agent"], script_approval)
+        assert rc_a == 0 and os.path.isfile(os.path.join(tmp_ws, "guarded.txt")), "approved write_file did not write guarded.txt!"
+
+        # ── E. Hotkeys: Enter-queueing while busy + ↑ recall + Esc mid-stream cancel ──
+        def script_hotkeys(mf, wait_for, drain_ms, buf):
+            assert wait_for(b"ready")
+            os.write(mf, b"SLOW_QUEUE start\r")
+            drain_ms(80)
+            # Queue two follow-up prompts while busy, then recall the last one with Up arrow and drop it
+            os.write(mf, b"QUEUED_FOLLOWUP_1\r")
+            drain_ms(50)
+            os.write(mf, b"QUEUED_RECALL_ME\r")
+            assert wait_for(b"queued (2)")
+            os.write(mf, b"\x1b[A")  # Up arrow recalls QUEUED_RECALL_ME back into draft
+            assert wait_for(b"queued (1)")
+            # Wait for FIRST_SLOW_DONE and auto-dispatched QUEUED_FOLLOWUP_1!
+            assert wait_for(b"FIRST_SLOW_DONE")
+            assert wait_for(b"ACK:QUEUED_FOLLOWUP_1")
+            # Clear recalled draft via Ctrl-U and test Esc mid-stream cancel
+            os.write(mf, b"\x15SLOW_CANCEL now\r")
+            assert wait_for(b"chunk1 ")
+            os.write(mf, b"\x1b")  # Bare Esc cancels stream
+            assert wait_for(b"Generation cancelled (Esc).")
+            os.write(mf, b"/exit\r")
+        rc_hk, _ = run_pty(["-m", "mock:alpha-7b", "--mode", "ask"], script_hotkeys)
+        assert rc_hk == 0, f"hotkeys test exited rc={rc_hk}"
+
+        # ── F. Detached PTY (`POLLHUP`) Anti-Zombie Exit Guard (<1.5s, rc=0) ──
+        mf_z, sf_z = pty.openpty()
+        fcntl.ioctl(sf_z, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        pz = subprocess.Popen(
+            [nk_bin, "--url", url, "-m", "mock:alpha-7b", "--mode", "ask"],
+            cwd=tmp_ws, stdin=sf_z, stdout=sf_z, stderr=sf_z, env=env,
+            start_new_session=True, close_fds=True,
+        )
+        os.close(sf_z)
+        time.sleep(0.2)
+        t_hup = time.monotonic()
+        os.close(mf_z)  # Simulate user closing terminal tab (triggers POLLHUP)
+        rc_z = pz.wait(timeout=2.0)
+        hup_ms = (time.monotonic() - t_hup) * 1000.0
+        assert rc_z == 0 and hup_ms < 1500.0, f"POLLHUP zombie regression! rc={rc_z} ms={hup_ms:.0f}"
+
+        return (
+            f"8/8 subcommands, 11/11 CLI flags, 29/29 slash cmds, 6/6 tools+y/N+/diff+/undo, "
+            f"Enter-queue/↑-recall/Esc-cancel/Ctrl-D, POLLHUP exit {hup_ms:.0f}ms PASS"
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        shutil.rmtree(tmp_home, ignore_errors=True)
+        shutil.rmtree(tmp_ws, ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-docker", action="store_true", help="Skip Docker clippy/cargo test layer")
@@ -664,6 +1135,7 @@ def main() -> int:
         ("Layer 3: Live :8205 API Contract", test_layer3_live_api),
         ("Layer 4: Native Rust `nk` CLI", test_layer4_native_rust_cli),
         ("Layer 5: Real-PTY Interactive Rust `nk`", test_layer5_real_pty_interactive_rust_cli),
+        ("Layer 6: Exhaustive CLI Options & Slash Cmds", test_layer6_exhaustive_cli_options_and_commands),
     ])
 
     failed = 0

@@ -95,15 +95,23 @@ pub async fn cmd_diag(url: &str) -> Result<(), String> {
 pub async fn cmd_recommend(url: &str) -> Result<(), String> {
     let client = NkClient::new(url.to_string());
     let hw = client.get_json("/api/hardware").await?;
-    let tier = hw.get("tier").and_then(|v| v.as_str()).unwrap_or("Auto");
+    let tier = hw
+        .get("profile")
+        .or_else(|| hw.get("tier"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Auto");
     let rec_ctx = hw.get("recommended_max_ctx").and_then(|v| v.as_u64()).unwrap_or(16384);
     println!(
         "{} {} (recommended ctx: {})",
         theme::paint(&format!("{BOLD}{CYAN}"), "Hardware Advisor:"),
         theme::paint(GREEN, tier),
-        rec_ctx
+        format_ctx_short(rec_ctx as usize)
     );
-    if let Some(picks) = hw.get("picks").and_then(|v| v.as_array()) {
+    if let Some(picks) = hw
+        .get("recommendations")
+        .or_else(|| hw.get("picks"))
+        .and_then(|v| v.as_array())
+    {
         for (i, p) in picks.iter().enumerate() {
             let role = p.get("role").and_then(|v| v.as_str()).unwrap_or("");
             let pull = p.get("pull").and_then(|v| v.as_str()).unwrap_or("");
