@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use nk_backend::{DeviceBuf, GpuAttnParams, GpuBackend, GpuDeltaNetParams, GpuGraph, RopeParams};
 use nk_core::quant::{
-    BlockQ8K, MoeVnniScratch, dequantize_row, moe_q4_k_down_accum_rows_cpu,
-    moe_q4_k_expert_batch_out_cpu, moe_q4_k_gate_up_silu_block256_cpu, quantize_row_q8_k,
+    BlockQ8K, MoeVnniScratch, dequantize_row, is_fast_k_moe_dtype, moe_mixed_down_accum_rows_cpu,
+    moe_mixed_expert_batch_out_cpu, moe_mixed_gate_up_silu_block256_cpu, quantize_row_q8_k,
     vec_dot_scalar,
 };
 use nk_core::{DType, NkError, Result, TensorView};
@@ -51,6 +51,9 @@ fn read_f32_vec(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
 // ============================================================================
 
 struct MoeCpuJob {
+    gate_dt: DType,
+    up_dt: DType,
+    down_dt: DType,
     w_gate: *const u8,
     w_up: *const u8,
     w_down: *const u8,
@@ -169,16 +172,19 @@ impl CpuMoePool {
     fn run_fused_phases(job: &MoeCpuJob, s: &SpinPoolShared, n_threads: usize) {
         let nb_dim = job.dim / 256;
         let nb_ff = job.exp_ff / 256;
-        let gate_row_bytes = nb_dim * 144;
+        let gate_row_bytes = nb_dim * job.gate_dt.block_bytes();
+        let up_row_bytes = nb_dim * job.up_dt.block_bytes();
         let gate_exp_bytes = job.exp_ff * gate_row_bytes;
-        let down_row_bytes = nb_ff * 144;
+        let up_exp_bytes = job.exp_ff * up_row_bytes;
+        let down_row_bytes = nb_ff * job.down_dt.block_bytes();
         let down_exp_bytes = job.dim * down_row_bytes;
 
         // Phase 1: Dynamic work-stealing over `k * nb_ff` 256-row units (zero E-core straggler tail!)
         let total_units = job.k * nb_ff;
         // SAFETY: `x_q8k` points to `nb_dim` valid `BlockQ8K` blocks.
         let x_q8k = unsafe { std::slice::from_raw_parts(job.x_q8k, nb_dim) };
-        let blk_bytes = 256 * gate_row_bytes;
+        let g_blk_bytes = 256 * gate_row_bytes;
+        let u_blk_bytes = 256 * up_row_bytes;
         loop {
             let unit = s.p1_cursor.fetch_add(1, Ordering::Relaxed);
             if unit >= total_units {
@@ -187,16 +193,26 @@ impl CpuMoePool {
             let slot = unit / nb_ff;
             let ff_blk = unit % nb_ff;
             let exp_id = job.top_idx[slot] as usize;
-            let blk_off = exp_id * gate_exp_bytes + (ff_blk * 256) * gate_row_bytes;
-            // SAFETY: `blk_off + blk_bytes` is inside `w_gate` and `w_up`; `act_q8k[unit]` is uniquely owned.
+            let g_off = exp_id * gate_exp_bytes + (ff_blk * 256) * gate_row_bytes;
+            let u_off = exp_id * up_exp_bytes + (ff_blk * 256) * up_row_bytes;
+            // SAFETY: `g_off + g_blk_bytes` is inside `w_gate`, `u_off + u_blk_bytes` inside `w_up`; `act_q8k[unit]` is uniquely owned.
             let (wg, wu, dst) = unsafe {
                 (
-                    std::slice::from_raw_parts(job.w_gate.add(blk_off), blk_bytes),
-                    std::slice::from_raw_parts(job.w_up.add(blk_off), blk_bytes),
+                    std::slice::from_raw_parts(job.w_gate.add(g_off), g_blk_bytes),
+                    std::slice::from_raw_parts(job.w_up.add(u_off), u_blk_bytes),
                     &mut *job.act_q8k.add(unit),
                 )
             };
-            moe_q4_k_gate_up_silu_block256_cpu(wg, wu, gate_row_bytes, x_q8k, dst);
+            moe_mixed_gate_up_silu_block256_cpu(
+                job.gate_dt,
+                job.up_dt,
+                wg,
+                wu,
+                gate_row_bytes,
+                up_row_bytes,
+                x_q8k,
+                dst,
+            );
         }
 
         // Lock-free atomic spin barrier between Phase 1 and Phase 2 (~100 ns, ZERO futex!)
@@ -205,7 +221,7 @@ impl CpuMoePool {
             std::hint::spin_loop();
         }
 
-        // Phase 2: Dynamic work-stealing over 64-row output chunks (sequential per-expert 2-row AVX2!)
+        // Phase 2: Dynamic work-stealing over 64-row output chunks (sequential per-expert AVX2!)
         const CHUNK_ROWS: usize = 64;
         // SAFETY: `w_down` holds `w_down_len` bytes, `act_q8k` holds `k * nb_ff` blocks.
         let (wd, act) = unsafe {
@@ -222,7 +238,8 @@ impl CpuMoePool {
             let r_end = (r_beg + CHUNK_ROWS).min(job.dim);
             // SAFETY: Disjoint `[r_beg..r_end]` slice uniquely claimed via atomic `fetch_add`.
             let out_sl = unsafe { std::slice::from_raw_parts_mut(job.out.add(r_beg), r_end - r_beg) };
-            moe_q4_k_down_accum_rows_cpu(
+            moe_mixed_down_accum_rows_cpu(
+                job.down_dt,
                 wd,
                 down_exp_bytes,
                 down_row_bytes,
@@ -237,8 +254,11 @@ impl CpuMoePool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_moe_q4_k_decode(
+    fn run_moe_decode(
         &self,
+        gate_dt: DType,
+        up_dt: DType,
+        down_dt: DType,
         w_gate: &[u8],
         w_up: &[u8],
         w_down: &[u8],
@@ -257,6 +277,9 @@ impl CpuMoePool {
         tw[..k].copy_from_slice(&top_w[..k]);
 
         let mut job = MoeCpuJob {
+            gate_dt,
+            up_dt,
+            down_dt,
             w_gate: w_gate.as_ptr(),
             w_up: w_up.as_ptr(),
             w_down: w_down.as_ptr(),
@@ -312,10 +335,14 @@ impl Drop for CpuMoePool {
 struct TokLock(AtomicBool);
 
 struct MoePrefillJob {
+    gate_dt: DType,
+    up_dt: DType,
+    down_dt: DType,
     w_gate: *const u8,
     w_up: *const u8,
     w_down: *const u8,
     w_gate_len: usize,
+    w_up_len: usize,
     w_down_len: usize,
     h_x: *const f32,
     x_q8k: *mut BlockQ8K,
@@ -331,6 +358,7 @@ struct MoePrefillJob {
     exp_ff: usize,
     nb_dim: usize,
     gate_exp_bytes: usize,
+    up_exp_bytes: usize,
     down_exp_bytes: usize,
 }
 
@@ -466,7 +494,7 @@ impl CpuPrefillPool {
             (
                 std::slice::from_raw_parts(job.x_q8k as *const BlockQ8K, job.batch * job.nb_dim),
                 std::slice::from_raw_parts(job.w_gate, job.w_gate_len),
-                std::slice::from_raw_parts(job.w_up, job.w_gate_len),
+                std::slice::from_raw_parts(job.w_up, job.w_up_len),
                 std::slice::from_raw_parts(job.w_down, job.w_down_len),
             )
         };
@@ -487,10 +515,14 @@ impl CpuPrefillPool {
                 )
             };
             let goff = e * job.gate_exp_bytes;
+            let uoff = e * job.up_exp_bytes;
             let doff = e * job.down_exp_bytes;
-            moe_q4_k_expert_batch_out_cpu(
+            moe_mixed_expert_batch_out_cpu(
+                job.gate_dt,
+                job.up_dt,
+                job.down_dt,
                 &wg_all[goff..goff + job.gate_exp_bytes],
-                &wu_all[goff..goff + job.gate_exp_bytes],
+                &wu_all[uoff..uoff + job.up_exp_bytes],
                 &wd_all[doff..doff + job.down_exp_bytes],
                 x_q8k_all,
                 job.nb_dim,
@@ -523,8 +555,11 @@ impl CpuPrefillPool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_moe_q4_k_prefill(
+    fn run_moe_prefill(
         &self,
+        gate_dt: DType,
+        up_dt: DType,
+        down_dt: DType,
         w_gate: &[u8],
         w_up: &[u8],
         w_down: &[u8],
@@ -543,10 +578,14 @@ impl CpuPrefillPool {
         let nb_dim = dim / 256;
         let nb_ff = exp_ff / 256;
         let mut job = MoePrefillJob {
+            gate_dt,
+            up_dt,
+            down_dt,
             w_gate: w_gate.as_ptr(),
             w_up: w_up.as_ptr(),
             w_down: w_down.as_ptr(),
             w_gate_len: w_gate.len(),
+            w_up_len: w_up.len(),
             w_down_len: w_down.len(),
             h_x: h_x.as_ptr(),
             x_q8k: x_q8k.as_mut_ptr(),
@@ -561,8 +600,9 @@ impl CpuPrefillPool {
             dim,
             exp_ff,
             nb_dim,
-            gate_exp_bytes: exp_ff * nb_dim * 144,
-            down_exp_bytes: dim * nb_ff * 144,
+            gate_exp_bytes: exp_ff * nb_dim * gate_dt.block_bytes(),
+            up_exp_bytes: exp_ff * nb_dim * up_dt.block_bytes(),
+            down_exp_bytes: dim * nb_ff * down_dt.block_bytes(),
         };
         self.shared.p1_cursor.store(0, Ordering::Relaxed);
         self.shared.p2_cursor.store(0, Ordering::Relaxed);
@@ -740,13 +780,16 @@ enum Qwen4Mixer {
 
 #[derive(Debug)]
 enum MoeStorage {
-    /// Tier-0 VRAM-resident Q4_K experts (`[exp_ff, dim, n_exp]` etc.)
+    /// Tier-0 VRAM-resident experts (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`)
     Tier0 {
+        gate_dt: DType,
+        up_dt: DType,
+        down_dt: DType,
         w_gate: DeviceBuf,
         w_up: DeviceBuf,
         w_down: DeviceBuf,
     },
-    /// Tier-1 mmap'd Host RAM Q4_K experts (zero duplicate host allocation!)
+    /// Tier-1 mmap'd Host RAM experts (zero duplicate host allocation!)
     Tier1Host {
         h_gate: TensorHandle,
         h_up: TensorHandle,
@@ -851,7 +894,7 @@ impl Drop for Qwen4ModelWeights {
                 }
             }
             l.router.free(gpu);
-            if let MoeStorage::Tier0 { w_gate, w_up, w_down } = l.moe {
+            if let MoeStorage::Tier0 { w_gate, w_up, w_down, .. } = l.moe {
                 let _ = gpu.free_buf(w_gate);
                 let _ = gpu.free_buf(w_up);
                 let _ = gpu.free_buf(w_down);
@@ -1174,26 +1217,19 @@ impl Qwen4ModelWeights {
         let act_scratch_est = 160 * 1024 * 1024;
         let session_est = kv_bytes + qsa_bytes + ssm_bytes + act_scratch_est;
 
-        let sample_gate = gguf.tensor("blk.0.ffn_gate_exps.weight")?;
-        let sample_up = gguf.tensor("blk.0.ffn_up_exps.weight")?;
-        let sample_down = gguf.tensor("blk.0.ffn_down_exps.weight")?;
-        let moe_layer_bytes = sample_gate.data.len() + sample_up.data.len() + sample_down.data.len();
-
         let reserve_bytes = reserve_mb * 1024 * 1024 + session_est;
         let max_t0_override = std::env::var("NULKAST_QWEN4_TIER0_LAYERS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok());
 
-        // Tier-1 prefill runs directly on DDR5 RAM via 4-token AVX2 expert-grouped MoE (ZERO VRAM staging needed!),
-        // freeing 442 MiB VRAM so an extra MoE layer fits cleanly in Tier-0 VRAM with zero WDDM paging!
-        let avail_all = free_vram.saturating_sub(reserve_bytes);
-        let mut n_tier0 = (avail_all / moe_layer_bytes).min(mcfg.n_layers);
-        if let Some(ov) = max_t0_override {
-            n_tier0 = ov.min(mcfg.n_layers);
-        }
+        // Exact per-layer VRAM budgeting for Tier-0 MoE layers (supports mixed-quant Unsloth UD-Q4_K_M:
+        // IQ4_XS/Q4_K/Q5_K/Q6_K!). Keeps Tier-0 layers contiguous from layer 0 for full CUDA Graph capture!
+        let mut remaining_vram = free_vram.saturating_sub(reserve_bytes);
+        let max_t0_layers = max_t0_override.unwrap_or(mcfg.n_layers).min(mcfg.n_layers);
 
         let mut layers = Vec::with_capacity(mcfg.n_layers);
         let mut tier0_loaded = 0usize;
+        let mut tier0_open = true;
         let mut tier1_host_bytes = 0usize;
 
         for (l, part) in dense_parts.into_iter().enumerate() {
@@ -1201,11 +1237,11 @@ impl Qwen4ModelWeights {
             let h_gate = gguf.tensor_handle(&format!("blk.{l}.ffn_gate_exps.weight"))?;
             let h_up = gguf.tensor_handle(&format!("blk.{l}.ffn_up_exps.weight"))?;
             let h_down = gguf.tensor_handle(&format!("blk.{l}.ffn_down_exps.weight"))?;
+            let layer_bytes = h_gate.byte_len + h_up.byte_len + h_down.byte_len;
 
-            let is_pure_q4k = h_gate.dtype == DType::Q4K
-                && h_up.dtype == DType::Q4K
-                && h_down.dtype == DType::Q4K;
-            let moe = if is_pure_q4k && tier0_loaded < n_tier0 {
+            let gpu_supported = gpu.supports_moe_dtypes(h_gate.dtype, h_up.dtype, h_down.dtype);
+            let fits_budget = max_t0_override.is_some() || layer_bytes <= remaining_vram;
+            let moe = if tier0_open && gpu_supported && tier0_loaded < max_t0_layers && fits_budget {
                 let tg = gguf.tensor_from_handle(&h_gate);
                 let tu = gguf.tensor_from_handle(&h_up);
                 let td = gguf.tensor_from_handle(&h_down);
@@ -1219,7 +1255,11 @@ impl Qwen4ModelWeights {
                         release_mmap_pages(tu.data);
                         release_mmap_pages(td.data);
                         tier0_loaded += 1;
+                        remaining_vram = remaining_vram.saturating_sub(layer_bytes);
                         MoeStorage::Tier0 {
+                            gate_dt: h_gate.dtype,
+                            up_dt: h_up.dtype,
+                            down_dt: h_down.dtype,
                             w_gate: wg.buf,
                             w_up: wu.buf,
                             w_down: wd.buf,
@@ -1229,12 +1269,14 @@ impl Qwen4ModelWeights {
                         if let Ok(w) = rg { w.free(gpu); }
                         if let Ok(w) = ru { w.free(gpu); }
                         if let Ok(w) = rd { w.free(gpu); }
-                        tier1_host_bytes += tg.data.len() + tu.data.len() + td.data.len();
+                        tier0_open = false;
+                        tier1_host_bytes += layer_bytes;
                         MoeStorage::Tier1Host { h_gate, h_up, h_down }
                     }
                 }
             } else {
-                tier1_host_bytes += h_gate.byte_len + h_up.byte_len + h_down.byte_len;
+                tier0_open = false;
+                tier1_host_bytes += layer_bytes;
                 MoeStorage::Tier1Host { h_gate, h_up, h_down }
             };
 
@@ -2418,8 +2460,11 @@ fn capture_decode_graphs(
             for l in 0..n_layers {
                 let layer = &qw.layers[l];
                 run_layer_pre_moe_m1(gpu, mcfg, qcfg, layer, &st.layer_states[l], st, start_pos, use_sparse_qsa, false)?;
-                if let MoeStorage::Tier0 { w_gate, w_up, w_down } = layer.moe {
-                    gpu.gpu_moe_q4_k_ffn(
+                if let MoeStorage::Tier0 { gate_dt, up_dt, down_dt, w_gate, w_up, w_down } = layer.moe {
+                    gpu.gpu_moe_ffn(
+                        gate_dt,
+                        up_dt,
+                        down_dt,
                         w_gate,
                         w_up,
                         w_down,
@@ -2447,8 +2492,11 @@ fn capture_decode_graphs(
             for l in 0..f_t1 {
                 let layer = &qw.layers[l];
                 run_layer_pre_moe_m1(gpu, mcfg, qcfg, layer, &st.layer_states[l], st, start_pos, use_sparse_qsa, false)?;
-                if let MoeStorage::Tier0 { w_gate, w_up, w_down } = layer.moe {
-                    gpu.gpu_moe_q4_k_ffn(
+                if let MoeStorage::Tier0 { gate_dt, up_dt, down_dt, w_gate, w_up, w_down } = layer.moe {
+                    gpu.gpu_moe_ffn(
+                        gate_dt,
+                        up_dt,
+                        down_dt,
                         w_gate,
                         w_up,
                         w_down,
@@ -2657,9 +2705,15 @@ fn forward_qwen4_batch(
                     *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 }
 
-                if tg.dtype == DType::Q4K && tu.dtype == DType::Q4K && td.dtype == DType::Q4K {
+                if is_fast_k_moe_dtype(tg.dtype)
+                    && is_fast_k_moe_dtype(tu.dtype)
+                    && is_fast_k_moe_dtype(td.dtype)
+                {
                     quantize_row_q8_k(&st.h_x_decode, &mut st.h_x_q8k);
-                    qw.cpu_pool.run_moe_q4_k_decode(
+                    qw.cpu_pool.run_moe_decode(
+                        tg.dtype,
+                        tu.dtype,
+                        td.dtype,
                         tg.data,
                         tu.data,
                         td.data,
@@ -3114,8 +3168,11 @@ fn forward_qwen4_batch(
         };
 
         match &layer.moe {
-            MoeStorage::Tier0 { w_gate, w_up, w_down } => {
-                gpu.gpu_moe_q4_k_ffn(
+            MoeStorage::Tier0 { gate_dt, up_dt, down_dt, w_gate, w_up, w_down } => {
+                gpu.gpu_moe_ffn(
+                    *gate_dt,
+                    *up_dt,
+                    *down_dt,
                     *w_gate,
                     *w_up,
                     *w_down,
@@ -3170,9 +3227,15 @@ fn forward_qwen4_batch(
                         *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     }
 
-                    if tg.dtype == DType::Q4K && tu.dtype == DType::Q4K && td.dtype == DType::Q4K {
+                    if is_fast_k_moe_dtype(tg.dtype)
+                        && is_fast_k_moe_dtype(tu.dtype)
+                        && is_fast_k_moe_dtype(td.dtype)
+                    {
                         quantize_row_q8_k(&st.h_x_decode, &mut st.h_x_q8k);
-                        qw.cpu_pool.run_moe_q4_k_decode(
+                        qw.cpu_pool.run_moe_decode(
+                            tg.dtype,
+                            tu.dtype,
+                            td.dtype,
                             tg.data,
                             tu.data,
                             td.data,
@@ -3271,11 +3334,14 @@ fn forward_qwen4_batch(
                     let h_out = &mut st.h_pre_out[..batch * dim];
                     h_out.fill(0.0);
 
-                    let is_pure_q4k = tg.dtype == DType::Q4K
-                        && tu.dtype == DType::Q4K
-                        && td.dtype == DType::Q4K;
-                    if is_pure_q4k && let Some(ppool) = &qw.prefill_pool {
-                        ppool.run_moe_q4_k_prefill(
+                    let is_fast_k = is_fast_k_moe_dtype(tg.dtype)
+                        && is_fast_k_moe_dtype(tu.dtype)
+                        && is_fast_k_moe_dtype(td.dtype);
+                    if is_fast_k && let Some(ppool) = &qw.prefill_pool {
+                        ppool.run_moe_prefill(
+                            tg.dtype,
+                            tu.dtype,
+                            td.dtype,
                             tg.data,
                             tu.data,
                             td.data,
@@ -3291,7 +3357,7 @@ fn forward_qwen4_batch(
                             dim,
                             qcfg.exp_ff,
                         );
-                    } else if !is_pure_q4k {
+                    } else {
                         run_moe_generic_cpu_prefill(
                             &tg,
                             &tu,
@@ -3772,7 +3838,10 @@ mod spin_pool_tests {
             if iter % 13 == 0 {
                 std::thread::sleep(std::time::Duration::from_micros((iter % 17) as u64 * 120));
             }
-            dec_pool.run_moe_q4_k_decode(
+            dec_pool.run_moe_decode(
+                DType::Q4K,
+                DType::Q4K,
+                DType::Q4K,
                 &w_gate,
                 &w_up,
                 &w_down,
@@ -3798,7 +3867,10 @@ mod spin_pool_tests {
             if iter % 11 == 0 {
                 std::thread::sleep(std::time::Duration::from_micros((iter % 13) as u64 * 100));
             }
-            pre_pool.run_moe_q4_k_prefill(
+            pre_pool.run_moe_prefill(
+                DType::Q4K,
+                DType::Q4K,
+                DType::Q4K,
                 &w_gate,
                 &w_up,
                 &w_down,

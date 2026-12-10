@@ -539,6 +539,39 @@ pub trait GpuBackend: Send + Sync {
         Err(nk_core::NkError::Backend("gpu_moe_router_topk_softmax not supported".into()))
     }
 
+    /// Returns `true` if this GPU backend supports native Tier-0 VRAM MoE FFN for `(gate_dt, up_dt, down_dt)`.
+    fn supports_moe_dtypes(&self, gate_dt: nk_core::DType, up_dt: nk_core::DType, down_dt: nk_core::DType) -> bool {
+        gate_dt == nk_core::DType::Q4K && up_dt == nk_core::DType::Q4K && down_dt == nk_core::DType::Q4K
+    }
+
+    /// GPU-resident Sparse Mixed-Quant MoE FFN (`gate + up -> silu*mul -> down -> weighted sum`).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_moe_ffn(
+        &self,
+        gate_dt: nk_core::DType,
+        up_dt: nk_core::DType,
+        down_dt: nk_core::DType,
+        w_gate: DeviceBuf,
+        w_up: DeviceBuf,
+        w_down: DeviceBuf,
+        x: DeviceBuf,
+        top_idx: DeviceBuf,
+        top_w: DeviceBuf,
+        out: DeviceBuf,
+        batch: usize,
+        n_exp: usize,
+        k: usize,
+        exp_ff: usize,
+        dim: usize,
+    ) -> Result<()> {
+        if gate_dt == nk_core::DType::Q4K && up_dt == nk_core::DType::Q4K && down_dt == nk_core::DType::Q4K {
+            return self.gpu_moe_q4_k_ffn(w_gate, w_up, w_down, x, top_idx, top_w, out, batch, n_exp, k, exp_ff, dim);
+        }
+        Err(nk_core::NkError::Backend(format!(
+            "gpu_moe_ffn not supported for ({gate_dt:?}, {up_dt:?}, {down_dt:?})"
+        )))
+    }
+
     /// GPU-resident Sparse Q4_K MoE FFN (`gate + up -> silu*mul -> down -> weighted sum`).
     #[allow(clippy::too_many_arguments)]
     fn gpu_moe_q4_k_ffn(
