@@ -50,34 +50,66 @@ A **from-scratch, modular Rust local LLM inference engine, model hub, OpenAI/Oll
 
 ---
 
-## One-Command Setup
+## One-Command Setup & Updating
 
+### Quick Install (1-Line Remote Installer)
+```bash
+curl -fsSL https://raw.githubusercontent.com/XAGV1YBGAdk34WDPVVLn/nulkast-llm/main/scripts/install.sh | bash
+```
+
+### Standard Setup (`./setup.sh`)
 ```bash
 git clone https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-llm.git
 cd nulkast-llm
 
-# Optional: preview detected hardware (CPU SIMD, NVIDIA CUDA, Vulkan /dev/dri) with zero changes
+# Preview detected hardware (CPU SIMD, NVIDIA CUDA, Vulkan /dev/dri) with zero changes
 ./setup.sh --check
 
 # 1-shot full setup: detect GPU/CPU, build in Docker, start :8205, install `nk`, AND auto-download best coding LLM
 ./setup.sh --auto-model -y
 
-# Or set up without auto-downloading a model (pick manually later via `nk recommend` / `nk pull`)
+# 1-shot setup with a specific model (Ollama or Hugging Face GGUF)
+./setup.sh --model hf:Qwen/Qwen2.5-Coder-3B-Instruct-GGUF -y
+
+# Standard auto-detect setup without pulling a model (pick later via `nk recommend` / `nk pull`)
 ./setup.sh
 ```
 
-| Hardware | Mode | Command | Notes |
-|---|---|---|---|
-| **1-Shot Full Setup** (recommended) | Auto + Model | `./setup.sh --auto-model -y` | Auto-detects GPU/CPU, configures PATH, and downloads the #1 recommended coding LLM for your VRAM/RAM (skips if already installed) |
-| **1-Shot + Specific Model** | Auto + Model | `./setup.sh --model <spec> -y` | Same as above, downloading an explicit Ollama/HF model (e.g. `hf:Qwen/Qwen2.5-Coder-3B-Instruct-GGUF`) |
-| **Auto-detect** (no model pull) | Auto | `./setup.sh` (or `make setup`) | Picks CUDA → Vulkan → CPU gracefully |
-| **NVIDIA GPU** (RTX 30/40/50 / A3000+ / Blackwell) | CUDA | `./setup.sh --cuda --auto-model -y` | Auto-installs `nvidia-container-toolkit` on Ubuntu/Debian/WSL2 |
-| **AMD / Intel / DRI** | Vulkan | `./setup.sh --vulkan --auto-model` | Passes `/dev/dri` into Docker |
-| **Any x86_64 / ARM64 CPU** | CPU SIMD | `./setup.sh --cpu --auto-model` | Automatic AVX2+FMA+F16C, batched GEMM prefill, automatic prefix caching |
+### Updating an Existing Installation
+```bash
+cd nulkast-llm
+git pull
+./setup.sh -y
+```
+*(Rebuilds the release binary inside Docker, restarts `nulkast-llm-ui` on `:8205`, updates `~/.local/bin/nk`, and preserves all downloaded models in the `nulkast-llm_nk-models` Docker volume.)*
+
+### All `./setup.sh` Options
+
+| Flag / Env | Description |
+|---|---|
+| `--auto` *(default)* | Auto-detect best backend in order: `CUDA → Vulkan → CPU` |
+| `--cuda` | Force NVIDIA CUDA passthrough (offers to install `nvidia-container-toolkit` on Ubuntu/Debian/WSL2) |
+| `--vulkan` | Force Vulkan GPU passthrough (`/dev/dri`) |
+| `--cpu` | Force CPU-only SIMD mode (AVX2+FMA+F16C+VNNI / ARM64 NEON) |
+| `--check` | Dry-run hardware & Docker readiness report (makes no changes) |
+| `-y`, `--yes` | Non-interactive auto-confirm (adds `~/.local/bin` to shell RC, installs `nvidia-container-toolkit` if needed, restarts container) |
+| `--auto-model`, `--pull`, `--install-model` | Auto-pick and download the #1 recommended coding LLM for your VRAM/RAM (skips if already installed) |
+| `--model <spec>` / `--model=<spec>` | Download a specific Ollama (`ollama:smollm2:135m`) or Hugging Face (`hf:org/repo[:file.gguf]`) model |
+| `NULKAST_PORT=8205` | Override the HTTP server / Web UI port (default: `8205`) |
+| `-h`, `--help` | Print setup usage summary |
+
+| Hardware Scenario | Recommended Command |
+|---|---|
+| **1-Shot Full Setup** (recommended) | `./setup.sh --auto-model -y` |
+| **1-Shot + Specific Model** | `./setup.sh --model <spec> -y` |
+| **NVIDIA GPU** (RTX 30/40/50 / A3000+ / Blackwell) | `./setup.sh --cuda --auto-model -y` |
+| **AMD / Intel / DRI GPU** | `./setup.sh --vulkan --auto-model -y` |
+| **CPU-Only** (x86_64 AVX2/VNNI or ARM64 NEON) | `./setup.sh --cpu --auto-model -y` |
+| **Upgrade / Rebuild after `git pull`** | `./setup.sh -y` |
 
 When setup completes:
-- **Web UI:** `http://localhost:8205`
-- **CLI:** `nk` (installed to `~/.local/bin/nk`)
+- **Web UI:** `http://localhost:8205` (Model Explorer, Chat, **Engine & Arena** tab)
+- **CLI:** `nk` (installed to `~/.local/bin/nk`; prefers the native Rust binary when runnable on host)
 
 ---
 
@@ -104,9 +136,14 @@ nk -y -c
 nk -v
 nk --compact
 
-# Launch REPL directly with a specific installed model (by name or list index)
+# Launch REPL directly with a specific installed model or custom context window
 nk -m <#|model_name>
-nk -y -m 1
+nk -y -m 1 --ctx 32k
+nk -p "Summarize src/main.rs"   # Single-shot non-interactive prompt
+
+# Direct local inference with optional lossless speculative decoding (native Rust binary)
+nk run <model> -p "Write quicksort in Rust" --draft <draft_model> --draft-tokens 4
+nk chat <model>                 # Direct in-process Rust chat REPL (no server needed)
 
 # One-command full diagnostics: backend/VRAM tiering, installed models, live under-load
 # GPU power/clock/temperature/throttle telemetry, benchmark, and bottleneck report
@@ -148,10 +185,14 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 | `/map` | Generate and print an Aider-style compact structural repository symbol map |
 | `/shake` | Tier 1 salience-aware observation masking (zero LLM cost, leaves `turn_id` pointers) |
 | `/compact [--llm]` | Tier 2 prefix-pinned 7-section handoff compaction (fast default or `--llm`; preserves full FTS5 history in SQLite) |
-| `/ctx` | Show live context budget, WorkingSet dedup savings, and SQLite FTS5 index stats |
+| `/ctx [auto\|16k\|32k\|N]` | Inspect live context budget or change the server's runtime context limit without restarting Docker (saved in `~/.nk/config.json`) |
+| `/diff` | Show colored unified git diff of changes made during the current turn |
+| `/undo` | Revert the most recent turn's git changes (or last file edit) |
+| `/parallel <t1 ; t2 ; ...>` | Run multiple isolated subagents in parallel and print their summaries |
+| `/mcp [reload]` | List or reload stdio JSON-RPC 2.0 MCP servers configured in `~/.nk/mcp.json` |
+| `/image <path>` | Attach an image (`PNG`/`JPEG`/`BMP`/`PPM`) to your next multimodal prompt |
 | `/history <query>`, `/turn <id>` | Search or read exact verbatim turns from lossless SQLite FTS5 session history |
 | `/btw <question>` | Ask an isolated side-question without polluting main conversation history |
-| `/undo` | Revert the most recent file write/edit made by the agent |
 | `/sessions`, `/continue`, `/resume [#\|id]` | List, continue last, or pick a persisted SQLite WAL session (`~/.nk_sessions.db`) |
 | `/new`, `/export [path]` | Start a fresh session (retains recent workspace brief + cross-session FTS5 recall) or export Markdown |
 | `/tokens <N>`, `/temp <T>`, `/steps <N>` | Tune `max_tokens` (default `4096`), `temperature` (default `0.6`), and max tool steps (default `30`) |
@@ -166,11 +207,12 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 
 ### Keyboard Controls & Multi-Line Input
 
-- **Toggle verbose reasoning/diffs live (`Ctrl-O`):** Press `Ctrl-O` while streaming or thinking to switch instantly between compact mode (1-line tool activity + final summary) and verbose mode (full `<think>` reasoning + colored diffs).
-- **Cancel a running turn (`Esc` or `Ctrl-C`):** Press `Esc` or `Ctrl-C` while the model is prefilling or streaming to stop generation immediately and return cleanly to the `nk` prompt without exiting the session.
-- **Clean line-wrapping:** ANSI prompt escapes are wrapped for GNU readline so long single-line prompts wrap cleanly across terminal rows.
-- **Line continuation (`\`):** End any line with a trailing `\` and press Enter to continue typing on a `... ` prompt.
-- **Multi-line blocks (`"""`):** Start with `"""` to type or paste multi-line text/code blocks, and close with `"""` to submit.
+- **Type-ahead queue (`Enter` while busy):** Type your next prompt while the model or tools are running and press `Enter` to queue it in the pinned dock (`queued (N)`).
+- **Recall queued prompt to edit (`↑` / `Alt-↑`):** Press **Up Arrow** (when the input row is empty) while busy to pop your last queued message back into the editable input box.
+- **Live mid-turn steering (`Alt-M`):** Press **`Alt-M`** while streaming or running a tool call to inject your typed (or queued) guidance directly into the active turn right after the current tool finishes — without aborting or restarting what the agent is doing.
+- **Toggle verbose reasoning/diffs & expand active tool (`Ctrl-O`):** Press **`Ctrl-O`** at any time to switch between compact mode and verbose mode; pressing it while a tool is running immediately prints the full command/arguments of the running tool.
+- **Cancel a running turn (`Esc` or `Ctrl-C`):** Press `Esc` or `Ctrl-C` while prefilling, streaming, or running a tool to stop immediately and return cleanly to the `nk` prompt.
+- **Expandable multi-line input:** Long prompts wrap cleanly upward inside the bordered bottom dock; use trailing `\` or `"""..."""` blocks for explicit multi-line input.
 
 ---
 
@@ -228,11 +270,14 @@ curl http://localhost:8205/api/chat \
 |---|---|---|
 | `/` | `GET` | Local zero-CDN Web UI |
 | `/api/health` | `GET` | Lightweight health & active backend check |
-| `/api/diagnostics` | `GET` | Backend info, NkStream Tier-0/Tier-1 VRAM stats, loaded model, prefix cache hits, last perf |
+| `/api/diagnostics` | `GET` | Backend info, NkStream Tier-0/Tier-1 VRAM stats, loaded model, prefix cache hits, FIFO scheduler stats, last perf |
+| `/api/cache/stats` | `GET` | Live 8-slot prefix-tree KV cache pool, vision status, and concurrent FIFO `RequestScheduler` telemetry |
+| `/api/config/ctx` | `GET` / `POST` | Inspect or update runtime context window (`{"max_ctx": null}` for `auto`, or integer `>= 512`) |
+| `/api/unload` | `POST` | Unload the resident model and free GPU VRAM immediately |
 | `/api/hardware` | `GET` | Hardware advisor: live VRAM/RAM profile & recommended coding models |
 | `/api/bench` | `POST` | Run prefill/decode speed & bandwidth benchmark |
 | `/v1/models` | `GET` | OpenAI-compatible installed model list |
-| `/v1/chat/completions` | `POST` | OpenAI chat completions (streaming SSE, `tools`/`tool_calls`, `nk_status`, `nk_perf`) |
+| `/v1/chat/completions` | `POST` | OpenAI chat completions (SSE streaming, `tools`/`tool_calls`, `response_format` `json_object`/`json_schema`, GBNF `grammar`, `image_url`, `nk_status`, `nk_perf`) |
 | `/api/tags`, `/api/show`, `/api/pull`, `/api/delete`, `/api/chat`, `/api/generate` | Various | Ollama-compatible endpoints |
 | `/api/discover`, `/api/discover/sync` | `GET` / `POST` | Model Explorer catalog & live HF/Ollama sync |
 | `/api/jobs`, `/api/jobs/pull`, `/api/jobs/clear` | `GET` / `POST` / `DELETE` | Concurrent background model pull manager |
@@ -244,7 +289,9 @@ curl http://localhost:8205/api/chat \
 | Variable | Default | Description |
 |---|---|---|
 | `NULKAST_BACKEND` | `auto` | Backend selection: `auto` (CUDA → hardware Vulkan → CPU), `cuda`, `vulkan`, or `cpu` |
-| `NULKAST_MAX_CTX` | `16384` | Maximum context window cap (bounded by model's native context) |
+| `NULKAST_MAX_CTX` | `auto` | Runtime context window (`auto` = safe hardware/VRAM recommendation per model, or explicit token cap e.g. `16384`, `32768`) |
+| `NULKAST_MMPROJ` | *(auto-discover)* | Optional path to a CLIP/SigLIP `mmproj*.gguf` vision projector (auto-discovered next to the model if omitted) |
+| `NULKAST_URL` | `http://127.0.0.1:8205` | Server URL used by the `nk` CLI |
 | `NULKAST_KV_COMPACT_KEEP_PCT` | `75` | Target KV slots retained (%) during engine-level SnapKV/Attention-Sink compaction (`50`–`90`) |
 | `NULKAST_KV_SINKS` | `16` | Number of initial attention-sink tokens always preserved during KV compaction |
 | `NULKAST_GPU_LAYERS` | *(auto)* | Optional override for Tier-0 static VRAM layers (overflow layers automatically stream via Tier-1 Async Ping-Pong) |
