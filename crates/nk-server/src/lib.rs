@@ -596,6 +596,7 @@ async fn hardware_advisor(State(state): State<Arc<AppState>>) -> impl IntoRespon
             "High-VRAM GPU (24GB+)",
             32_768usize,
             vec![
+                serde_json::json!({"role": "Best MoE Coder (Qwen4 35B-A3B UD-Q4_K_M)", "pull": "hf:unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "size_gb": 35.2, "tier": "Hybrid GPU+CPU MoE"}),
                 serde_json::json!({"role": "Best Agentic Coder (24B)", "pull": "hf:unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF:Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf", "size_gb": 13.4, "tier": "Tier-0 VRAM"}),
                 serde_json::json!({"role": "Best Coding + Reasoning (14B Q8)", "pull": "ollama:qwen3:14b", "size_gb": 8.6, "tier": "Tier-0 VRAM"}),
                 serde_json::json!({"role": "Fast Daily Driver (9B Q8)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q8_0.gguf", "size_gb": 8.9, "tier": "Tier-0 VRAM"}),
@@ -606,6 +607,7 @@ async fn hardware_advisor(State(state): State<Arc<AppState>>) -> impl IntoRespon
             "Performance GPU (16GB VRAM + NkStream Hadamard-Q8_0)",
             16_384usize,
             vec![
+                serde_json::json!({"role": "Best MoE Coder (Qwen4 35B-A3B UD-Q4_K_M)", "pull": "hf:unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "size_gb": 35.2, "tier": "Hybrid GPU+CPU MoE"}),
                 serde_json::json!({"role": "Best Agentic Coder (24B)", "pull": "hf:unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF:Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf", "size_gb": 13.4, "tier": "Tier-0 + Ping-Pong Auto"}),
                 serde_json::json!({"role": "Best 2026 All-Rounder (9B Q6_K)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q6_K.gguf", "size_gb": 7.0, "tier": "Tier-0 VRAM (100%)"}),
                 serde_json::json!({"role": "Best Pure Coder (14B)", "pull": "ollama:qwen2.5-coder:14b", "size_gb": 8.4, "tier": "Tier-0 VRAM (100%)"}),
@@ -617,6 +619,7 @@ async fn hardware_advisor(State(state): State<Arc<AppState>>) -> impl IntoRespon
             "Workstation GPU (12GB VRAM + NkStream Hadamard-Q8_0)",
             16_384usize,
             vec![
+                serde_json::json!({"role": "Best MoE Coder (Qwen4 35B-A3B UD-Q4_K_M)", "pull": "hf:unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "size_gb": 35.2, "tier": "Hybrid GPU+CPU MoE"}),
                 serde_json::json!({"role": "Best 2026 All-Rounder (9B Q6_K)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q6_K.gguf", "size_gb": 7.0, "tier": "Tier-0 VRAM (100%)"}),
                 serde_json::json!({"role": "Best Pure Coder (14B Q4)", "pull": "ollama:qwen2.5-coder:14b", "size_gb": 8.4, "tier": "Tier-0 VRAM (100%)"}),
                 serde_json::json!({"role": "Fastest Daily Driver (9B Q4)", "pull": "hf:unsloth/Qwen3.5-9B-GGUF:Qwen3.5-9B-Q4_K_M.gguf", "size_gb": 5.3, "tier": "Tier-0 VRAM (100%)"}),

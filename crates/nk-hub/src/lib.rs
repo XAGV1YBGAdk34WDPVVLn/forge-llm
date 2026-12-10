@@ -560,7 +560,7 @@ impl ModelHub {
     }
 
     async fn fetch_hf_tree_entries(&self, repo: &str, token: Option<&str>) -> Result<Vec<HfTreeEntry>> {
-        let url = format!("https://huggingface.co/api/models/{repo}/tree/main");
+        let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
         let mut req = self.client.get(&url);
         if let Some(t) = token {
             req = req.bearer_auth(t);
@@ -971,9 +971,13 @@ fn parse_split_gguf(path: &str) -> Option<SplitGgufSpec> {
 }
 
 fn is_auxiliary_gguf(path: &str) -> bool {
-    let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    base.starts_with("mmproj")
+    let lower_full = path.to_lowercase();
+    let base = lower_full.rsplit('/').next().unwrap_or(&lower_full);
+    lower_full.starts_with("mtp/")
+        || lower_full.contains("/mtp/")
+        || base.starts_with("mmproj")
         || base.starts_with("mtp-")
+        || base.starts_with("dflash-")
         || base.starts_with("imatrix")
         || base.contains("-mmproj")
         || base.contains("imatrix")
@@ -987,12 +991,14 @@ fn select_best_hf_gguf(entries: &[HfTreeEntry]) -> Option<String> {
     if all_ggufs.is_empty() {
         return None;
     }
-    let primary: Vec<&HfTreeEntry> = all_ggufs
+    let mut ggufs: Vec<&HfTreeEntry> = all_ggufs
         .iter()
         .copied()
         .filter(|e| !is_auxiliary_gguf(&e.path))
         .collect();
-    let mut ggufs = if primary.is_empty() { all_ggufs } else { primary };
+    if ggufs.is_empty() {
+        return None;
+    }
     // Sort deterministically so `-00001-of-NNNNN` always precedes shard 2/3.
     ggufs.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -1060,6 +1066,22 @@ mod tests {
             select_best_hf_gguf(&entries).as_deref(),
             Some("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
         );
+
+        // Unsloth subdirectory layout: root has mmproj (clip), MTP/ has dflash Q4_K_M, UD-Q4_K_M/ has the real model
+        let unsloth = vec![
+            mk("mmproj-BF16.gguf", 585_000_000),
+            mk("mmproj-F16.gguf", 585_000_000),
+            mk("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 800_000_000),
+            mk("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", 11_520_000_000),
+            mk("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_660_000_000),
+        ];
+        assert_eq!(
+            select_best_hf_gguf(&unsloth).as_deref(),
+            Some("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
+        );
+
+        // Never fall back to mmproj (architecture: clip) if only auxiliary files exist
+        assert_eq!(select_best_hf_gguf(&[mk("mmproj-F16.gguf", 585_000_000)]), None);
     }
 
     #[test]
