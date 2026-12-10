@@ -26,20 +26,8 @@ else
   git clone --depth 1 "${REPO_URL}" "${INSTALL_DIR}"
 fi
 
-mkdir -p "${BIN_DIR}"
-ln -sf "${INSTALL_DIR}/tools/nk" "${BIN_DIR}/nk"
-chmod +x "${INSTALL_DIR}/tools/nk"
-
-if command -v nvidia-smi >/dev/null 2>&1; then
-  echo "==> NVIDIA GPU detected (CUDA sm_120/PTX ready)"
-elif [ -e /dev/dri/renderD128 ]; then
-  echo "==> Vulkan/DRI GPU detected (/dev/dri/renderD128)"
-else
-  echo "==> CPU SIMD mode (AVX2/FMA/AVX-VNNI)"
-fi
-
-echo "==> Building NulKast-LLM Docker runtime..."
-(cd "${INSTALL_DIR}" && docker compose build)
+echo "==> Running NulKast-LLM setup (builds native Rust binary + starts :8205 server)..."
+(cd "${INSTALL_DIR}" && ./setup.sh -y)
 
 echo ""
 echo "NulKast-LLM installed successfully!"

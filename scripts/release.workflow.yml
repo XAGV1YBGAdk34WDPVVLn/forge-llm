@@ -16,11 +16,6 @@ jobs:
           components: clippy
       - name: Architecture DAG & Zero-CDN Gate
         run: python3 tools/nk_dev.py verify-arch
-      - name: Python CLI Unit & Real-PTY Tests
-        run: |
-          python3 -m py_compile tools/nk_cli/*.py tools/test_cli_terminal.py tools/test_cli_powerups.py
-          python3 tools/test_cli_terminal.py -v
-          python3 tools/test_cli_powerups.py -v
       - name: Rust Clippy & Workspace Tests
         run: |
           cargo clippy --workspace --all-targets -- -D warnings

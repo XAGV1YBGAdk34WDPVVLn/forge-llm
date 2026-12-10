@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::checkpoints::TurnCheckpointer;
 use super::client::NkClient;
@@ -11,8 +11,9 @@ use super::config::{self, format_ctx_short, parse_ctx_value};
 use super::dock::DockTerminal;
 use super::mcp::McpManager;
 use super::session::{self, SessionStore};
-use super::theme::{self, BOLD, CYAN, DIM, GRAY, GREEN, StreamColorizer, YELLOW};
-use super::tools;
+use super::theme::{self, BOLD, CYAN, DIM, GRAY, GREEN, MAGENTA, StreamColorizer, YELLOW};
+use super::tools::{self, ActiveCommandHandle};
+use super::typeahead::TypeaheadQueue;
 use super::AgentArgs;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are NulKast, a concise, accurate local coding assistant. \
@@ -112,6 +113,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let mut mcp = McpManager::load_default();
     let mut pending_images: Vec<String> = Vec::new();
     let mut dock = DockTerminal::new(short_model(&model), mode.clone());
+    let typeahead = TypeaheadQueue::new();
+    let active_cmd = ActiveCommandHandle::new();
 
     // Single-shot `-p` execution
     if let Some(prompt) = args.prompt.clone() {
@@ -128,6 +131,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &mut ckpt,
             &mut mcp,
             &mut dock,
+            &typeahead,
+            &active_cmd,
             &prompt,
             &mut pending_images,
         )
@@ -164,11 +169,21 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         "{}",
         theme::paint(
             &format!("{DIM}{GRAY}"),
-            "Type /help for commands · Ctrl-O verbose · Esc cancel · Ctrl-D exit"
+            "Type /help · Enter queues while busy · ↑ recall · Alt-M steer · Ctrl-O expand · Esc stop · Ctrl-D exit"
         )
     );
 
-    while let Some(input) = dock.read_prompt(&verbose).map_err(|e| e.to_string())? {
+    loop {
+        let input = if let Some(queued) = typeahead.pop_queued() {
+            println!("\n{} {queued}", theme::paint(CYAN, "» [queued]"));
+            queued
+        } else {
+            let draft = typeahead.take_draft();
+            let Some(line) = dock.read_prompt(&verbose, &draft).map_err(|e| e.to_string())? else {
+                break;
+            };
+            line
+        };
         let trimmed = input.trim();
         if trimmed.is_empty() {
             continue;
@@ -466,6 +481,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &mut ckpt,
             &mut mcp,
             &mut dock,
+            &typeahead,
+            &active_cmd,
             trimmed,
             &mut pending_images,
         )
@@ -491,6 +508,8 @@ async fn run_agent_turn(
     ckpt: &mut TurnCheckpointer,
     mcp: &mut McpManager,
     dock: &mut DockTerminal,
+    typeahead: &TypeaheadQueue,
+    active_cmd: &ActiveCommandHandle,
     user_text: &str,
     pending_images: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -521,13 +540,25 @@ async fn run_agent_turn(
         tool_defs.extend_from_slice(mcp.tool_schemas());
     }
 
-    for _step in 0..16 {
+    let active_detail = Arc::new(Mutex::new(String::new()));
+
+    for _step in 0..24 {
         let cancel = Arc::new(AtomicBool::new(false));
-        let hotkey_guard = dock.spawn_stream_hotkey_guard(Arc::clone(&cancel), Arc::clone(verbose));
+        if let Ok(mut d) = active_detail.lock() {
+            d.clear();
+        }
+        let hotkey_guard = dock.spawn_stream_hotkey_guard(
+            Arc::clone(&cancel),
+            Arc::clone(verbose),
+            typeahead.clone(),
+            active_cmd.clone(),
+            Arc::clone(&active_detail),
+        );
         let mut colorizer = StreamColorizer::new();
         let mut printed_any = false;
         let v_flag = Arc::clone(verbose);
         let is_tty = dock.is_tty();
+        let ta_ref = typeahead.clone();
 
         let res = client
             .stream_chat(
@@ -539,7 +570,7 @@ async fn run_agent_turn(
                 &cancel,
                 |st| {
                     dock.set_status(st);
-                    dock.render_status_line(v_flag.load(Ordering::Relaxed));
+                    dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref);
                 },
                 |chunk| {
                     if !printed_any {
@@ -578,6 +609,7 @@ async fn run_agent_turn(
             );
         }
         if turn.cancelled {
+            typeahead.clear_all();
             println!("{}", theme::warn_msg("Generation cancelled (Esc)."));
             break;
         }
@@ -589,6 +621,22 @@ async fn run_agent_turn(
                 && !session_id.is_empty()
             {
                 let _ = st.append_message(session_id, &asst);
+            }
+            let steers = typeahead.pop_steer_all();
+            if !steers.is_empty() {
+                let joined = steers.join("\n");
+                println!("\n{} {joined}", theme::paint(MAGENTA, "↳ [steering]"));
+                let steer_msg = serde_json::json!({
+                    "role": "user",
+                    "content": format!("[Live user guidance while working]: {joined}")
+                });
+                messages.push(steer_msg.clone());
+                if let Some(st) = store
+                    && !session_id.is_empty()
+                {
+                    let _ = st.append_message(session_id, &steer_msg);
+                }
+                continue;
             }
             break;
         }
@@ -640,32 +688,53 @@ async fn run_agent_turn(
                 }
             }
 
-            let tool_status = match tc.name.as_str() {
+            let (tool_status, full_detail) = match tc.name.as_str() {
                 "run_command" => {
                     let cmd = parsed_args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     let short: String = cmd.chars().take(48).collect();
-                    format!("cmd: {short}")
+                    (format!("cmd: {short}"), format!("run_command: {cmd}"))
                 }
                 "read_file" | "edit_file" | "write_file" | "list_dir" => {
                     let p = parsed_args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-                    format!("{}: {p}", tc.name)
+                    (format!("{}: {p}", tc.name), format!("{}({p})", tc.name))
                 }
                 "grep_search" => {
                     let q = parsed_args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    format!("grep: {q}")
+                    (format!("grep: {q}"), format!("grep_search({q})"))
                 }
-                other => format!("tool: {other}"),
+                other => (format!("tool: {other}"), format!("{other}({})", tc.arguments)),
             };
+            if let Ok(mut d) = active_detail.lock() {
+                *d = full_detail;
+            }
             dock.set_status(&tool_status);
-            dock.render_status_line(verbose.load(Ordering::Relaxed));
+            dock.render_status_line(verbose.load(Ordering::Relaxed), typeahead);
 
+            let tool_cancel = Arc::new(AtomicBool::new(false));
+            let tool_guard = dock.spawn_stream_hotkey_guard(
+                Arc::clone(&tool_cancel),
+                Arc::clone(verbose),
+                typeahead.clone(),
+                active_cmd.clone(),
+                Arc::clone(&active_detail),
+            );
             let exec_res = if mcp.has_tool(&tc.name) {
                 mcp.call_tool(&tc.name, &parsed_args)
                     .map(|out| ("mcp ok".to_string(), out))
             } else {
-                tools::execute_tool(workspace, &tc.name, &parsed_args)
+                tools::execute_tool(workspace, &tc.name, &parsed_args, Some(active_cmd))
             };
+            if let Some((stop_flag, handle)) = tool_guard {
+                stop_flag.store(true, Ordering::Relaxed);
+                let _ = handle.join();
+            }
             dock.clear_status_line();
+
+            if tool_cancel.load(Ordering::Relaxed) {
+                typeahead.clear_all();
+                println!("{}", theme::warn_msg("Tool cancelled (Esc)."));
+                break;
+            }
 
             let (summary, output) = match exec_res {
                 Ok((s, o)) => (s, o),
@@ -690,6 +759,23 @@ async fn run_agent_turn(
                 && !session_id.is_empty()
             {
                 let _ = st.append_message(session_id, &tool_msg);
+            }
+        }
+
+        // Inject any Alt-M live steering messages right after the tool step so the model works them in!
+        let steers = typeahead.pop_steer_all();
+        if !steers.is_empty() {
+            let joined = steers.join("\n");
+            println!("\n{} {joined}", theme::paint(MAGENTA, "↳ [steering]"));
+            let steer_msg = serde_json::json!({
+                "role": "user",
+                "content": format!("[Live user guidance while working]: {joined}")
+            });
+            messages.push(steer_msg.clone());
+            if let Some(st) = store
+                && !session_id.is_empty()
+            {
+                let _ = st.append_message(session_id, &steer_msg);
             }
         }
     }

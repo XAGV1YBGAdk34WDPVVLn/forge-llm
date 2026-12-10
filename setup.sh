@@ -278,18 +278,24 @@ docker run -d \
   nulkast-llm-dev:cpu \
   /workspace/target/release/nk serve >/dev/null
 
-# 6. Install `nk` CLI into ~/.local/bin (export native Rust binary from Docker volume when runnable on host)
+# 6. Migrate away from legacy Python CLI & install native Rust `nk` binary into ~/.local/bin
 mkdir -p "$HOME/.local/bin"
-chmod +x "$REPO_DIR/tools/nk_shell.py"
+if [[ -L "$HOME/.local/bin/nk" ]]; then
+  rm -f "$HOME/.local/bin/nk"
+  info "Removed legacy Python 'nk' symlink from ~/.local/bin/nk"
+fi
+# Clean up any leftover legacy Python CLI files from older checkouts
+rm -rf "$REPO_DIR/tools/nk_cli" "$REPO_DIR/tools/nk_shell.py" "$REPO_DIR/tools/nk_context.py" "$REPO_DIR/tools/nk_tools.py" 2>/dev/null || true
+
 if docker cp "${CONTAINER_NAME}:/workspace/target/release/nk" "$HOME/.local/bin/nk.tmp" >/dev/null 2>&1 \
   && chmod +x "$HOME/.local/bin/nk.tmp" \
   && "$HOME/.local/bin/nk.tmp" --version >/dev/null 2>&1; then
   mv -f "$HOME/.local/bin/nk.tmp" "$HOME/.local/bin/nk"
-  ok "Installed native Rust 'nk' CLI -> $HOME/.local/bin/nk"
+  ok "Installed native Rust 'nk' CLI -> $HOME/.local/bin/nk ($("$HOME/.local/bin/nk" --version))"
 else
   rm -f "$HOME/.local/bin/nk.tmp"
-  ln -sfn "$REPO_DIR/tools/nk_shell.py" "$HOME/.local/bin/nk"
-  ok "Installed Python fallback 'nk' CLI -> $HOME/.local/bin/nk"
+  err "Failed to export or execute native Rust 'nk' binary on host. Check glibc compatibility."
+  exit 1
 fi
 
 if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
@@ -328,9 +334,9 @@ fi
 ok "NulKast-LLM server is live at http://localhost:${PORT}"
 
 printf "\n"
-"$REPO_DIR/tools/nk_shell.py" diag || true
+NULKAST_URL="http://127.0.0.1:${PORT}" "$HOME/.local/bin/nk" diag || true
 printf "\n"
-"$REPO_DIR/tools/nk_shell.py" recommend || true
+NULKAST_URL="http://127.0.0.1:${PORT}" "$HOME/.local/bin/nk" recommend || true
 
 # 8. Optional 1-Shot Auto-Model Selection & Download (--auto-model / --model <spec>)
 if [[ $AUTO_MODEL -eq 1 ]]; then
@@ -377,7 +383,7 @@ PY
   elif [[ "$PICK_STATUS" == "pull" && -n "$PICK_MODEL" ]]; then
     info "Auto-selected best coding model for this hardware: ${PICK_DESC}"
     info "Downloading ${PICK_MODEL}..."
-    NULKAST_URL="http://127.0.0.1:${PORT}" "$REPO_DIR/tools/nk_shell.py" pull "$PICK_MODEL"
+    NULKAST_URL="http://127.0.0.1:${PORT}" "$HOME/.local/bin/nk" pull "$PICK_MODEL"
     ok "Downloaded & verified ${PICK_MODEL}"
   else
     warn "Auto-model selection skipped: ${PICK_DESC:-unknown error}"

@@ -138,6 +138,17 @@ enum Commands {
         #[arg(long, env = "NULKAST_WEB_DIR", default_value = "web")]
         web_dir: PathBuf,
     },
+    /// Show live server diagnostics (backend, VRAM, ctx mode, scheduler)
+    Diag,
+    /// Show hardware-sized model recommendations from the live server
+    Recommend,
+    /// Full health, diagnostics, and installed-model doctor check
+    Doctor,
+    /// Check whether the local NulKast-LLM server is live
+    Status,
+    /// Print ready-to-paste OpenCode provider JSON
+    #[command(name = "opencode-config")]
+    OpencodeConfig,
 }
 
 #[tokio::main]
@@ -155,10 +166,70 @@ async fn main() {
         return;
     };
 
+    // Fast host-mode HTTP subcommands (never open /data/models or initialize CUDA on host).
+    let url = cli.agent.url.as_str();
+    match &command {
+        Commands::Diag => {
+            if let Err(e) = agent::commands::cmd_diag(url).await {
+                eprintln!("nk diag error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Commands::Recommend => {
+            if let Err(e) = agent::commands::cmd_recommend(url).await {
+                eprintln!("nk recommend error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Commands::Doctor => {
+            if let Err(e) = agent::commands::cmd_doctor(url).await {
+                eprintln!("nk doctor error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Commands::Status => {
+            if let Err(e) = agent::commands::cmd_status(url).await {
+                eprintln!("nk status error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Commands::OpencodeConfig => {
+            agent::commands::cmd_opencode_config(url);
+            return;
+        }
+        Commands::List if !cli.data_dir.exists() => {
+            if let Err(e) = agent::commands::cmd_list_remote(url).await {
+                eprintln!("nk list error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Commands::Pull { model } if !cli.data_dir.exists() => {
+            if let Err(e) = agent::commands::cmd_pull_remote(url, model).await {
+                eprintln!("nk pull error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Commands::Rm { model } if !cli.data_dir.exists() => {
+            if let Err(e) = agent::commands::cmd_rm_remote(url, model).await {
+                eprintln!("nk rm error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
+
     let hub = ModelHub::open(&cli.data_dir).expect("failed to open model hub");
     let backend: Arc<dyn ComputeBackend> = select_backend(&cli.backend);
 
     match command {
+        Commands::Diag | Commands::Recommend | Commands::Doctor | Commands::Status | Commands::OpencodeConfig => unreachable!(),
         Commands::Pull { model } => {
             println!("Pulling {model} ...");
             let t0 = std::time::Instant::now();

@@ -1,8 +1,55 @@
 //! Sandboxed workspace tools (`list_dir`, `read_file`, `grep_search`, `edit_file`, `write_file`, `run_command`).
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Shared handle allowing `Esc` to immediately kill the active `run_command` process group.
+#[derive(Debug, Default, Clone)]
+pub struct ActiveCommandHandle {
+    pid: Arc<AtomicU32>,
+}
+
+impl ActiveCommandHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, pid: u32) {
+        self.pid.store(pid, Ordering::SeqCst);
+    }
+
+    pub fn clear(&self) {
+        self.pid.store(0, Ordering::SeqCst);
+    }
+
+    pub fn abort(&self) {
+        let p = self.pid.swap(0, Ordering::SeqCst);
+        if p == 0 {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            const SIGKILL: i32 = 9;
+            // SAFETY: `kill(-(p as i32), SIGKILL)` sends SIGKILL to the process group we spawned with `process_group(0)`.
+            unsafe {
+                kill(-(p as i32), SIGKILL);
+            }
+        }
+    }
+}
 
 /// OpenAI `tools` JSON schema array advertised to the model in `agent` mode.
 pub fn builtin_tool_schemas() -> Vec<serde_json::Value> {
@@ -142,7 +189,12 @@ pub fn resolve_sandboxed(root: &Path, rel: &str) -> Result<PathBuf, String> {
 }
 
 /// Execute a built-in workspace tool and return `(compact_summary, full_output)`.
-pub fn execute_tool(root: &Path, name: &str, args: &serde_json::Value) -> Result<(String, String), String> {
+pub fn execute_tool(
+    root: &Path,
+    name: &str,
+    args: &serde_json::Value,
+    active_cmd: Option<&ActiveCommandHandle>,
+) -> Result<(String, String), String> {
     match name {
         "list_dir" => {
             let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
@@ -226,14 +278,66 @@ pub fn execute_tool(root: &Path, name: &str, args: &serde_json::Value) -> Result
         }
         "run_command" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).ok_or("missing `command`")?;
-            let out = Command::new("bash")
+            let mut command = Command::new("bash");
+            command
                 .args(["-lc", cmd])
                 .current_dir(root)
-                .output()
-                .map_err(|e| e.to_string())?;
-            let code = out.status.code().unwrap_or(-1);
-            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr);
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            command.process_group(0);
+
+            let mut child = command.spawn().map_err(|e| e.to_string())?;
+            let pid = child.id();
+            if let Some(h) = active_cmd {
+                h.set(pid);
+            }
+            let mut out_pipe = child.stdout.take();
+            let mut err_pipe = child.stderr.take();
+            let t_out = std::thread::spawn(move || {
+                let mut s = Vec::new();
+                if let Some(ref mut p) = out_pipe {
+                    let _ = p.read_to_end(&mut s);
+                }
+                s
+            });
+            let t_err = std::thread::spawn(move || {
+                let mut s = Vec::new();
+                if let Some(ref mut p) = err_pipe {
+                    let _ = p.read_to_end(&mut s);
+                }
+                s
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut timed_out = false;
+            let status = loop {
+                if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+                    break st;
+                }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    if let Some(h) = active_cmd {
+                        h.abort();
+                    } else {
+                        let _ = child.kill();
+                    }
+                    break child.wait().map_err(|e| e.to_string())?;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            if let Some(h) = active_cmd {
+                h.clear();
+            }
+            let stdout_bytes = t_out.join().unwrap_or_default();
+            let stderr_bytes = t_err.join().unwrap_or_default();
+            if timed_out {
+                return Err("command timed out after 60s (process group terminated)".into());
+            }
+            let code = status.code().unwrap_or(-1);
+            let mut combined = String::from_utf8_lossy(&stdout_bytes).to_string();
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             if !stderr.is_empty() {
                 if !combined.is_empty() {
                     combined.push('\n');
@@ -311,10 +415,23 @@ mod tests {
 
         assert!(resolve_sandboxed(&dir, "../../etc/passwd").is_err());
 
-        execute_tool(&dir, "write_file", &serde_json::json!({"path": "demo.txt", "content": "alpha\nbeta\n"})).unwrap();
-        execute_tool(&dir, "edit_file", &serde_json::json!({"path": "demo.txt", "target": "beta", "replacement": "gamma"})).unwrap();
-        let (_, grep_out) = execute_tool(&dir, "grep_search", &serde_json::json!({"query": "gamma"})).unwrap();
+        execute_tool(&dir, "write_file", &serde_json::json!({"path": "demo.txt", "content": "alpha\nbeta\n"}), None).unwrap();
+        execute_tool(&dir, "edit_file", &serde_json::json!({"path": "demo.txt", "target": "beta", "replacement": "gamma"}), None).unwrap();
+        let (_, grep_out) = execute_tool(&dir, "grep_search", &serde_json::json!({"query": "gamma"}), None).unwrap();
         assert!(grep_out.contains("demo.txt:2: gamma"));
+
+        // Verify instant process-group abort on a sleeping shell command
+        let handle = ActiveCommandHandle::new();
+        let h_bg = handle.clone();
+        let d_bg = dir.clone();
+        let t0 = Instant::now();
+        let th = std::thread::spawn(move || {
+            let _ = execute_tool(&d_bg, "run_command", &serde_json::json!({"command": "sleep 30"}), Some(&h_bg));
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        handle.abort();
+        th.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "abort took too long: {:?}", t0.elapsed());
 
         let _ = fs::remove_dir_all(&dir);
     }

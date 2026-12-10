@@ -2,6 +2,7 @@
 
 pub mod checkpoints;
 pub mod client;
+pub mod commands;
 pub mod config;
 pub mod dock;
 pub mod mcp;
@@ -9,6 +10,7 @@ pub mod repl;
 pub mod session;
 pub mod theme;
 pub mod tools;
+pub mod typeahead;
 
 use clap::Args;
 

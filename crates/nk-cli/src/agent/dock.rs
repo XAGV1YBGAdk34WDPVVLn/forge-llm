@@ -1,13 +1,19 @@
-//! Pure-Rust expandable bottom-dock terminal & live status bar (zero external crates).
+//! Pure-Rust expandable bottom-dock terminal & live throttled status bar (zero external crates).
 //!
-//! Uses POSIX `isatty`/`tcgetattr`/`tcsetattr`/`ioctl(TIOCGWINSZ)` when attached to a TTY,
-//! and degrades cleanly to standard stdin line reading when piped or redirected.
+//! Supports:
+//! - Live typeahead queuing (`Enter`), `↑` recall queued prompt, `Alt-M` live mid-turn steering
+//! - `Ctrl-O` live verbose toggle + active tool command expansion
+//! - `Esc` / `Ctrl-C` instant cancellation (including process-group kill of hung commands)
+//! - 10Hz redraw throttle + dirty-frame deduplication (zero ConPTY/terminal flooding)
 
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use super::theme::{self, CYAN, DIM, GRAY, GREEN, YELLOW};
+use super::theme::{self, CYAN, DIM, GRAY, GREEN, MAGENTA, YELLOW};
+use super::tools::ActiveCommandHandle;
+use super::typeahead::TypeaheadQueue;
 
 #[cfg(unix)]
 mod tty_ffi {
@@ -87,7 +93,7 @@ mod tty_ffi {
             raw.c_lflag &= !(ICANON | ECHO);
             raw.c_iflag &= !IXON;
             raw.c_cc[VMIN] = 0;
-            raw.c_cc[VTIME] = 1; // 100ms poll timeout so cancel/Ctrl-O stay responsive
+            raw.c_cc[VTIME] = 1; // 100ms poll timeout
             // SAFETY: `tcsetattr` applies the valid modified `Termios` struct to stdin fd 0.
             if unsafe { tcsetattr(0, TCSANOW, &raw) } != 0 {
                 return None;
@@ -148,6 +154,8 @@ pub struct DockTerminal {
     status_text: String,
     model_short: String,
     mode: String,
+    last_render: Instant,
+    last_frame: String,
 }
 
 impl DockTerminal {
@@ -162,7 +170,13 @@ impl DockTerminal {
             status_text: "Ready".into(),
             model_short,
             mode,
+            last_render: Instant::now() - Duration::from_secs(1),
+            last_frame: String::new(),
         }
+    }
+
+    pub fn is_tty(&self) -> bool {
+        self.is_tty
     }
 
     pub fn set_meta(&mut self, model_short: String, mode: String) {
@@ -171,32 +185,50 @@ impl DockTerminal {
     }
 
     pub fn set_status(&mut self, status: &str) {
-        self.status_text = status.to_string();
+        if self.status_text != status {
+            self.status_text = status.to_string();
+        }
     }
 
-    pub fn render_status_line(&self, verbose: bool) {
+    /// Render the live status/task bar, throttled to <=10 Hz with dirty-frame dedup.
+    pub fn render_status_line(&mut self, verbose: bool, typeahead: &TypeaheadQueue) {
         if !self.is_tty {
             return;
         }
+        let now = Instant::now();
+        if now.duration_since(self.last_render) < Duration::from_millis(100) {
+            return;
+        }
         let v_tag = if verbose { "verbose" } else { "compact" };
+        let ta_badge = typeahead.status_badge();
+        let ta_part = if ta_badge.is_empty() {
+            String::new()
+        } else if typeahead.steer_count() > 0 {
+            format!(" │ {}", theme::paint(MAGENTA, &ta_badge))
+        } else {
+            format!(" │ {}", theme::paint(YELLOW, &ta_badge))
+        };
         let bar = format!(
-            "  {} · {} · {} · {}  {}",
+            "  {} · {} · {} · {}{}  {}",
             theme::paint(CYAN, &self.model_short),
             theme::paint(GREEN, &self.mode),
             theme::paint(YELLOW, v_tag),
             theme::paint(GRAY, &self.status_text),
-            theme::paint(&format!("{DIM}{GRAY}"), "(Ctrl-O verbose · Esc cancel)")
+            ta_part,
+            theme::paint(&format!("{DIM}{GRAY}"), "(Alt-M steer · ↑ recall · ^O expand · Esc stop)")
         );
+        if bar == self.last_frame {
+            return;
+        }
+        self.last_frame = bar.clone();
+        self.last_render = now;
         let mut out = io::stdout();
         let _ = write!(out, "\r\x1b[2K{bar}\r");
         let _ = out.flush();
     }
 
-    pub fn is_tty(&self) -> bool {
-        self.is_tty
-    }
-
-    pub fn clear_status_line(&self) {
+    pub fn clear_status_line(&mut self) {
+        self.last_frame.clear();
         Self::clear_status_line_if_tty(self.is_tty);
     }
 
@@ -209,8 +241,8 @@ impl DockTerminal {
         let _ = out.flush();
     }
 
-    /// Read a user prompt with an expandable bordered input box on TTY (or plain stdin when piped).
-    pub fn read_prompt(&mut self, verbose: &Arc<AtomicBool>) -> io::Result<Option<String>> {
+    /// Read a user prompt with optional prefill (from typeahead draft), history, and Ctrl-O toggle.
+    pub fn read_prompt(&mut self, verbose: &Arc<AtomicBool>, prefill: &str) -> io::Result<Option<String>> {
         if !self.is_tty {
             let mut line = String::new();
             let n = io::stdin().lock().read_line(&mut line)?;
@@ -229,7 +261,7 @@ impl DockTerminal {
             writeln!(out, "\n{}", theme::paint(&format!("{DIM}{GRAY}"), &rule))?;
             write!(
                 out,
-                "{} ",
+                "{} {prefill}",
                 theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, v_tag))
             )?;
             out.flush()?;
@@ -240,7 +272,7 @@ impl DockTerminal {
                 return Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) });
             };
 
-            let mut buf = String::new();
+            let mut buf = prefill.to_string();
             let mut hist_idx = self.history.len();
             loop {
                 let Some(b) = tty_ffi::read_byte_timeout() else {
@@ -257,13 +289,18 @@ impl DockTerminal {
                         return Ok(Some(buf));
                     }
                     0x03 | 0x04 => {
-                        // Ctrl-C / Ctrl-D
                         writeln!(out)?;
                         out.flush()?;
                         return Ok(None);
                     }
+                    0x15 => {
+                        // Ctrl-U clears input line
+                        buf.clear();
+                        let tag = if verbose.load(Ordering::Relaxed) { "verbose" } else { "compact" };
+                        write!(out, "\r\x1b[2K{} ", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, tag)))?;
+                        out.flush()?;
+                    }
                     0x0F => {
-                        // Ctrl-O toggles verbose output mode live
                         let next = !verbose.load(Ordering::Relaxed);
                         verbose.store(next, Ordering::Relaxed);
                         let tag = if next { "verbose" } else { "compact" };
@@ -277,14 +314,14 @@ impl DockTerminal {
                         }
                     }
                     0x1b => {
-                        // ANSI escape sequence (Up/Down arrow history)
                         if let Some(b'[') = tty_ffi::read_byte_timeout()
                             && let Some(code) = tty_ffi::read_byte_timeout()
                         {
+                            let tag = if verbose.load(Ordering::Relaxed) { "verbose" } else { "compact" };
                             if code == b'A' && hist_idx > 0 {
                                 hist_idx -= 1;
                                 buf = self.history[hist_idx].clone();
-                                write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, v_tag)), buf)?;
+                                write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, tag)), buf)?;
                                 out.flush()?;
                             } else if code == b'B' {
                                 if hist_idx + 1 < self.history.len() {
@@ -294,7 +331,7 @@ impl DockTerminal {
                                     hist_idx = self.history.len();
                                     buf.clear();
                                 }
-                                write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, v_tag)), buf)?;
+                                write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, tag)), buf)?;
                                 out.flush()?;
                             }
                         }
@@ -310,18 +347,26 @@ impl DockTerminal {
         }
         #[cfg(not(unix))]
         {
+            let _ = prefill;
             let mut line = String::new();
             let n = io::stdin().lock().read_line(&mut line)?;
             Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) })
         }
     }
 
-    /// Spawn a background key listener during streaming for `Esc` (cancel) and `Ctrl-O` (verbose toggle).
-    /// Returns a stop flag that must be set to `true` when streaming ends.
+    /// Spawn a background key listener during streaming & tool execution supporting:
+    /// - Typeahead queuing (`Enter`), Backspace, `Ctrl-U`
+    /// - `↑` / `Alt-↑` recall last queued prompt into draft
+    /// - `Alt-M` live mid-turn steering (non-interrupting!)
+    /// - `Ctrl-O` live verbose toggle + active tool detail expansion
+    /// - Bare `Esc` / `Ctrl-C` immediate cancellation + process-group kill
     pub fn spawn_stream_hotkey_guard(
         &self,
         cancel: Arc<AtomicBool>,
         verbose: Arc<AtomicBool>,
+        typeahead: TypeaheadQueue,
+        active_cmd: ActiveCommandHandle,
+        active_detail: Arc<Mutex<String>>,
     ) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
         if !self.is_tty {
             return None;
@@ -337,15 +382,49 @@ impl DockTerminal {
                 while !stop_bg.load(Ordering::Relaxed) {
                     if let Some(b) = tty_ffi::read_byte_timeout() {
                         match b {
-                            0x1b | 0x03 => {
+                            0x03 => {
                                 cancel.store(true, Ordering::Relaxed);
+                                active_cmd.abort();
                                 break;
+                            }
+                            0x1b => {
+                                // Check for escape sequence (Alt-M, Up arrow, Alt-Up) vs bare Esc
+                                if let Some(b1) = tty_ffi::read_byte_timeout() {
+                                    if matches!(b1, b'm' | b'M') {
+                                        let _ = typeahead.submit_steer();
+                                    } else if (b1 == b'[' || b1 == b'O')
+                                        && let Some(b2) = tty_ffi::read_byte_timeout()
+                                    {
+                                        if b2 == b'A' {
+                                            let _ = typeahead.recall_last_queued();
+                                        } else if b2 == b'1' {
+                                            // Consume `;3A` for Alt-Up
+                                            let _ = tty_ffi::read_byte_timeout();
+                                            let _ = tty_ffi::read_byte_timeout();
+                                            if tty_ffi::read_byte_timeout() == Some(b'A') {
+                                                let _ = typeahead.recall_last_queued();
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    cancel.store(true, Ordering::Relaxed);
+                                    active_cmd.abort();
+                                    break;
+                                }
                             }
                             0x0F => {
                                 let next = !verbose.load(Ordering::Relaxed);
                                 verbose.store(next, Ordering::Relaxed);
+                                if next
+                                    && let Ok(d) = active_detail.lock()
+                                    && !d.is_empty()
+                                {
+                                    println!("\n{}", theme::paint(YELLOW, &format!("▸ [running] {d}")));
+                                }
                             }
-                            _ => {}
+                            other => {
+                                let _ = typeahead.feed_char(other as char);
+                            }
                         }
                     }
                 }
@@ -354,7 +433,7 @@ impl DockTerminal {
         }
         #[cfg(not(unix))]
         {
-            let _ = (cancel, verbose);
+            let _ = (cancel, verbose, typeahead, active_cmd, active_detail);
             None
         }
     }

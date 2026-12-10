@@ -1,0 +1,181 @@
+//! Host-mode HTTP subcommands (`nk diag`, `nk recommend`, `nk doctor`, `nk status`,
+//! `nk pull`, `nk list`, `nk rm`, `nk opencode-config`) talking directly to `:8205`.
+
+use std::io::{self, Write};
+use std::time::Duration;
+
+use super::client::NkClient;
+use super::theme::{self, BOLD, CYAN, DIM, GRAY, GREEN, RED, YELLOW};
+
+pub async fn cmd_status(url: &str) -> Result<(), String> {
+    let client = NkClient::new(url.to_string());
+    match client.get_json("/api/health").await {
+        Ok(h) => {
+            let backend = h.get("backend").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let isa = h.get("simd_isa").and_then(|v| v.as_str()).unwrap_or("");
+            println!(
+                "{} NulKast-LLM server LIVE at {} ({} · {})",
+                theme::paint(GREEN, "●"),
+                theme::paint(CYAN, url),
+                backend,
+                isa
+            );
+            Ok(())
+        }
+        Err(e) => Err(format!("NulKast-LLM server not reachable at {url}: {e}")),
+    }
+}
+
+pub async fn cmd_diag(url: &str) -> Result<(), String> {
+    let client = NkClient::new(url.to_string());
+    let d = client.get_json("/api/diagnostics").await?;
+    let backend = d.pointer("/backend/name").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let isa = d.pointer("/backend/simd_isa").and_then(|v| v.as_str()).unwrap_or("");
+    let ctx_mode = d.get("ctx_mode").and_then(|v| v.as_str()).unwrap_or("auto");
+    let installed = d.get("installed_models").and_then(|v| v.as_u64()).unwrap_or(0);
+    println!("{}", theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Diagnostics"));
+    println!("  Backend   : {} ({})", theme::paint(GREEN, backend), isa);
+    println!("  Ctx Mode  : {} | Installed models: {}", theme::paint(CYAN, ctx_mode), installed);
+    if let Some(lm) = d.get("loaded_model").filter(|v| !v.is_null()) {
+        let name = lm.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let max_seq = lm.get("max_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        println!("  Loaded    : {} (max_seq={max_seq})", theme::paint(YELLOW, name));
+    }
+    if let Some(sc) = d.get("scheduler") {
+        let active = sc.get("active_requests").and_then(|v| v.as_u64()).unwrap_or(0);
+        let queued = sc.get("queued_requests").and_then(|v| v.as_u64()).unwrap_or(0);
+        let done = sc.get("total_completed").and_then(|v| v.as_u64()).unwrap_or(0);
+        println!("  Scheduler : active={active} queued={queued} completed={done}");
+    }
+    Ok(())
+}
+
+pub async fn cmd_recommend(url: &str) -> Result<(), String> {
+    let client = NkClient::new(url.to_string());
+    let hw = client.get_json("/api/hardware").await?;
+    let tier = hw.get("tier").and_then(|v| v.as_str()).unwrap_or("Auto");
+    let rec_ctx = hw.get("recommended_max_ctx").and_then(|v| v.as_u64()).unwrap_or(16384);
+    println!(
+        "{} {} (recommended ctx: {})",
+        theme::paint(&format!("{BOLD}{CYAN}"), "Hardware Advisor:"),
+        theme::paint(GREEN, tier),
+        rec_ctx
+    );
+    if let Some(picks) = hw.get("picks").and_then(|v| v.as_array()) {
+        for (i, p) in picks.iter().enumerate() {
+            let role = p.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let pull = p.get("pull").and_then(|v| v.as_str()).unwrap_or("");
+            let gb = p.get("size_gb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let t = p.get("tier").and_then(|v| v.as_str()).unwrap_or("");
+            println!(
+                "  [{}] {} ({:.1} GB · {})\n      {}",
+                i + 1,
+                theme::paint(BOLD, role),
+                gb,
+                theme::paint(YELLOW, t),
+                theme::paint(GRAY, &format!("nk pull {pull}"))
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn cmd_list_remote(url: &str) -> Result<(), String> {
+    let client = NkClient::new(url.to_string());
+    let tags = client.get_json("/api/tags").await?;
+    let models = tags
+        .get("models")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if models.is_empty() {
+        println!("{}", theme::warn_msg("No models installed yet. Run `nk pull <spec>` or `nk recommend`."));
+        return Ok(());
+    }
+    println!("{:<4} {:<68} {:>9}", "#", "MODEL", "SIZE");
+    for (i, m) in models.iter().enumerate() {
+        let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let sz = m.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!("{:<4} {:<68} {:>6.2} GB", i + 1, name, sz);
+    }
+    Ok(())
+}
+
+pub async fn cmd_pull_remote(url: &str, spec: &str) -> Result<(), String> {
+    let client = NkClient::new(url.to_string());
+    let started = client
+        .post_json("/api/jobs/pull", &serde_json::json!({"name": spec}))
+        .await?;
+    let job_id = started
+        .pointer("/job/id")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    println!("{}", theme::ok_msg(&format!("Pulling {spec} (job #{job_id})...")));
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let jobs = client.get_json("/api/jobs").await?;
+        let Some(arr) = jobs.get("jobs").and_then(|v| v.as_array()) else {
+            break;
+        };
+        let Some(j) = arr.iter().find(|x| x.get("id").and_then(|v| v.as_u64()) == Some(job_id)) else {
+            break;
+        };
+        let status = j.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let phase = j.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+        let dl_mb = j.get("downloaded_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        let speed = j.get("speed_mb_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if let Some(pct) = j.get("percent").and_then(|v| v.as_f64()) {
+            let tot_mb = j.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+            eprint!("\r\x1b[2K  {pct:5.1}% ({dl_mb:7.1}/{tot_mb:7.1} MiB) {speed:5.1} MiB/s · {phase}");
+        } else {
+            eprint!("\r\x1b[2K  {dl_mb:7.1} MiB ({speed:5.1} MiB/s) · {phase}");
+        }
+        let _ = io::stderr().flush();
+        if status == "completed" {
+            eprintln!();
+            println!("{}", theme::ok_msg(&format!("Downloaded {spec}")));
+            return Ok(());
+        }
+        if status == "failed" {
+            eprintln!();
+            let err = j.get("error").and_then(|v| v.as_str()).unwrap_or("pull failed");
+            return Err(err.to_string());
+        }
+    }
+    Ok(())
+}
+
+pub async fn cmd_rm_remote(url: &str, name: &str) -> Result<(), String> {
+    let client = NkClient::new(url.to_string());
+    let _ = client.delete_json("/api/delete", &serde_json::json!({"name": name})).await?;
+    println!("{}", theme::ok_msg(&format!("Removed {name}")));
+    Ok(())
+}
+
+pub async fn cmd_doctor(url: &str) -> Result<(), String> {
+    cmd_status(url).await?;
+    println!();
+    cmd_diag(url).await?;
+    println!();
+    cmd_list_remote(url).await?;
+    Ok(())
+}
+
+pub fn cmd_opencode_config(url: &str) {
+    let base = format!("{}/v1", url.trim_end_matches('/'));
+    let doc = serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            "nulkast": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "NulKast-LLM (Local)",
+                "options": { "baseURL": base, "apiKey": "nk-local" },
+                "models": {
+                    "qwen4-35b-a3b:q4_k_m": { "name": "Qwen4 35B-A3B" }
+                }
+            }
+        }
+    });
+    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    let _ = (DIM, RED);
+}
