@@ -36,7 +36,6 @@ chunks_exact_to_as_chunks = "allow"
 # Internal crates
 nk-core = { path = "crates/nk-core" }
 nk-gguf = { path = "crates/nk-gguf" }
-nk-safetensors = { path = "crates/nk-safetensors" }
 nk-tokenizer = { path = "crates/nk-tokenizer" }
 nk-backend = { path = "crates/nk-backend" }
 nk-backend-cpu = { path = "crates/nk-backend-cpu" }
