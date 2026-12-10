@@ -439,7 +439,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         let mut col = StreamColorizer::new();
                         let v_now = verbose.load(Ordering::Relaxed);
                         let _ = client
-                            .stream_chat(&model, &side, None, 0.5, 512, Some("low"), &cancel, |_| {}, |t| {
+                            .stream_chat(&model, &side, None, 0.5, 512, Some("low"), &cancel, |_| {}, || {}, |t| {
                                 print!("{}", col.push(t, v_now));
                                 let _ = io::stdout().flush();
                             })
@@ -469,7 +469,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                     serde_json::json!({"role": "user", "content": task.clone()}),
                                 ];
                                 let cancel = Arc::new(AtomicBool::new(false));
-                                let res = c.stream_chat(&m, &msgs, None, 0.4, 512, Some("low"), &cancel, |_| {}, |_| {}).await;
+                                let res = c.stream_chat(&m, &msgs, None, 0.4, 512, Some("low"), &cancel, |_| {}, || {}, |_| {}).await;
                                 (i + 1, task, res.map(|r| r.content))
                             }));
                         }
@@ -631,18 +631,21 @@ async fn run_agent_turn(
         let printed_any = std::cell::Cell::new(false);
         let ended_with_newline = std::cell::Cell::new(true);
         let status_on_line = std::cell::Cell::new(false);
+        let loading_started: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
         let v_flag = Arc::clone(verbose);
         let is_tty = dock.is_tty();
         let ta_ref = typeahead.clone();
+        let model_label = short_model(model);
 
         // Immediately show live status the instant the user hits Enter (before first SSE chunk arrives).
-        dock.set_status(&format!("Sending to {}...", short_model(model)));
+        dock.set_status(&format!("Sending to {model_label}..."));
         dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, true);
         if is_tty {
             status_on_line.set(true);
         }
 
         let max_toks = config::effort_max_tokens(effort);
+        let dock_cell = std::cell::RefCell::new(&mut *dock);
         let res = client
             .stream_chat(
                 model,
@@ -658,17 +661,59 @@ async fn run_agent_turn(
                         println!();
                         ended_with_newline.set(true);
                     }
+                    if st.starts_with("Loading") {
+                        if loading_started.get().is_none() {
+                            loading_started.set(Some(std::time::Instant::now()));
+                            if !is_tty {
+                                println!("Loading {model_label} into GPU...");
+                            }
+                        }
+                    } else if let Some(t0) = loading_started.take() {
+                        if status_on_line.get() {
+                            DockTerminal::clear_status_line_if_tty(is_tty);
+                            status_on_line.set(false);
+                        }
+                        println!(
+                            "{}",
+                            theme::ok_msg(&format!(
+                                "Loaded {model_label} into GPU ({:.1}s)",
+                                t0.elapsed().as_secs_f64()
+                            ))
+                        );
+                    }
                     let is_phase_change = st.starts_with("Loading")
                         || st.starts_with("Queued")
                         || st.starts_with("Sending")
                         || st.ends_with("(1 tok)");
-                    dock.set_status(st);
-                    dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, is_phase_change);
+                    let mut d = dock_cell.borrow_mut();
+                    d.set_status(st);
+                    d.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, is_phase_change);
                     if is_tty {
                         status_on_line.set(true);
                     }
                 },
+                || {
+                    // Keep the animated spinner + elapsed timer ticking live during long GPU loads / prefills!
+                    if status_on_line.get() {
+                        dock_cell
+                            .borrow_mut()
+                            .render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, false);
+                    }
+                },
                 |chunk| {
+                    if let Some(t0) = loading_started.take() {
+                        if status_on_line.get() {
+                            DockTerminal::clear_status_line_if_tty(is_tty);
+                            status_on_line.set(false);
+                        }
+                        println!(
+                            "{}",
+                            theme::ok_msg(&format!(
+                                "Loaded {model_label} into GPU ({:.1}s)",
+                                t0.elapsed().as_secs_f64()
+                            ))
+                        );
+                    }
                     let v_now = v_flag.load(Ordering::Relaxed);
                     let rendered = colorizer.push(chunk, v_now);
                     if !rendered.is_empty() {
@@ -688,15 +733,9 @@ async fn run_agent_turn(
                             println!();
                             ended_with_newline.set(true);
                         }
-                        let msg = format!(
-                            "  {} · {} · thinking ({} tok)...  (^O show · Esc stop)",
-                            theme::paint(CYAN, &short_model(model)),
-                            theme::paint(YELLOW, "compact"),
-                            colorizer.think_chunks()
-                        );
-                        let mut out = io::stdout();
-                        let _ = write!(out, "\r\x1b[2K{msg}\r");
-                        let _ = out.flush();
+                        let mut d = dock_cell.borrow_mut();
+                        d.set_status(&format!("thinking ({} tok)...", colorizer.think_chunks()));
+                        d.render_status_line(false, &ta_ref, false);
                         status_on_line.set(true);
                     }
                 },

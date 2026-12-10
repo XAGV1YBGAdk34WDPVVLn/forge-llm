@@ -103,7 +103,7 @@ impl NkClient {
 
     /// Stream an OpenAI `/v1/chat/completions` turn with SSE status, reasoning, content, and tool_calls.
     #[allow(clippy::too_many_arguments)]
-    pub async fn stream_chat<FStatus, FText>(
+    pub async fn stream_chat<FStatus, FTick, FText>(
         &self,
         model: &str,
         messages: &[serde_json::Value],
@@ -113,10 +113,12 @@ impl NkClient {
         reasoning_effort: Option<&str>,
         cancel: &Arc<AtomicBool>,
         mut on_status: FStatus,
+        mut on_tick: FTick,
         mut on_text: FText,
     ) -> Result<StreamTurnResult, String>
     where
         FStatus: FnMut(&str),
+        FTick: FnMut(),
         FText: FnMut(&str),
     {
         let mut payload = serde_json::json!({
@@ -138,13 +140,26 @@ impl NkClient {
         }
 
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let mut resp = self
-            .http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("failed to connect to {}: {e}", self.base_url))?;
+        let send_fut = self.http.post(&url).json(&payload).send();
+        tokio::pin!(send_fut);
+        let mut resp = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(StreamTurnResult {
+                    content: String::new(),
+                    tool_calls: Vec::new(),
+                    perf: None,
+                    cancelled: true,
+                });
+            }
+            tokio::select! {
+                res = &mut send_fut => {
+                    break res.map_err(|e| format!("failed to connect to {}: {e}", self.base_url))?;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                    on_tick();
+                }
+            }
+        };
         if !resp.status().is_success() {
             let st = resp.status();
             let txt = resp.text().await.unwrap_or_default();
@@ -164,7 +179,10 @@ impl NkClient {
             }
             let next_chunk = tokio::select! {
                 res = resp.chunk() => res.map_err(|e| e.to_string())?,
-                _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                    on_tick();
+                    continue;
+                }
             };
             let Some(chunk) = next_chunk else {
                 break;

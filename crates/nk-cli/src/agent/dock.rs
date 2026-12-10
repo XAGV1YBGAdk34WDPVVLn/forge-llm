@@ -169,6 +169,8 @@ pub fn soft_wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
 #[derive(Debug)]
 pub struct DockTerminal {
     is_tty: bool,
@@ -177,6 +179,8 @@ pub struct DockTerminal {
     model_short: String,
     mode: String,
     last_render: Instant,
+    phase_started: Instant,
+    spinner_idx: usize,
     last_frame: String,
 }
 
@@ -186,13 +190,16 @@ impl DockTerminal {
         let is_tty = tty_ffi::is_tty();
         #[cfg(not(unix))]
         let is_tty = false;
+        let now = Instant::now();
         Self {
             is_tty,
             history: Vec::new(),
             status_text: "Ready".into(),
             model_short,
             mode,
-            last_render: Instant::now() - Duration::from_secs(1),
+            last_render: now - Duration::from_secs(1),
+            phase_started: now,
+            spinner_idx: 0,
             last_frame: String::new(),
         }
     }
@@ -208,11 +215,16 @@ impl DockTerminal {
 
     pub fn set_status(&mut self, status: &str) {
         if self.status_text != status {
+            let old_key = self.status_text.split_whitespace().next().unwrap_or("");
+            let new_key = status.split_whitespace().next().unwrap_or("");
+            if old_key != new_key {
+                self.phase_started = Instant::now();
+            }
             self.status_text = status.to_string();
         }
     }
 
-    /// Render the live status/task bar. When `force == false`, throttles to <=10 Hz with dirty-frame dedup.
+    /// Render the live animated status/task bar. When `force == false`, throttles to <=10 Hz with dirty-frame dedup.
     /// Phase transitions (`Loading`, `Queued`, `Sending`, tool start) MUST pass `force = true` so they are never dropped.
     pub fn render_status_line(&mut self, verbose: bool, typeahead: &TypeaheadQueue, force: bool) {
         if !self.is_tty {
@@ -227,12 +239,39 @@ impl DockTerminal {
         #[cfg(not(unix))]
         let max_cols = 98usize;
 
+        let spin = SPINNER_FRAMES[self.spinner_idx % SPINNER_FRAMES.len()];
+        self.spinner_idx = self.spinner_idx.wrapping_add(1);
+        let elapsed = now.duration_since(self.phase_started).as_secs_f64();
+        let is_loading = self.status_text.starts_with("Loading");
+        let is_queued = self.status_text.starts_with("Queued");
+
         let v_tag = if verbose { "verbose" } else { "compact" };
         let ta_badge = typeahead.status_badge();
-        let plain_body = if ta_badge.is_empty() {
-            format!("  {} · {} · {} · {}  (^O · Alt-M · Esc)", self.model_short, self.mode, v_tag, self.status_text)
+        let plain_body = if !ta_badge.is_empty() {
+            format!(
+                "  {spin} {} · {} · {} │ {}",
+                self.model_short, v_tag, self.status_text, ta_badge
+            )
+        } else if is_loading {
+            format!(
+                "  {spin} Loading {} into GPU... {elapsed:.1}s  (Esc cancel)",
+                self.model_short
+            )
+        } else if is_queued {
+            format!(
+                "  {spin} {} · {} ({elapsed:.1}s)  (Esc cancel)",
+                self.model_short, self.status_text
+            )
+        } else if elapsed >= 0.4 {
+            format!(
+                "  {spin} {} · {} · {} · {} ({elapsed:.1}s)  (^O · Alt-M · Esc)",
+                self.model_short, self.mode, v_tag, self.status_text
+            )
         } else {
-            format!("  {} · {} · {} │ {}", self.model_short, v_tag, self.status_text, ta_badge)
+            format!(
+                "  {spin} {} · {} · {} · {}  (^O · Alt-M · Esc)",
+                self.model_short, self.mode, v_tag, self.status_text
+            )
         };
         let fitted: String = if plain_body.chars().count() > max_cols {
             let mut s: String = plain_body.chars().take(max_cols.saturating_sub(1)).collect();
@@ -243,6 +282,8 @@ impl DockTerminal {
         };
         let bar = if typeahead.steer_count() > 0 {
             theme::paint(MAGENTA, &fitted)
+        } else if is_loading || is_queued {
+            theme::paint("\x1b[1;33m", &fitted)
         } else if !ta_badge.is_empty() {
             theme::paint(YELLOW, &fitted)
         } else {

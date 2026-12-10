@@ -99,6 +99,13 @@ class _VT100Screen:
         self.row = 0
         self.col = 0
         self.saw_loading = False
+        self.loading_frames: set[str] = set()
+
+    def _record_line(self) -> None:
+        cur_line = "".join(self.lines[self.row]).strip()
+        if "Loading " in cur_line and "into GPU" in cur_line:
+            self.saw_loading = True
+            self.loading_frames.add(cur_line)
 
     def feed(self, text: str) -> None:
         i = 0
@@ -125,16 +132,12 @@ class _VT100Screen:
                 i += 1
                 continue
             if ch == "\r":
-                cur_line = "".join(self.lines[self.row])
-                if "Loading model into GPU" in cur_line:
-                    self.saw_loading = True
+                self._record_line()
                 self.col = 0
                 i += 1
                 continue
             if ch == "\n":
-                cur_line = "".join(self.lines[self.row])
-                if "Loading model into GPU" in cur_line:
-                    self.saw_loading = True
+                self._record_line()
                 self.row += 1
                 if self.row >= len(self.lines):
                     self.lines.append([])
@@ -242,12 +245,111 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
     assert "NulKast-LLM Native Rust CLI" in visible, f"missing banner on visible screen:\n{visible[:400]}"
     assert "NulKast-LLM Native Rust CLI Commands:" in visible, "missing /help output on visible screen"
     assert "[1]" in visible, "missing 1-based /list output on visible screen"
-    assert vt.saw_loading, f"cold-load 'Loading model into GPU' status was NEVER shown on screen! raw={raw_text[-600:]!r}"
+    assert vt.saw_loading, f"cold-load 'Loading ... into GPU' status was NEVER shown on screen! raw={raw_text[-600:]!r}"
+    assert "Loaded " in visible and "into GPU" in visible, f"persistent 'Loaded ... into GPU' confirmation missing!\n{visible[-600:]}"
     # CRITICAL REGRESSION CHECK: assistant response MUST remain visible on the VT100 screen (never erased by \r\x1b[2K!)
     nk_lines = [ln for ln in visible.splitlines() if ln.startswith("nk › ") and len(ln.strip()) > 6]
     assert nk_lines, f"Assistant response DISAPPEARED from visible VT100 screen!\nVisible screen:\n{visible[-800:]}"
     assert "tok/s" in visible, f"missing live perf footer on visible screen:\n{visible[-400:]}"
-    return f"VT100 screen verified (saw_loading=True, visible_reply={nk_lines[-1][:55]!r})"
+
+    # Also test a simulated 0.55s cold GPU load + multi-line upward-scrolling response via local mock SSE server:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    class _SlowLoadHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/api/health":
+                body = json.dumps({"status": "ok", "backend": "cuda", "loaded_model": None}).encode()
+            elif self.path == "/api/tags":
+                body = json.dumps({"models": [{"name": "mock:qwen4-35b"}]}).encode()
+            elif self.path == "/api/diagnostics":
+                body = json.dumps({"active_backend": "cuda", "recommended_ctx": 65536, "vram_gb": 16.0}).encode()
+            else:
+                body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln > 0:
+                self.rfile.read(ln)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            def send_evt(obj: dict) -> None:
+                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+                self.wfile.flush()
+
+            send_evt({"choices": [{"delta": {"role": "assistant", "content": ""}}], "nk_status": {"phase": "loading", "model": "mock:qwen4-35b"}})
+            time.sleep(0.55)
+            for piece in ["Line one of reply.\n", "Line two flows upward.\n", "Line three stays visible."]:
+                send_evt({"choices": [{"delta": {"content": piece}}]})
+                time.sleep(0.03)
+            send_evt({"choices": [{"delta": {}, "finish_reason": "stop"}], "nk_perf": {"prompt_tokens": 12, "generated_tokens": 18, "decode_tok_s": 88.5, "max_seq_len": 65536}})
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowLoadHandler)
+    port = srv.server_address[1]
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+    m2, s2 = pty.openpty()
+    fcntl.ioctl(s2, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    proc2 = subprocess.Popen(
+        [nk_bin, "--url", f"http://127.0.0.1:{port}", "-m", "mock:qwen4-35b", "--mode", "ask"],
+        stdin=s2,
+        stdout=s2,
+        stderr=s2,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(s2)
+    cap2 = bytearray()
+    try:
+        def drain2(wait: float) -> None:
+            end = time.monotonic() + wait
+            while time.monotonic() < end:
+                r, _, _ = select.select([m2], [], [], 0.04)
+                if not r:
+                    continue
+                try:
+                    c = os.read(m2, 8192)
+                    if not c:
+                        break
+                    cap2.extend(c)
+                except OSError:
+                    break
+        drain2(0.4)
+        os.write(m2, b"test multiline\r")
+        drain2(1.2)
+        os.write(m2, b"/exit\r")
+        drain2(0.4)
+        proc2.wait(timeout=3.0)
+    finally:
+        os.close(m2)
+        srv.shutdown()
+        srv.server_close()
+
+    vt2 = _VT100Screen(cols=100)
+    vt2.feed(cap2.decode("utf-8", errors="replace"))
+    vis2 = vt2.visible_text()
+    assert len(vt2.loading_frames) >= 3, f"expected >=3 animated spinner frames during 0.55s GPU load, got {len(vt2.loading_frames)}: {vt2.loading_frames}"
+    assert "Loaded mock:qwen4-35b into GPU" in vis2, f"missing persistent Loaded line:\n{vis2[-500:]}"
+    assert "Line one of reply." in vis2 and "Line two flows upward." in vis2 and "Line three stays visible." in vis2, (
+        f"multi-line upward flow broken on VT100 screen!\n{vis2[-600:]}"
+    )
+    return (
+        f"VT100 screen verified (saw_loading=True, spinner_frames={len(vt2.loading_frames)}, "
+        f"multiline=3/3, visible_reply={nk_lines[-1][:45]!r})"
+    )
 
 
 def main() -> int:
