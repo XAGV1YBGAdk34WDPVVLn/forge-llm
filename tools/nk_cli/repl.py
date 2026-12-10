@@ -1005,6 +1005,7 @@ def run_repl(
                             if needs_prompt:
                                 return fn_call()
                             with EscCancelMonitor(
+                                on_cancel=tools_exec.abort_active_command,
                                 typeahead=typeahead,
                                 on_toggle_verbose=_toggle_verbose_live,
                             ) as mon:

@@ -9,10 +9,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -355,6 +357,25 @@ class WorkspaceTools:
         self.verbose = verbose
         self.undo_stack: list[tuple[Path, str | None]] = []
         self.files_touched: list[str] = []
+        self._proc_lock = threading.Lock()
+        self._active_proc: subprocess.Popen | None = None
+
+    def abort_active_command(self) -> None:
+        """Immediately terminate any active `run_command` process group (e.g. on Esc)."""
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is None:
+            return
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def _track_file(self, rel_path: str) -> None:
         if rel_path not in self.files_touched:
@@ -592,23 +613,34 @@ class WorkspaceTools:
                     shell=True,
                     cwd=self.workspace,
                     env=env,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    start_new_session=True,
                 )
+                with self._proc_lock:
+                    self._active_proc = proc
                 try:
                     stdout, stderr = proc.communicate(timeout=60)
                 except KeyboardInterrupt:
-                    proc.terminate()
+                    self.abort_active_command()
                     try:
                         proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
+                        pass
                     raise
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.communicate()
-                    return "Error: command timed out after 60s."
+                    self.abort_active_command()
+                    try:
+                        proc.communicate(timeout=2)
+                    except Exception:
+                        pass
+                    return "Error: command timed out after 60s (process group terminated)."
+                finally:
+                    with self._proc_lock:
+                        if self._active_proc is proc:
+                            self._active_proc = None
                 out = (stdout + ("\nSTDERR:\n" + stderr if stderr else "")).strip()
                 return f"Exit code: {proc.returncode}\n{out[:4000]}"
 
