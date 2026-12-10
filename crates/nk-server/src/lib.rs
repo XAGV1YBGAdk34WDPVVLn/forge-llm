@@ -254,6 +254,29 @@ impl Stream for MpscSseStream {
     }
 }
 
+fn peek_streaming_tool_name(full_out: &str) -> Option<&str> {
+    // Check Qwen XML `<function=tool_name>` first, then JSON `"name": "tool_name"`.
+    if let Some(idx) = full_out.rfind("<function=") {
+        let rest = &full_out[idx + "<function=".len()..];
+        let end = rest.find(['>', ' ', '\n', '\r'])?;
+        let name = rest[..end].trim();
+        if !name.is_empty() && name.len() <= 64 {
+            return Some(name);
+        }
+    }
+    if let Some(idx) = full_out.rfind("\"name\"") {
+        let rest = full_out[idx + 6..].trim_start();
+        let rest = rest.strip_prefix(':')?.trim_start();
+        let rest = rest.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        let name = rest[..end].trim();
+        if !name.is_empty() && name.len() <= 64 {
+            return Some(name);
+        }
+    }
+    None
+}
+
 fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1137,20 +1160,13 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                             in_think = false;
                         }
                         let mut emit: &str = piece;
+                        let mut pending_tool_status: Option<usize> = None;
                         if has_tools && !in_think {
                             if suppress_tool_markup {
                                 emit = "";
                                 tool_markup_tokens += 1;
                                 if tool_markup_tokens == 1 || tool_markup_tokens.is_multiple_of(8) {
-                                    let st_evt = serde_json::json!({
-                                        "id": "chatcmpl-nk",
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model_name,
-                                        "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
-                                        "nk_status": {"phase": "tool_call", "tokens": tool_markup_tokens}
-                                    });
-                                    let _ = tx.blocking_send(Ok(Event::default().data(st_evt.to_string())));
+                                    pending_tool_status = Some(tool_markup_tokens);
                                 }
                             } else {
                                 for marker in [
@@ -1164,20 +1180,14 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                                         suppress_tool_markup = true;
                                         tool_markup_tokens = 1;
                                         emit = &piece[..pos];
-                                        let st_evt = serde_json::json!({
-                                            "id": "chatcmpl-nk",
-                                            "object": "chat.completion.chunk",
-                                            "created": created,
-                                            "model": model_name,
-                                            "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
-                                            "nk_status": {"phase": "tool_call", "tokens": 1}
-                                        });
-                                        let _ = tx.blocking_send(Ok(Event::default().data(st_evt.to_string())));
+                                        pending_tool_status = Some(1);
                                         break;
                                     }
                                 }
                             }
                         }
+                        // Always flush visible text BEFORE emitting `nk_status: tool_call`
+                        // so clients finish rendering the sentence immediately!
                         if !emit.is_empty() {
                             let chunk = serde_json::json!({
                                 "id": "chatcmpl-nk",
@@ -1193,6 +1203,22 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                             if tx.blocking_send(Ok(Event::default().data(chunk.to_string()))).is_err() {
                                 cancel_tok.store(true, Ordering::Relaxed);
                             }
+                        }
+                        if let Some(tc_toks) = pending_tool_status {
+                            let tool_name = peek_streaming_tool_name(&full_out);
+                            let st_evt = serde_json::json!({
+                                "id": "chatcmpl-nk",
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+                                "nk_status": {
+                                    "phase": "tool_call",
+                                    "tokens": tc_toks,
+                                    "tool": tool_name
+                                }
+                            });
+                            let _ = tx.blocking_send(Ok(Event::default().data(st_evt.to_string())));
                         }
                     },
                 ),

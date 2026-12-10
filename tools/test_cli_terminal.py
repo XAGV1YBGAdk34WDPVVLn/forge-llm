@@ -362,6 +362,17 @@ class TestCliTerminal(unittest.TestCase):
         finally:
             os.close(master_fd)
 
+    def test_think_stream_filter_zero_holdback_on_normal_sentences(self) -> None:
+        from nk_cli.client import ThinkStreamFilter
+
+        tf = ThinkStreamFilter()
+        # Normal sentence ending in '.' MUST flush 100% immediately (zero chars held back before tool_call)
+        self.assertEqual(tf.feed("Let me check the config file now."), "Let me check the config file now.")
+        # Partial tag prefix '<th' IS held back, then suppressed once 'ink>' completes it
+        self.assertEqual(tf.feed("Wait <th"), "Wait ")
+        self.assertEqual(tf.feed("ink>hidden reasoning</think>Ready."), "Ready.")
+        self.assertEqual(tf.flush(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

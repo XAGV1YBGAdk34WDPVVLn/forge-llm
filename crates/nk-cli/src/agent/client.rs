@@ -181,7 +181,16 @@ impl NkClient {
                             let msg = format!("Prefill {done}/{total} tok");
                             on_status(&msg);
                         }
-                        "tool_call" => on_status("Forming tool call..."),
+                        "tool_call" => {
+                            let toks = st.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if let Some(t) = st.get("tool").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                let msg = format!("tool-call:{t} ({toks} tok)");
+                                on_status(&msg);
+                            } else {
+                                let msg = format!("tool-call ({toks} tok)");
+                                on_status(&msg);
+                            }
+                        }
                         _ => {}
                     }
                 }

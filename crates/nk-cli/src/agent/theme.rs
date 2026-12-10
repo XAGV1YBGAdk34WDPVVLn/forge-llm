@@ -123,101 +123,217 @@ pub fn perf_footer(gen_toks: usize, tok_s: f64, prompt_toks: usize, max_ctx: usi
     paint(&format!("{DIM}{ctx_col}"), &format!("  [{stats}]"))
 }
 
-/// Stateful streaming Markdown + `<think>` ANSI colorizer.
-#[derive(Debug, Default)]
+/// Zero-latency token-by-token streaming Markdown + `<think>` ANSI colorizer.
+/// Never buffers whole lines — flushes every visible character immediately.
+#[derive(Debug)]
 pub struct StreamColorizer {
     in_code_fence: bool,
+    in_inline: bool,
+    in_heading: bool,
     in_think: bool,
-    line_buf: String,
+    at_line_start: bool,
+    fence_buf: String,
+    tag_buf: String,
+}
+
+impl Default for StreamColorizer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StreamColorizer {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            in_code_fence: false,
+            in_inline: false,
+            in_heading: false,
+            in_think: false,
+            at_line_start: true,
+            fence_buf: String::new(),
+            tag_buf: String::new(),
+        }
+    }
+
+    fn trailing_tag_prefix_len(text: &str, tags: &[&str]) -> usize {
+        let max_len = text.len().min(tags.iter().map(|t| t.len()).max().unwrap_or(1) - 1);
+        for k in (1..=max_len).rev() {
+            if !text.is_char_boundary(text.len() - k) {
+                continue;
+            }
+            let suf = &text[text.len() - k..];
+            if tags.iter().any(|t| t.starts_with(suf)) {
+                return k;
+            }
+        }
+        0
     }
 
     pub fn push(&mut self, chunk: &str, verbose: bool) -> String {
-        let mut out = String::new();
-        for ch in chunk.chars() {
-            self.line_buf.push(ch);
-            if ch == '\n' {
-                let line = std::mem::take(&mut self.line_buf);
-                out.push_str(&self.render_line(&line, verbose));
+        const OPEN: &[&str] = &["<think>", "[THINK]"];
+        const CLOSE: &[&str] = &["</think>", "[/THINK]"];
+        self.tag_buf.push_str(chunk);
+        let mut visible = String::new();
+        let mut think_text = String::new();
+
+        while !self.tag_buf.is_empty() {
+            if !self.in_think {
+                if let Some((idx, tag)) = OPEN
+                    .iter()
+                    .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
+                    .min_by_key(|(i, _)| *i)
+                {
+                    visible.push_str(&self.tag_buf[..idx]);
+                    self.tag_buf.drain(..idx + tag.len());
+                    self.in_think = true;
+                    continue;
+                }
+                let hold = Self::trailing_tag_prefix_len(&self.tag_buf, OPEN);
+                let safe = self.tag_buf.len() - hold;
+                if safe > 0 {
+                    visible.push_str(&self.tag_buf[..safe]);
+                    self.tag_buf.drain(..safe);
+                }
+                break;
+            } else {
+                if let Some((idx, tag)) = CLOSE
+                    .iter()
+                    .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
+                    .min_by_key(|(i, _)| *i)
+                {
+                    if verbose {
+                        think_text.push_str(&self.tag_buf[..idx]);
+                    }
+                    self.tag_buf.drain(..idx + tag.len());
+                    self.in_think = false;
+                    continue;
+                }
+                let hold = Self::trailing_tag_prefix_len(&self.tag_buf, CLOSE);
+                let safe = self.tag_buf.len() - hold;
+                if safe > 0 {
+                    if verbose {
+                        think_text.push_str(&self.tag_buf[..safe]);
+                    }
+                    self.tag_buf.drain(..safe);
+                }
+                break;
             }
+        }
+
+        let mut out = String::new();
+        if !think_text.is_empty() {
+            out.push_str(&paint(&format!("{DIM}{ITALIC}{GRAY}"), &think_text));
+        }
+        if !visible.is_empty() {
+            out.push_str(&self.colorize_chars(&visible));
         }
         out
     }
 
     pub fn flush(&mut self, verbose: bool) -> String {
-        if self.line_buf.is_empty() {
-            return String::new();
+        let mut out = String::new();
+        let rem = std::mem::take(&mut self.tag_buf);
+        if !rem.is_empty() {
+            if self.in_think {
+                if verbose {
+                    out.push_str(&paint(&format!("{DIM}{ITALIC}{GRAY}"), &rem));
+                }
+            } else {
+                out.push_str(&self.colorize_chars(&rem));
+            }
         }
-        let line = std::mem::take(&mut self.line_buf);
-        self.render_line(&line, verbose)
+        if !self.fence_buf.is_empty() {
+            out.push_str(&std::mem::take(&mut self.fence_buf));
+        }
+        if color_enabled() && (self.in_code_fence || self.in_inline || self.in_heading) {
+            out.push_str(RESET);
+        }
+        self.in_code_fence = false;
+        self.in_inline = false;
+        self.in_heading = false;
+        self.at_line_start = true;
+        out
     }
 
-    fn render_line(&mut self, line: &str, verbose: bool) -> String {
-        let trimmed = line.trim();
-        if trimmed == "<think>" {
-            self.in_think = true;
-            return if verbose {
-                paint(&format!("{DIM}{MAGENTA}"), "  💭 thinking...\n")
-            } else {
-                String::new()
-            };
+    fn colorize_chars(&mut self, text: &str) -> String {
+        if !color_enabled() {
+            return text.to_string();
         }
-        if trimmed == "</think>" {
-            self.in_think = false;
-            return String::new();
+        let mut out = String::with_capacity(text.len() + 16);
+        for ch in text.chars() {
+            if self.at_line_start && ch == '`' {
+                self.fence_buf.push('`');
+                if self.fence_buf == "```" {
+                    self.fence_buf.clear();
+                    self.in_code_fence = !self.in_code_fence;
+                    self.at_line_start = false;
+                    if self.in_code_fence {
+                        out.push_str(DIM);
+                        out.push_str("```");
+                        out.push_str(BRIGHT_CYAN);
+                    } else {
+                        out.push_str(DIM);
+                        out.push_str("```");
+                        out.push_str(RESET);
+                    }
+                }
+                continue;
+            }
+            if !self.fence_buf.is_empty() {
+                let fb = std::mem::take(&mut self.fence_buf);
+                self.at_line_start = false;
+                for bch in fb.chars() {
+                    if !self.in_code_fence {
+                        self.in_inline = !self.in_inline;
+                        if self.in_inline {
+                            out.push_str(BRIGHT_CYAN);
+                            out.push(bch);
+                        } else {
+                            out.push(bch);
+                            out.push_str(RESET);
+                        }
+                    } else {
+                        out.push(bch);
+                    }
+                }
+            }
+            if ch == '\n' {
+                if self.in_heading || self.in_inline {
+                    out.push_str(RESET);
+                    self.in_heading = false;
+                    self.in_inline = false;
+                }
+                out.push('\n');
+                if self.in_code_fence {
+                    out.push_str(BRIGHT_CYAN);
+                }
+                self.at_line_start = true;
+                continue;
+            }
+            if self.at_line_start && !self.in_code_fence && ch == '#' {
+                self.in_heading = true;
+                self.at_line_start = false;
+                out.push_str(BOLD);
+                out.push_str(BLUE);
+                out.push('#');
+                continue;
+            }
+            self.at_line_start = false;
+            if !self.in_code_fence && ch == '`' {
+                self.in_inline = !self.in_inline;
+                if self.in_inline {
+                    out.push_str(BRIGHT_CYAN);
+                    out.push('`');
+                } else {
+                    out.push('`');
+                    out.push_str(RESET);
+                }
+                continue;
+            }
+            out.push(ch);
         }
-        if self.in_think {
-            return if verbose {
-                paint(&format!("{DIM}{ITALIC}{GRAY}"), line)
-            } else {
-                String::new()
-            };
-        }
-        if trimmed.starts_with("```") {
-            self.in_code_fence = !self.in_code_fence;
-            return paint(&format!("{DIM}{CYAN}"), line);
-        }
-        if self.in_code_fence {
-            return paint(BRIGHT_CYAN, line);
-        }
-        if trimmed.starts_with('#') {
-            return paint(&format!("{BOLD}{BLUE}"), line);
-        }
-        highlight_inline(line)
+        out
     }
-}
-
-fn highlight_inline(line: &str) -> String {
-    if !color_enabled() || (!line.contains('`') && !line.contains("**")) {
-        return line.to_string();
-    }
-    let mut out = String::with_capacity(line.len() + 16);
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`'
-            && let Some(end) = line[i + 1..].find('`')
-        {
-            out.push_str(&paint(BRIGHT_CYAN, &line[i..=i + 1 + end]));
-            i += end + 2;
-            continue;
-        }
-        if line[i..].starts_with("**")
-            && let Some(end) = line[i + 2..].find("**")
-        {
-            out.push_str(&paint(BOLD, &line[i + 2..i + 2 + end]));
-            i += end + 4;
-            continue;
-        }
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 #[cfg(test)]
@@ -227,9 +343,16 @@ mod tests {
     #[test]
     fn stream_colorizer_handles_fences_and_think_blocks() {
         let mut c = StreamColorizer::new();
-        let hidden = c.push("<think>\nsecret thought\n</think>\n", false);
-        assert!(!hidden.contains("secret thought"));
-        let shown = c.push("# Title\n```rust\nlet x = 1;\n```\n", true);
+        // Zero-latency: normal sentence flushes immediately without waiting for '\n'
+        let imm = c.push("Let me check that now.", false);
+        assert!(imm.contains("Let me check that now."), "must flush immediately without newline: {imm:?}");
+        // Split <think> tag across chunks is suppressed in compact mode
+        let p1 = c.push("<thi", false);
+        assert!(p1.is_empty());
+        let p2 = c.push("nk>secret thought</think>Done.", false);
+        assert!(!p2.contains("secret thought"));
+        assert!(p2.contains("Done."));
+        let shown = c.push("\n# Title\n```rust\nlet x = 1;\n```\n", true);
         assert!(shown.contains("Title"));
         assert!(shown.contains("let x = 1;"));
     }

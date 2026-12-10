@@ -237,8 +237,10 @@ class ThinkStreamFilter:
                     self._buf = self._buf[idx + len(tag):]
                     self.in_think = True
                     continue
-                # Hold back at most (_MAX_TAG_LEN - 1) trailing chars in case a tag splits across chunks.
-                safe = len(self._buf) - (self._MAX_TAG_LEN - 1)
+                # Only hold back a trailing prefix if it can actually start an open tag (`<think>` / `[THINK]`).
+                # Normal English text (e.g. "Let me check that now.") has 0-char holdback and flushes immediately!
+                hold = self._trailing_tag_prefix_len(self._buf, self._OPEN_TAGS)
+                safe = len(self._buf) - hold
                 if safe > 0:
                     out.append(self._buf[:safe])
                     self._buf = self._buf[safe:]
@@ -262,6 +264,17 @@ class ThinkStreamFilter:
         rem = self._buf
         self._buf = ""
         return rem
+
+    @staticmethod
+    def _trailing_tag_prefix_len(text: str, tags: tuple[str, ...]) -> int:
+        """Return longest suffix length of `text` that is a proper prefix of any tag in `tags`."""
+        max_len = min(len(text), max(len(t) for t in tags) - 1)
+        for k in range(max_len, 0, -1):
+            suf = text[-k:]
+            for t in tags:
+                if t.startswith(suf):
+                    return k
+        return 0
 
     @staticmethod
     def _find_first(text: str, tags: tuple[str, ...]) -> tuple[int, str]:
@@ -390,10 +403,26 @@ def stream_chat_completion(
                                     f"{C_DIM}⏳ Prefilling: {done}/{total} tok ({tps:.1f} tok/s){eta_s}{ta}{C_RESET}"
                                 )
                             elif phase == "tool_call":
+                                # Immediately flush any buffered trailing text before tool-call generation begins
+                                # so a sentence never hangs unfinished while the model writes a long tool payload.
+                                if not _is_verbose():
+                                    rem = think_filter.flush()
+                                    if rem:
+                                        if status_shown:
+                                            sys.stdout.write("\r\x1b[2K")
+                                            status_shown = False
+                                        if not printed_any:
+                                            sys.stdout.write(f"{C_GREEN}nk ›{C_RESET} ")
+                                        sys.stdout.write(colorizer.feed(rem))
+                                        sys.stdout.flush()
+                                        printed_any = True
+                                        ended_with_newline = rem.endswith("\n")
                                 tc_toks = st.get("tokens", 0)
+                                tc_tool = st.get("tool") or ""
+                                tc_label = f"tool-call:{tc_tool} ({tc_toks} tok)" if tc_tool else f"tool-call ({tc_toks} tok)"
                                 if statusbar is not None:
-                                    statusbar.update_task("llm", f"tool-call ({tc_toks} tok)")
-                                inline_msg = f"{C_DIM}⚙ Generating tool call ({tc_toks} tok)...{ta}{C_RESET}"
+                                    statusbar.update_task("llm", tc_label)
+                                inline_msg = f"{C_DIM}⚙ Generating {tc_label}...{ta}{C_RESET}"
                             # When the pinned status bar is active, it already displays live phase/progress;
                             # writing `\r...` to stdout would clobber the last streamed line of assistant text.
                             if inline_msg and not statusbar_active:
