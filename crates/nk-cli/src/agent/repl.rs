@@ -691,6 +691,8 @@ async fn run_agent_turn(
                     let is_phase_change = st.starts_with("Loading")
                         || st.starts_with("Queued")
                         || st.starts_with("Sending")
+                        || st.starts_with("Reading prompt")
+                        || st.starts_with("Thinking / generating")
                         || st.ends_with("(1 tok)");
                     let mut d = dock_cell.borrow_mut();
                     d.set_status(st);

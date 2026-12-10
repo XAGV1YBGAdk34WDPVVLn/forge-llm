@@ -212,7 +212,24 @@ impl NkClient {
                         "prefill" => {
                             let done = st.get("done").and_then(|v| v.as_u64()).unwrap_or(0);
                             let total = st.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let msg = format!("Prefill {done}/{total} tok");
+                            let tok_s = st.get("tok_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let msg = if total > 0 && done >= total {
+                                if tok_s > 0.5 {
+                                    format!("Thinking / generating... (prompt {total} tok · {tok_s:.0} tok/s)")
+                                } else {
+                                    format!("Thinking / generating... (prompt {total} tok)")
+                                }
+                            } else if done == 0 && total > 0 {
+                                format!("Reading prompt (0/{total} tok)...")
+                            } else if let Some(pct) = (done * 100).checked_div(total) {
+                                if tok_s > 0.5 {
+                                    format!("Reading prompt {done}/{total} tok ({pct}% · {tok_s:.0} tok/s)")
+                                } else {
+                                    format!("Reading prompt {done}/{total} tok ({pct}%)")
+                                }
+                            } else {
+                                format!("Reading prompt ({done} tok)...")
+                            };
                             on_status(&msg);
                         }
                         "tool_call" => {
