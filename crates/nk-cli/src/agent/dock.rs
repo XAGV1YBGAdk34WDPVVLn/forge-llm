@@ -7,6 +7,7 @@
 //! - Row  `H-1`              : Bottom border divider (clean 1-line padding above status bar)
 //! - Row  `H`                : Pinned inverse-video live status/task bar (spinner, elapsed timer, active task, model/ctx)
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,6 +55,16 @@ mod tty_ffi {
     }
 
     const POLLIN: i16 = 0x0001;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ReadByte {
+        Byte(u8),
+        Timeout,
+        Eof,
+    }
     const TCSANOW: i32 = 0;
     const TIOCGWINSZ: u64 = 0x5413;
     const ICANON: u32 = 0x0002;
@@ -141,14 +152,40 @@ mod tty_ffi {
         rc > 0 && (pfd.revents & POLLIN) != 0
     }
 
-    pub fn read_byte_poll(timeout_ms: i32) -> Option<u8> {
-        if !poll_stdin_ms(timeout_ms) {
-            return None;
+    pub fn read_byte_poll(timeout_ms: i32) -> ReadByte {
+        let mut pfd = PollFd {
+            fd: 0,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid 1-element `PollFd` struct on the stack for stdin fd 0.
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms) };
+        if rc == 0 {
+            return ReadByte::Timeout;
         }
-        let mut b = 0u8;
-        // SAFETY: `read(0, &mut b, 1)` reads at most 1 byte into a valid 1-byte stack buffer.
-        let n = unsafe { read(0, (&mut b as *mut u8).cast::<std::ffi::c_void>(), 1) };
-        if n == 1 { Some(b) } else { None }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                return ReadByte::Timeout;
+            }
+            return ReadByte::Eof;
+        }
+        if (pfd.revents & POLLIN) != 0 {
+            let mut b = 0u8;
+            // SAFETY: `read(0, &mut b, 1)` reads at most 1 byte into a valid 1-byte stack buffer.
+            let n = unsafe { read(0, (&mut b as *mut u8).cast::<std::ffi::c_void>(), 1) };
+            return if n == 1 {
+                ReadByte::Byte(b)
+            } else {
+                // `POLLIN` signaled but `read` returned 0 (EOF) or <0 (EIO on detached PTY):
+                // exit cleanly instead of busy-spinning at 100% CPU!
+                ReadByte::Eof
+            };
+        }
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            return ReadByte::Eof;
+        }
+        ReadByte::Timeout
     }
 
     /// Decode a full UTF-8 scalar starting from `first` (handles 1–4 byte sequences cleanly).
@@ -168,7 +205,10 @@ mod tty_ffi {
         let mut bytes = [0u8; 4];
         bytes[0] = first;
         for slot in bytes.iter_mut().take(need + 1).skip(1) {
-            *slot = read_byte_poll(15)?;
+            let ReadByte::Byte(b) = read_byte_poll(15) else {
+                return None;
+            };
+            *slot = b;
         }
         std::str::from_utf8(&bytes[..=need]).ok()?.chars().next()
     }
@@ -177,7 +217,7 @@ mod tty_ffi {
     pub fn read_escape_seq() -> Vec<u8> {
         let mut seq = Vec::with_capacity(16);
         while seq.len() < 16 {
-            let Some(b) = read_byte_poll(12) else {
+            let ReadByte::Byte(b) = read_byte_poll(12) else {
                 break;
             };
             seq.push(b);
@@ -254,10 +294,8 @@ pub fn wrap_input_buffer(
 
     let mut offset = 0usize;
     for ltext in buf.split('\n') {
-        let chars: Vec<char> = ltext.chars().collect();
-        let line_start = offset;
-        let line_end = line_start + chars.len();
-        if chars.is_empty() {
+        if ltext.is_empty() {
+            let line_start = offset;
             let is_first = vlines.is_empty();
             let plen = if is_first { first_prefix_len } else { cont_prefix_len };
             if !found && cursor == line_start {
@@ -266,25 +304,53 @@ pub fn wrap_input_buffer(
                 found = true;
             }
             vlines.push((String::new(), is_first));
-        } else {
+            offset = line_start + 1;
+            continue;
+        }
+        // Zero-alloc ASCII fast path (99.9% of prompts) — avoids per-line `Vec<char>` allocation!
+        if ltext.is_ascii() {
+            let line_start = offset;
+            let line_len = ltext.len();
             let mut pos = 0usize;
-            while pos < chars.len() {
+            while pos < line_len {
                 let is_first = vlines.is_empty();
                 let plen = if is_first { first_prefix_len } else { cont_prefix_len };
                 let avail = if is_first { avail_first } else { avail_cont };
-                let end = (pos + avail).min(chars.len());
-                let chunk: String = chars[pos..end].iter().collect();
+                let end = (pos + avail).min(line_len);
                 let c_start = line_start + pos;
                 let c_end = line_start + end;
-                let is_last_chunk = end >= chars.len();
+                let is_last_chunk = end >= line_len;
                 if !found && ((c_start <= cursor && cursor < c_end) || (is_last_chunk && cursor == c_end)) {
                     cur_row = vlines.len();
                     cur_col = plen + (cursor - c_start);
                     found = true;
                 }
-                vlines.push((chunk, is_first));
+                vlines.push((ltext[pos..end].to_string(), is_first));
                 pos = end;
             }
+            offset = line_start + line_len + 1;
+            continue;
+        }
+        let chars: Vec<char> = ltext.chars().collect();
+        let line_start = offset;
+        let line_end = line_start + chars.len();
+        let mut pos = 0usize;
+        while pos < chars.len() {
+            let is_first = vlines.is_empty();
+            let plen = if is_first { first_prefix_len } else { cont_prefix_len };
+            let avail = if is_first { avail_first } else { avail_cont };
+            let end = (pos + avail).min(chars.len());
+            let chunk: String = chars[pos..end].iter().collect();
+            let c_start = line_start + pos;
+            let c_end = line_start + end;
+            let is_last_chunk = end >= chars.len();
+            if !found && ((c_start <= cursor && cursor < c_end) || (is_last_chunk && cursor == c_end)) {
+                cur_row = vlines.len();
+                cur_col = plen + (cursor - c_start);
+                found = true;
+            }
+            vlines.push((chunk, is_first));
+            pos = end;
         }
         offset = line_end + 1; // skip '\n'
     }
@@ -408,6 +474,11 @@ impl DockState {
         let s_cnt = typeahead.steer_count();
         let q_tag = if q_cnt > 0 { format!(" │ queued:{q_cnt}") } else { String::new() };
         let s_tag = if s_cnt > 0 { format!(" │ steer:{s_cnt}") } else { String::new() };
+        let ctx_tag = if self.ctx_pct >= 1.0 {
+            format!(" · ctx:{:.0}%", self.ctx_pct)
+        } else {
+            String::new()
+        };
         let elapsed = self.phase_started.elapsed().as_secs_f64();
 
         let raw = if self.busy {
@@ -425,12 +496,12 @@ impl DockState {
                 )
             } else if elapsed >= 0.4 {
                 format!(
-                    " {spin} {} {elapsed:.1}s │ {} · {v_tag} (^O){s_tag}{q_tag}",
+                    " {spin} {} {elapsed:.1}s │ {}{ctx_tag} · {v_tag} (^O){s_tag}{q_tag}",
                     self.status_text, self.model_short
                 )
             } else {
                 format!(
-                    " {spin} {} │ {} · {v_tag} (^O){s_tag}{q_tag}",
+                    " {spin} {} │ {}{ctx_tag} · {v_tag} (^O){s_tag}{q_tag}",
                     self.status_text, self.model_short
                 )
             }
@@ -545,6 +616,9 @@ impl DockState {
     }
 }
 
+const MAX_HISTORY_ITEMS: usize = 200;
+const MAX_HISTORY_CHARS: usize = 4096;
+
 /// Thread-safe handle to the pinned DECSTBM bottom dock.
 pub struct DockTerminal {
     is_tty: bool,
@@ -552,7 +626,7 @@ pub struct DockTerminal {
     state: Arc<Mutex<DockState>>,
     typeahead: TypeaheadQueue,
     verbose: Arc<AtomicBool>,
-    history: Vec<String>,
+    history: VecDeque<String>,
     stop_tick: Arc<AtomicBool>,
     tick_thread: Option<JoinHandle<()>>,
 }
@@ -602,7 +676,7 @@ impl DockTerminal {
             })),
             typeahead: TypeaheadQueue::new(),
             verbose: Arc::new(AtomicBool::new(false)),
-            history: Vec::new(),
+            history: VecDeque::new(),
             stop_tick: Arc::new(AtomicBool::new(false)),
             tick_thread: None,
         }
@@ -655,7 +729,9 @@ impl DockTerminal {
         self.tick_thread = Some(thread::spawn(move || {
             let mut ticks = 0u32;
             while !stop_bg.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(180));
+                let is_busy_now = state_bg.lock().map(|s| s.busy).unwrap_or(false);
+                // Sleep 500ms while idle (near-zero CPU while reading/typing), 180ms while busy for smooth spinner.
+                thread::sleep(Duration::from_millis(if is_busy_now { 180 } else { 500 }));
                 if stop_bg.load(Ordering::Relaxed) || !active_bg.load(Ordering::Relaxed) {
                     break;
                 }
@@ -664,7 +740,7 @@ impl DockTerminal {
                 let mut need_refresh = false;
                 if let Ok(mut st) = state_bg.lock() {
                     #[cfg(unix)]
-                    if ticks.is_multiple_of(4) {
+                    if !is_busy_now || ticks.is_multiple_of(4) {
                         let (nc, nr) = tty_ffi::terminal_size();
                         if nr >= 10 && nc >= 28 && (nr != st.rows || nc != st.cols) {
                             st.rows = nr;
@@ -1007,7 +1083,8 @@ impl DockTerminal {
             let _ = out.flush();
         }
 
-        let render_box = |this: &Self, buf: &str, cursor: usize, scroll_top: &mut usize| {
+        let mut last_box_seq = String::new();
+        let render_box = |this: &Self, buf: &str, cursor: usize, scroll_top: &mut usize, last_seq: &mut String| {
             let cols = this.state.lock().map(|s| s.cols).unwrap_or(100).max(20);
             let (vlines, cur_row, cur_col) =
                 wrap_input_buffer(buf, cursor, cols, prompt_plain_len, cont_plain_len);
@@ -1023,7 +1100,7 @@ impl DockTerminal {
             if let Ok(st) = this.state.lock() {
                 let top_r = st.input_top_row();
                 let bot_r = st.bottom_border_row();
-                let mut seq = String::new();
+                let mut seq = String::with_capacity(vis_rows * 96);
                 for slot in 0..vis_rows {
                     let term_r = top_r + slot;
                     if term_r >= bot_r {
@@ -1040,17 +1117,22 @@ impl DockTerminal {
                 let park_r = (top_r + cur_row.saturating_sub(*scroll_top)).min(bot_r.saturating_sub(1));
                 let park_c = (cur_col + 1).min(cols);
                 seq.push_str(&format!("\x1b[{park_r};{park_c}H"));
-                let mut out = io::stdout().lock();
-                let _ = out.write_all(seq.as_bytes());
-                let _ = out.flush();
+                if seq != *last_seq {
+                    let mut out = io::stdout().lock();
+                    let _ = out.write_all(seq.as_bytes());
+                    let _ = out.flush();
+                    *last_seq = seq;
+                }
             }
         };
 
-        render_box(self, &buf, cursor, &mut scroll_top);
+        render_box(self, &buf, cursor, &mut scroll_top, &mut last_box_seq);
 
         let result: Option<String> = loop {
-            let Some(first_b) = tty_ffi::read_byte_poll(50) else {
-                continue;
+            let first_b = match tty_ffi::read_byte_poll(50) {
+                tty_ffi::ReadByte::Byte(b) => b,
+                tty_ffi::ReadByte::Timeout => continue,
+                tty_ffi::ReadByte::Eof => break None,
             };
             // Drain all immediately buffered stdin bytes (e.g. fast typing or multi-KB paste)
             // BEFORE calling `render_box` ONCE — eliminates O(N^2) paste freezes completely!
@@ -1211,13 +1293,20 @@ impl DockTerminal {
                 if burst_count >= 1024 {
                     break;
                 }
-                cur_opt = tty_ffi::read_byte_poll(0);
+                cur_opt = match tty_ffi::read_byte_poll(0) {
+                    tty_ffi::ReadByte::Byte(b) => Some(b),
+                    tty_ffi::ReadByte::Timeout => None,
+                    tty_ffi::ReadByte::Eof => {
+                        done = Some(None);
+                        break;
+                    }
+                };
             }
             if let Some(res) = done {
                 break res;
             }
             if dirty && (!in_paste || !tty_ffi::poll_stdin_ms(0)) {
-                render_box(self, &buf, cursor, &mut scroll_top);
+                render_box(self, &buf, cursor, &mut scroll_top, &mut last_box_seq);
             }
         };
 
@@ -1229,8 +1318,19 @@ impl DockTerminal {
         }
 
         if let Some(ref submitted) = result {
-            if !submitted.trim().is_empty() {
-                self.history.push(submitted.clone());
+            let trimmed = submitted.trim();
+            if !trimmed.is_empty() {
+                let capped: String = if submitted.chars().count() > MAX_HISTORY_CHARS {
+                    submitted.chars().take(MAX_HISTORY_CHARS).collect()
+                } else {
+                    submitted.clone()
+                };
+                if self.history.back().map(String::as_str) != Some(capped.as_str()) {
+                    if self.history.len() >= MAX_HISTORY_ITEMS {
+                        self.history.pop_front();
+                    }
+                    self.history.push_back(capped);
+                }
             }
             self.end_input_prompt(submitted);
         } else {
@@ -1267,8 +1367,10 @@ impl DockTerminal {
                     return;
                 };
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let Some(first_b) = tty_ffi::read_byte_poll(15) else {
-                        continue;
+                    let first_b = match tty_ffi::read_byte_poll(15) {
+                        tty_ffi::ReadByte::Byte(b) => b,
+                        tty_ffi::ReadByte::Timeout => continue,
+                        tty_ffi::ReadByte::Eof => break,
                     };
                     let mut touched = false;
                     let mut aborted = false;
@@ -1323,7 +1425,14 @@ impl DockTerminal {
                         if burst >= 512 {
                             break;
                         }
-                        cur_opt = tty_ffi::read_byte_poll(0);
+                        cur_opt = match tty_ffi::read_byte_poll(0) {
+                            tty_ffi::ReadByte::Byte(b) => Some(b),
+                            tty_ffi::ReadByte::Timeout => None,
+                            tty_ffi::ReadByte::Eof => {
+                                aborted = true;
+                                break;
+                            }
+                        };
                     }
                     if aborted {
                         break;

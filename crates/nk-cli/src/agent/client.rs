@@ -39,6 +39,9 @@ impl NkClient {
     pub fn new(base_url: String) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(4)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -166,7 +169,8 @@ impl NkClient {
             return Err(format!("server error {st}: {txt}"));
         }
 
-        let mut buf = String::new();
+        let mut buf = String::with_capacity(4096);
+        let mut batch_text = String::with_capacity(512);
         let mut content = String::new();
         let mut tc_map: Vec<ToolCallDelta> = Vec::new();
         let mut perf: Option<StreamPerf> = None;
@@ -199,7 +203,7 @@ impl NkClient {
             };
             buf.push_str(&String::from_utf8_lossy(&chunk));
             let mut consumed = 0usize;
-            let mut batch_text = String::new();
+            batch_text.clear();
             while let Some(rel) = buf[consumed..].find('\n') {
                 let line = buf[consumed..consumed + rel].trim();
                 consumed += rel + 1;
@@ -338,9 +342,16 @@ impl NkClient {
             }
             if consumed > 0 {
                 buf.drain(..consumed);
+                if buf.is_empty() && buf.capacity() > 65_536 {
+                    buf.shrink_to(4096);
+                }
             }
             if !batch_text.is_empty() {
                 on_text(&batch_text);
+                if batch_text.capacity() > 65_536 {
+                    batch_text.clear();
+                    batch_text.shrink_to(512);
+                }
             }
         }
 

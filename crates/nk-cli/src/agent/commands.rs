@@ -5,7 +5,8 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use super::client::NkClient;
-use super::theme::{self, BOLD, CYAN, DIM, GRAY, GREEN, RED, YELLOW};
+use super::config::format_ctx_short;
+use super::theme::{self, BOLD, CYAN, GRAY, GREEN, WHITE, YELLOW};
 
 pub async fn cmd_status(url: &str) -> Result<(), String> {
     let client = NkClient::new(url.to_string());
@@ -30,22 +31,63 @@ pub async fn cmd_diag(url: &str) -> Result<(), String> {
     let client = NkClient::new(url.to_string());
     let d = client.get_json("/api/diagnostics").await?;
     let backend = d.pointer("/backend/name").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let device = d.pointer("/backend/device").and_then(|v| v.as_str()).unwrap_or("");
     let isa = d.pointer("/backend/simd_isa").and_then(|v| v.as_str()).unwrap_or("");
     let ctx_mode = d.get("ctx_mode").and_then(|v| v.as_str()).unwrap_or("auto");
     let installed = d.get("installed_models").and_then(|v| v.as_u64()).unwrap_or(0);
     println!("{}", theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Diagnostics"));
-    println!("  Backend   : {} ({})", theme::paint(GREEN, backend), isa);
-    println!("  Ctx Mode  : {} | Installed models: {}", theme::paint(CYAN, ctx_mode), installed);
+    let hw_line = if device.is_empty() {
+        format!("{backend} ({isa})")
+    } else {
+        format!("{device} · {isa}")
+    };
+    println!("  Backend   : {}", theme::paint(GREEN, &hw_line));
+    println!(
+        "  Ctx Mode  : {} · Installed models: {}",
+        theme::paint(CYAN, ctx_mode),
+        theme::paint(WHITE, &installed.to_string())
+    );
     if let Some(lm) = d.get("loaded_model").filter(|v| !v.is_null()) {
         let name = lm.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-        let max_seq = lm.get("max_seq").and_then(|v| v.as_u64()).unwrap_or(0);
-        println!("  Loaded    : {} (max_seq={max_seq})", theme::paint(YELLOW, name));
+        let max_seq = lm
+            .get("max_seq")
+            .or_else(|| lm.get("max_seq_len"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let ctx_s = if max_seq > 0 {
+            format_ctx_short(max_seq as usize)
+        } else {
+            "?".into()
+        };
+        println!(
+            "  Loaded    : {} (ctx {})",
+            theme::paint(YELLOW, name),
+            theme::paint(CYAN, &ctx_s)
+        );
+    }
+    if let Some(nk) = d.get("nkstream").filter(|v| !v.is_null()) {
+        let t0 = nk.get("tier0_layers").and_then(|v| v.as_u64()).unwrap_or(0);
+        let t1 = nk.get("tier1_streamed_layers").and_then(|v| v.as_u64()).unwrap_or(0);
+        let used = nk.get("weights_vram_mb").and_then(|v| v.as_u64()).unwrap_or(0);
+        let tot = nk.get("vram_total_mb").and_then(|v| v.as_u64()).unwrap_or(0);
+        let placement = if t1 > 0 {
+            format!("GPU+RAM ({t0} GPU / {t1} CPU)")
+        } else {
+            format!("GPU ({t0} layers)")
+        };
+        println!(
+            "  Offload   : {} · VRAM {used}/{tot} MiB",
+            theme::paint(GREEN, &placement)
+        );
     }
     if let Some(sc) = d.get("scheduler") {
         let active = sc.get("active_requests").and_then(|v| v.as_u64()).unwrap_or(0);
         let queued = sc.get("queued_requests").and_then(|v| v.as_u64()).unwrap_or(0);
         let done = sc.get("total_completed").and_then(|v| v.as_u64()).unwrap_or(0);
-        println!("  Scheduler : active={active} queued={queued} completed={done}");
+        println!(
+            "  Scheduler : {}",
+            theme::paint(GRAY, &format!("active={active} queued={queued} completed={done}"))
+        );
     }
     Ok(())
 }
@@ -177,5 +219,4 @@ pub fn cmd_opencode_config(url: &str) {
         }
     });
     println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-    let _ = (DIM, RED);
 }

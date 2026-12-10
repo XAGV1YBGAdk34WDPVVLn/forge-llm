@@ -21,7 +21,6 @@ vulkan = ["nk-backend-vulkan/vulkan"]
 [dependencies]
 nk-core.workspace = true
 nk-gguf.workspace = true
-nk-safetensors.workspace = true
 nk-tokenizer.workspace = true
 nk-backend.workspace = true
 nk-backend-cpu.workspace = true

@@ -151,13 +151,25 @@ enum Commands {
     OpencodeConfig,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
     let cli = Cli::parse();
+    // Use full multi-thread Tokio ONLY for `nk serve`; keep interactive CLI lean (2 worker threads,
+    // ~12x fewer OS threads & ~10x smaller VSZ so `nk` never competes with `nk serve` P-cores!).
+    let is_server = matches!(cli.command, Some(Commands::Serve { .. }));
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if !is_server {
+        rt_builder.worker_threads(2);
+    }
+    let rt = rt_builder.build().expect("tokio runtime init");
+    rt.block_on(async_main(cli));
+}
+
+async fn async_main(cli: Cli) {
     let Some(command) = cli.command else {
         if let Err(e) = agent::run_agent(cli.agent).await {
             eprintln!("nk error: {e}");

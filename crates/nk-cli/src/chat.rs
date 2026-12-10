@@ -34,7 +34,7 @@ pub fn run_native_chat(
         "\x1b[1mNulKast-LLM Native Chat\x1b[0m | model=\x1b[36m{}\x1b[0m | ctx={} | backend={} ({})",
         model.config.name, model.config.max_seq_len, be_info.device, be_info.simd_isa
     );
-    println!("\x1b[2mCommands: /clear /stats /temp <f> /tokens <n> /system <text> /help /quit\x1b[0m");
+    println!("\x1b[38;5;250mCommands: /clear /stats /temp <f> /tokens <n> /system <text> /help /quit\x1b[0m");
 
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -68,7 +68,7 @@ pub fn run_native_chat(
                 "/clear" => {
                     history.clear();
                     cache.clear();
-                    println!("\x1b[2mCleared conversation and KV cache.\x1b[0m");
+                    println!("\x1b[38;5;250mCleared conversation and KV cache.\x1b[0m");
                 }
                 "/stats" => {
                     println!(
@@ -151,7 +151,7 @@ pub fn run_native_chat(
             .map_err(|e| format!("generation error: {e}"))?;
 
         println!(
-            "\n\x1b[2m[prefill: {:.1} tok/s (cached: {}) | decode: {:.1} tok/s | {} tok]\x1b[0m",
+            "\n\x1b[38;5;250m[prefill: {:.1} tok/s (cached: {}) | decode: {:.1} tok/s | {} tok]\x1b[0m",
             stats.prefill_tok_s(),
             stats.cached_prompt_tokens,
             stats.decode_tok_s(),

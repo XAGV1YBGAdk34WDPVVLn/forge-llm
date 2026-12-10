@@ -29,6 +29,13 @@ pub struct SessionStore {
     conn: Connection,
 }
 
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        // Keep SQLite WAL bounded cleanly across long multi-session runs.
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+}
+
 impl SessionStore {
     pub fn open_default() -> Result<Self, String> {
         let dir = nk_home_dir();
@@ -147,23 +154,25 @@ impl SessionStore {
         let content = msg
             .get("content")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
         let raw_json = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-        self.conn
-            .execute(
-                "INSERT INTO messages(session_id, role, content, raw_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![session_id, role, content, raw_json, now],
-            )
-            .map_err(|e| e.to_string())?;
-        let _ = self.conn.execute(
+        // Single transaction combines message insert + session timestamp update (halves WAL write barriers!).
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO messages(session_id, role, content, raw_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, role, content, raw_json, now],
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = tx.execute(
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
             params![now, session_id],
         );
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn load_messages(&self, session_id: &str) -> Result<Vec<serde_json::Value>, String> {
+        const MAX_LOAD_MSGS: usize = 120;
         let mut stmt = self
             .conn
             .prepare("SELECT raw_json FROM messages WHERE session_id = ?1 ORDER BY id ASC")
@@ -171,13 +180,32 @@ impl SessionStore {
         let rows = stmt
             .query_map(params![session_id], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut all = Vec::new();
         for raw in rows {
             let s = raw.map_err(|e| e.to_string())?;
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) {
-                out.push(val);
+                all.push(val);
             }
         }
+        // Cap resumed history to the latest 120 messages (preserving `messages[0]` system prompt)
+        // and strip old `<think>` blocks so `/continue` never floods RAM or context on resume.
+        let mut out = if all.len() > MAX_LOAD_MSGS {
+            let has_sys = all
+                .first()
+                .and_then(|m| m.get("role"))
+                .and_then(|r| r.as_str())
+                == Some("system");
+            let mut trimmed = Vec::with_capacity(MAX_LOAD_MSGS + 1);
+            if has_sys {
+                trimmed.push(all[0].clone());
+            }
+            let tail_start = all.len().saturating_sub(MAX_LOAD_MSGS);
+            trimmed.extend_from_slice(&all[tail_start..]);
+            trimmed
+        } else {
+            all
+        };
+        strip_completed_turn_thinking(&mut out);
         Ok(out)
     }
 

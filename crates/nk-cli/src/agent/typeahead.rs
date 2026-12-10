@@ -16,6 +16,9 @@ pub struct TypeaheadQueue {
     inner: Arc<Mutex<Inner>>,
 }
 
+const MAX_DRAFT_CHARS: usize = 8192;
+const MAX_QUEUE_ITEMS: usize = 32;
+
 impl TypeaheadQueue {
     pub fn new() -> Self {
         Self::default()
@@ -29,6 +32,9 @@ impl TypeaheadQueue {
                 let line = g.draft.trim().to_string();
                 g.draft.clear();
                 if !line.is_empty() {
+                    if g.queued.len() >= MAX_QUEUE_ITEMS {
+                        g.queued.pop_front();
+                    }
                     g.queued.push_back(line.clone());
                     return Some(line);
                 }
@@ -44,11 +50,15 @@ impl TypeaheadQueue {
                 None
             }
             '\t' => {
-                g.draft.push(' ');
+                if g.draft.chars().count() < MAX_DRAFT_CHARS {
+                    g.draft.push(' ');
+                }
                 None
             }
             c if !c.is_control() => {
-                g.draft.push(c);
+                if g.draft.chars().count() < MAX_DRAFT_CHARS {
+                    g.draft.push(c);
+                }
                 None
             }
             _ => None,
@@ -72,10 +82,16 @@ impl TypeaheadQueue {
         let draft = g.draft.trim().to_string();
         if !draft.is_empty() {
             g.draft.clear();
+            if g.steer.len() >= MAX_QUEUE_ITEMS {
+                g.steer.pop_front();
+            }
             g.steer.push_back(draft.clone());
             return Some(draft);
         }
         let q = g.queued.pop_front()?;
+        if g.steer.len() >= MAX_QUEUE_ITEMS {
+            g.steer.pop_front();
+        }
         g.steer.push_back(q.clone());
         Some(q)
     }

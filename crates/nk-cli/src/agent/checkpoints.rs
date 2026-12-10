@@ -49,11 +49,21 @@ impl TurnCheckpointer {
         };
         let mut out_pipe = child.stdout.take();
         let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
+            const MAX_UNTRACKED_BYTES: usize = 512 * 1024;
+            let mut captured = Vec::new();
             if let Some(ref mut p) = out_pipe {
-                let _ = p.read_to_end(&mut buf);
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = p.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if captured.len() < MAX_UNTRACKED_BYTES {
+                        let keep = (MAX_UNTRACKED_BYTES - captured.len()).min(n);
+                        captured.extend_from_slice(&chunk[..keep]);
+                    }
+                }
             }
-            buf
+            captured
         });
         // Never block the interactive CLI for more than 2 seconds on massive repos or WSL2 `/mnt/c` DrvFS!
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -76,8 +86,16 @@ impl TurnCheckpointer {
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
+            .take(4096)
             .map(str::to_string)
             .collect()
+    }
+
+    /// Release retained untracked file snapshot (e.g. on `/clear`).
+    pub fn clear(&mut self) {
+        self.untracked_before.clear();
+        self.had_snapshot = false;
+        self.turn_snapshotted = false;
     }
 
     /// O(1) start-of-turn marker: defers `git ls-files` until the first mutating tool runs so

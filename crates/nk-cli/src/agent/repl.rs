@@ -11,7 +11,7 @@ use super::config::{self, format_ctx_short, parse_ctx_value};
 use super::dock::DockTerminal;
 use super::mcp::McpManager;
 use super::session::{self, SessionStore};
-use super::theme::{self, BOLD, CYAN, GRAY, GREEN, MAGENTA, StreamColorizer, YELLOW};
+use super::theme::{self, BOLD, BORDER_GRAY, CYAN, GRAY, GREEN, MAGENTA, StreamColorizer, WHITE, YELLOW};
 use super::tools::{self, ActiveCommandHandle};
 use super::typeahead::TypeaheadQueue;
 use super::AgentArgs;
@@ -67,8 +67,13 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let mut cfg = config::load_config();
     let client = NkClient::new(args.url.clone());
 
-    // Resolve model: CLI flag (supports 1-based index!) > saved default > first installed model on :8205
-    let installed = client.list_models().await.unwrap_or_default();
+    // Fetch installed models and live diagnostics IN PARALLEL (cuts startup HTTP RTT in half!)
+    let (models_res, diag_res) = tokio::join!(
+        client.list_models(),
+        client.get_json("/api/diagnostics")
+    );
+    let installed = models_res.unwrap_or_default();
+    let mut diag = diag_res.ok();
     let mut model = args
         .model
         .clone()
@@ -77,13 +82,30 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         .or_else(|| installed.first().cloned())
         .unwrap_or_else(|| "qwen4-35b-a3b:q4_k_m".to_string());
 
-    // Apply CLI --ctx or saved ctx setting to live server if configured
+    // Apply CLI --ctx or saved ctx ONLY if it actually differs from the server's active config/loaded model
+    // (avoids needlessly unloading a 35GB model from VRAM when launching a second `nk` terminal!).
     if let Some(ref ctx_str) = args.ctx.clone().or_else(|| cfg.ctx.clone())
         && let Ok(parsed) = parse_ctx_value(ctx_str)
     {
-        let _ = client
-            .post_json("/api/config/ctx", &serde_json::json!({"max_ctx": parsed}))
-            .await;
+        let srv_override = diag
+            .as_ref()
+            .and_then(|d| d.get("max_ctx_override"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        let srv_loaded_max = diag
+            .as_ref()
+            .and_then(|d| d.pointer("/loaded_model/max_seq").and_then(|v| v.as_u64()))
+            .map(|n| n as usize);
+        let need_post = args.ctx.is_some()
+            || (parsed.is_some() && parsed != srv_override && parsed != srv_loaded_max);
+        if need_post
+            && client
+                .post_json("/api/config/ctx", &serde_json::json!({"max_ctx": parsed}))
+                .await
+                .is_ok()
+        {
+            diag = client.get_json("/api/diagnostics").await.ok();
+        }
     }
 
     let mut mode = args.mode.clone();
@@ -140,25 +162,37 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let typeahead = TypeaheadQueue::new();
     let active_cmd = ActiveCommandHandle::new();
 
-    let diag = client.get_json("/api/diagnostics").await.ok();
     let mut known_max_ctx: usize = diag
         .as_ref()
-        .and_then(|d| d.pointer("/loaded_model/max_seq_len").and_then(|v| v.as_u64()))
-        .or_else(|| {
-            diag.as_ref()
-                .and_then(|d| d.pointer("/ctx_configured").and_then(|v| v.as_u64()))
+        .and_then(|d| {
+            d.pointer("/loaded_model/max_seq")
+                .or_else(|| d.pointer("/loaded_model/max_seq_len"))
+                .or_else(|| d.pointer("/max_ctx_override"))
+                .and_then(|v| v.as_u64())
         })
         .map(|n| n as usize)
         .filter(|&n| n >= 1024)
         .unwrap_or(16384);
     let mut last_prompt_tokens: Option<usize> = None;
 
+    let build_tools = |m: &str, mcp_mgr: &McpManager| -> (Vec<serde_json::Value>, usize) {
+        if m != "agent" {
+            return (Vec::new(), 0);
+        }
+        let mut defs = tools::builtin_tool_schemas();
+        defs.extend_from_slice(mcp_mgr.tool_schemas());
+        let chars: usize = defs.iter().map(|t| t.to_string().len()).sum();
+        (defs, (chars / 3).max(400))
+    };
+    let (mut tool_defs, mut tool_schema_tokens) = build_tools(&mode, &mcp);
+
     // Single-shot `-p` execution
     if let Some(prompt) = args.prompt.clone() {
         run_agent_turn(
             &client,
             &model,
-            &mode,
+            &tool_defs,
+            tool_schema_tokens,
             auto_yes,
             &verbose,
             &workspace,
@@ -180,39 +214,58 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    // Print sleek header banner
-    let backend_s = diag
+    // Build crisp hardware/offload + context badge for the startup header card
+    let backend_raw = diag
         .as_ref()
         .and_then(|d| d.pointer("/backend/name").and_then(|v| v.as_str()))
         .unwrap_or("offline");
+    let tier0 = diag
+        .as_ref()
+        .and_then(|d| d.pointer("/nkstream/tier0_layers").and_then(|v| v.as_u64()));
+    let tier1 = diag
+        .as_ref()
+        .and_then(|d| d.pointer("/nkstream/tier1_streamed_layers").and_then(|v| v.as_u64()));
+    let hw_badge = match (backend_raw, tier0, tier1) {
+        ("offline", _, _) => "offline".to_string(),
+        (b, Some(t0), Some(t1)) if t1 > 0 => format!("{} GPU+RAM ({t0}/{t1})", b.to_ascii_uppercase()),
+        (b, Some(_), Some(0)) => format!("{} GPU", b.to_ascii_uppercase()),
+        (b, _, _) => b.to_ascii_uppercase(),
+    };
     let ctx_mode = diag
         .as_ref()
         .and_then(|d| d.get("ctx_mode").and_then(|v| v.as_str()))
         .unwrap_or("auto");
-    let ctx_num = diag
-        .as_ref()
-        .and_then(|d| d.pointer("/loaded_model/max_seq_len").and_then(|v| v.as_u64()))
-        .map(|n| format_ctx_short(n as usize))
-        .unwrap_or_else(|| ctx_mode.to_string());
+    let loaded_ctx = diag.as_ref().and_then(|d| {
+        d.pointer("/loaded_model/max_seq")
+            .or_else(|| d.pointer("/loaded_model/max_seq_len"))
+            .or_else(|| d.pointer("/max_ctx_override"))
+            .and_then(|v| v.as_u64())
+    });
+    let ctx_label = match loaded_ctx {
+        Some(n) if ctx_mode == "auto" => format!("{} (auto)", format_ctx_short(n as usize)),
+        Some(n) => format_ctx_short(n as usize),
+        None => ctx_mode.to_string(),
+    };
 
     // Activate the pinned DECSTBM bottom dock (top border + always-visible input box + bottom border + status bar)
     dock.start(typeahead.clone(), Arc::clone(&verbose));
 
+    let bar = theme::paint(CYAN, "┃");
+    let sep = theme::paint(BORDER_GRAY, " · ");
     println!(
-        "{}  {} · {} · ctx {} · effort {} · mode {} · session {}",
-        theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Native Rust CLI"),
-        theme::paint(GREEN, &short_model(&model)),
-        theme::paint(YELLOW, backend_s),
-        theme::paint(CYAN, &ctx_num),
+        "{bar} {}  {}{sep}{}{sep}ctx {}{sep}effort {}{sep}{}",
+        theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM"),
+        theme::paint(&format!("{BOLD}{GREEN}"), &short_model(&model)),
+        theme::paint(YELLOW, &hw_badge),
+        theme::paint(CYAN, &ctx_label),
         theme::paint(MAGENTA, &effort),
-        theme::paint(GREEN, &mode),
-        theme::paint(GRAY, &session_id)
+        theme::paint(WHITE, &mode),
     );
     println!(
-        "{}",
+        "{bar} {}\n",
         theme::paint(
             GRAY,
-            "Type /help · Enter queues while busy · ↑ recall · Alt-M steer · Ctrl-O expand · Esc stop · Ctrl-D exit"
+            "/help · Enter queues while busy · ↑ recall · Alt-M steer · ^O verbose · Esc stop · ^D exit"
         )
     );
 
@@ -241,6 +294,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 "/clear" => {
                     messages.truncate(1);
                     last_prompt_tokens = None;
+                    ckpt.clear();
                     dock.set_ctx_pct(0.0);
                     println!("{}", theme::ok_msg("Cleared conversation context."));
                 }
@@ -252,6 +306,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     } else {
                         "agent".to_string()
                     };
+                    let (defs, toks) = build_tools(&mode, &mcp);
+                    tool_defs = defs;
+                    tool_schema_tokens = toks;
                     dock.set_meta(short_model(&model), mode.clone());
                     println!("{}", theme::ok_msg(&format!("Mode -> {mode}")));
                 }
@@ -322,7 +379,27 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 "/ctx" => {
                     if arg.is_empty() {
                         match client.get_json("/api/config/ctx").await {
-                            Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+                            Ok(v) => {
+                                let cmode = v.get("ctx_mode").and_then(|x| x.as_str()).unwrap_or("auto");
+                                let ovr = v
+                                    .get("max_ctx_override")
+                                    .and_then(|x| x.as_u64())
+                                    .map(|n| format_ctx_short(n as usize))
+                                    .unwrap_or_else(|| "auto".into());
+                                let rec = v
+                                    .get("recommended_max_ctx")
+                                    .and_then(|x| x.as_u64())
+                                    .map(|n| format_ctx_short(n as usize))
+                                    .unwrap_or_else(|| "—".into());
+                                println!(
+                                    "  {} {} · override {} · recommended {} · active {}",
+                                    theme::paint(&format!("{BOLD}{CYAN}"), "Context:"),
+                                    theme::paint(WHITE, cmode),
+                                    theme::paint(YELLOW, &ovr),
+                                    theme::paint(GREEN, &rec),
+                                    theme::paint(CYAN, &format_ctx_short(known_max_ctx))
+                                );
+                            }
                             Err(e) => println!("{}", theme::err_msg(&e)),
                         }
                     } else {
@@ -509,6 +586,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 "/mcp" => {
                     if arg == "reload" {
                         mcp = McpManager::load_default();
+                        let (defs, toks) = build_tools(&mode, &mcp);
+                        tool_defs = defs;
+                        tool_schema_tokens = toks;
                     }
                     println!(
                         "MCP servers: {:?} ({} tools)",
@@ -537,10 +617,11 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         }
                     }
                 }
-                "/diag" => match client.get_json("/api/diagnostics").await {
-                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
-                    Err(e) => println!("{}", theme::err_msg(&e)),
-                },
+                "/diag" => {
+                    if let Err(e) = super::commands::cmd_diag(&args.url).await {
+                        println!("{}", theme::err_msg(&e));
+                    }
+                }
                 "/bench" => {
                     let target = if arg.is_empty() { model.as_str() } else { arg };
                     match client
@@ -559,7 +640,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         if let Err(e) = run_agent_turn(
             &client,
             &model,
-            &mode,
+            &tool_defs,
+            tool_schema_tokens,
             auto_yes,
             &verbose,
             &workspace,
@@ -594,7 +676,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
 async fn run_agent_turn(
     client: &NkClient,
     model: &str,
-    mode: &str,
+    tool_defs: &[serde_json::Value],
+    tool_schema_tokens: usize,
     auto_yes: bool,
     verbose: &Arc<AtomicBool>,
     workspace: &std::path::Path,
@@ -629,21 +712,6 @@ async fn run_agent_turn(
     {
         let _ = st.append_message(session_id, &user_msg);
     }
-
-    let mut tool_defs = if mode == "agent" {
-        tools::builtin_tool_schemas()
-    } else {
-        Vec::new()
-    };
-    if mode == "agent" {
-        tool_defs.extend_from_slice(mcp.tool_schemas());
-    }
-    let tool_schema_tokens: usize = if tool_defs.is_empty() {
-        0
-    } else {
-        let chars: usize = tool_defs.iter().map(|t| t.to_string().len()).sum();
-        (chars / 3).max(400)
-    };
 
     let active_detail = Arc::new(Mutex::new(String::new()));
 
@@ -688,13 +756,17 @@ async fn run_agent_turn(
             status_on_line.set(true);
         }
 
-        let max_toks = config::effort_max_tokens(effort);
+        let est_prompt = session::estimate_messages_tokens_with_tools(messages, tool_schema_tokens);
+        let eff_max = config::effort_max_tokens(effort);
+        let max_toks = (*known_max_ctx)
+            .saturating_sub(est_prompt)
+            .clamp(512, eff_max);
         let dock_cell = std::cell::RefCell::new(&mut *dock);
         let res = client
             .stream_chat(
                 model,
                 messages,
-                if tool_defs.is_empty() { None } else { Some(&tool_defs) },
+                if tool_defs.is_empty() { None } else { Some(tool_defs) },
                 0.4,
                 max_toks,
                 Some(effort),
@@ -774,12 +846,17 @@ async fn run_agent_turn(
                             d.set_status("Generating response...");
                             d.render_status_line(v_now, &ta_ref, true);
                         }
-                        if !printed_any.get() {
-                            print!("{} ", theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"));
-                            printed_any.set(true);
+                        {
+                            // Single atomic stdout lock+write+flush: eliminates LineWriter per-'\n' syscall
+                            // storm AND prevents tick_thread from interleaving `\x1b7..\x1b8` mid-chunk!
+                            let mut out = io::stdout().lock();
+                            if !printed_any.get() {
+                                let _ = write!(out, "{} ", theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"));
+                                printed_any.set(true);
+                            }
+                            let _ = out.write_all(rendered.as_bytes());
+                            let _ = out.flush();
                         }
-                        print!("{rendered}");
-                        let _ = io::stdout().flush();
                         ended_with_newline.set(rendered.ends_with('\n'));
                     } else if !v_now
                         && colorizer.is_in_think()
@@ -792,7 +869,7 @@ async fn run_agent_turn(
                             ended_with_newline.set(true);
                         }
                         let mut d = dock_cell.borrow_mut();
-                        d.set_status(&format!("thinking ({} tok)...", colorizer.think_chunks()));
+                        d.set_status(&format!("thinking (~{} tok)...", colorizer.think_est_tokens()));
                         d.render_status_line(false, &ta_ref, false);
                         if !dock_active {
                             status_on_line.set(true);
@@ -904,7 +981,10 @@ async fn run_agent_turn(
             let _ = st.append_message(session_id, &asst);
         }
 
-        // Execute each requested tool
+        // Execute each requested tool (reuse one hotkey guard across consecutive non-prompting tools
+        // so a 5-tool burst avoids 5 OS thread spawns + 10 raw-mode `tcsetattr` transitions!)
+        let tool_cancel = Arc::new(AtomicBool::new(false));
+        let mut tool_guard: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
         for tc in &turn.tool_calls {
             let parsed_args: serde_json::Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
@@ -913,6 +993,10 @@ async fn run_agent_turn(
                 ckpt.ensure_snapshot_before_write();
             }
             if is_write && !auto_yes {
+                if let Some((stop_flag, handle)) = tool_guard.take() {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    let _ = handle.join();
+                }
                 println!("{}", theme::tool_header(&tc.name, &tc.arguments));
                 print!("  Approve tool `{}`? [y/N] ", tc.name);
                 let _ = io::stdout().flush();
@@ -952,29 +1036,30 @@ async fn run_agent_turn(
             dock.set_status(&tool_status);
             dock.render_status_line(verbose.load(Ordering::Relaxed), typeahead, true);
 
-            let tool_cancel = Arc::new(AtomicBool::new(false));
-            let tool_guard = dock.spawn_stream_hotkey_guard(
-                Arc::clone(&tool_cancel),
-                Arc::clone(verbose),
-                typeahead.clone(),
-                active_cmd.clone(),
-                Arc::clone(&active_detail),
-            );
+            if tool_guard.is_none() {
+                tool_guard = dock.spawn_stream_hotkey_guard(
+                    Arc::clone(&tool_cancel),
+                    Arc::clone(verbose),
+                    typeahead.clone(),
+                    active_cmd.clone(),
+                    Arc::clone(&active_detail),
+                );
+            }
             let exec_res = if mcp.has_tool(&tc.name) {
                 mcp.call_tool(&tc.name, &parsed_args)
                     .map(|out| ("mcp ok".to_string(), out))
             } else {
                 tools::execute_tool(workspace, &tc.name, &parsed_args, Some(active_cmd))
             };
-            if let Some((stop_flag, handle)) = tool_guard {
-                stop_flag.store(true, Ordering::Relaxed);
-                let _ = handle.join();
-            }
             if !dock.is_dock_active() {
                 dock.clear_status_line();
             }
 
             if tool_cancel.load(Ordering::Relaxed) {
+                if let Some((stop_flag, handle)) = tool_guard.take() {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    let _ = handle.join();
+                }
                 typeahead.clear_all();
                 println!("{}", theme::warn_msg("Tool cancelled (Esc)."));
                 break;
@@ -993,8 +1078,7 @@ async fn run_agent_turn(
             };
             if verbose.load(Ordering::Relaxed) {
                 println!("{}", theme::tool_header(&tc.name, &summary));
-                let preview: String = output.chars().take(600).collect();
-                println!("{}", theme::paint(GRAY, &preview));
+                print!("{}", theme::tool_output_block(&output, 700));
             } else {
                 println!("{}", theme::tool_compact(&tc.name, &summary));
             }
@@ -1011,6 +1095,10 @@ async fn run_agent_turn(
             {
                 let _ = st.append_message(session_id, &tool_msg);
             }
+        }
+        if let Some((stop_flag, handle)) = tool_guard.take() {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = handle.join();
         }
 
         // Inject any Alt-M live steering messages right after the tool step so the model works them in!
@@ -1034,27 +1122,36 @@ async fn run_agent_turn(
 }
 
 fn print_help() {
+    let hdr = |title: &str| theme::paint(&format!("{BOLD}{CYAN}"), title);
+    let row = |cmd: &str, desc: &str| {
+        format!(
+            "  {}  {}",
+            theme::paint(YELLOW, &format!("{cmd:<24}")),
+            theme::paint(WHITE, desc)
+        )
+    };
     println!(
-        "{}\n\
-         /model [name]      Switch & persist default model\n\
-         /list              List installed models\n\
-         /pull <spec>       Pull Ollama or HF model\n\
-         /rm <name>         Delete model\n\
-         /ctx [auto|32k]    Inspect or set context window\n\
-         /effort [off|low|medium|high|xhigh]  Set reasoning depth (alias: /think)\n\
-         /mode [agent|ask]  Toggle workspace tools\n\
-         /diff / /undo      Inspect or revert last turn's git changes\n\
-         /parallel a ; b    Run parallel subagents\n\
-         /mcp [reload]      Show/reload stdio MCP servers (~/.nk/mcp.json)\n\
-         /image <path>      Attach image to next prompt\n\
-         /shake / /compact  Mask old tool outputs / compact conversation\n\
-         /sessions          List recent SQLite sessions\n\
-         /continue / /resume [id]  Resume a session\n\
-         /history <q>       FTS5 search past turns (/turn <id> to read)\n\
-         /btw <question>    Side tangent without polluting context\n\
-         /verbose / /yes    Toggle verbose output / auto-approve\n\
-         /diag / /bench     Server diagnostics / speed benchmark\n\
-         /clear / /exit     Reset context / quit",
-        theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Native Rust CLI Commands:")
+        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        hdr("Models & Engine"),
+        row("/model [#|name]", "Switch & save default model"),
+        row("/list", "List installed local models"),
+        row("/pull <spec>", "Pull Ollama or Hugging Face GGUF"),
+        row("/rm <# | name>", "Delete an installed model"),
+        row("/ctx [auto|16k|32k|64k]", "Show or set context window"),
+        row("/effort [off..xhigh]", "Set reasoning effort (alias: /think)"),
+        hdr("Context & Sessions"),
+        row("/shake | /compact", "Mask old tools | summarize earlier turns"),
+        row("/sessions", "List recent SQLite sessions"),
+        row("/continue | /resume", "Resume latest or named session"),
+        row("/history <query>", "FTS5 search verbatim history (/turn <id>)"),
+        row("/btw <question>", "Side tangent without polluting context"),
+        row("/clear", "Reset current conversation context"),
+        hdr("Workflow & Controls"),
+        row("/mode [agent|ask]", "Toggle workspace tools"),
+        row("/diff | /undo", "Inspect or revert git edits from last turn"),
+        row("/parallel a ; b", "Run parallel subagents"),
+        row("/mcp [reload] | /image", "Reload MCP tools | attach image"),
+        row("/verbose | /yes", "Toggle verbose (^O) | auto-approve tools"),
+        row("/diag | /bench | /exit", "Diagnostics | speed bench | quit"),
     );
 }

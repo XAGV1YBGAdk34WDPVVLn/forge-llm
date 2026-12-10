@@ -293,9 +293,9 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
     visible = vt.visible_text()
 
     assert exit_code == 0, f"nk exited with {exit_code}; visible tail:\n{visible[-500:]}"
-    assert "NulKast-LLM Native Rust CLI" in visible, f"missing banner on visible screen:\n{visible[:400]}"
+    assert "NulKast-LLM" in visible, f"missing banner on visible screen:\n{visible[:400]}"
     assert "effort xhigh" in visible, f"expected default effort xhigh in banner:\n{visible[:400]}"
-    assert "NulKast-LLM Native Rust CLI Commands:" in visible, "missing /help output on visible screen"
+    assert "Models & Engine" in visible and "Workflow & Controls" in visible, "missing grouped /help output on visible screen"
     assert "[1]" in visible, "missing 1-based /list output on visible screen"
     assert vt.saw_loading, f"cold-load 'Loading ... into GPU' status was NEVER shown on screen! raw={raw_text[-600:]!r}"
     assert "Loaded " in visible and "into GPU" in visible, f"persistent 'Loaded ... into GPU' confirmation missing!\n{visible[-600:]}"

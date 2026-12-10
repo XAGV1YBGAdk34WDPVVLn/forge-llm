@@ -74,9 +74,32 @@ pub fn tool_compact(name: &str, summary: &str) -> String {
     format!(
         "  {} {} {}",
         paint(c, "▸"),
-        paint(c, name),
+        paint(&format!("{BOLD}{c}"), name),
         paint(GRAY, summary)
     )
+}
+
+/// Format verbose tool output with a clean left gutter (`│`) and truncation badge.
+pub fn tool_output_block(output: &str, max_chars: usize) -> String {
+    let total = output.chars().count();
+    let shown: String = output.chars().take(max_chars).collect();
+    let mut out = String::with_capacity(shown.len() + 128);
+    let gutter = paint(BORDER_GRAY, "  │ ");
+    for line in shown.lines() {
+        out.push_str(&gutter);
+        out.push_str(&paint(GRAY, line));
+        out.push('\n');
+    }
+    if total > max_chars {
+        let omitted = total - max_chars;
+        out.push_str(&gutter);
+        out.push_str(&paint(
+            BORDER_GRAY,
+            &format!("… (+{omitted} chars omitted; use /history to inspect)"),
+        ));
+        out.push('\n');
+    }
+    out
 }
 
 pub fn ok_msg(msg: &str) -> String {
@@ -133,15 +156,21 @@ pub fn perf_footer(gen_toks: usize, tok_s: f64, prompt_toks: usize, max_ctx: usi
 }
 
 /// Zero-latency token-by-token streaming Markdown + `<think>` ANSI colorizer.
-/// Never buffers whole lines — flushes every visible character immediately.
+/// Renders headings, `**bold**`, `` `inline code` ``, ` ```lang ` code fences, cyan list bullets,
+/// and framed `<think>` blocks without buffering whole lines or repeating ANSI codes per token.
 #[derive(Debug)]
 pub struct StreamColorizer {
     in_code_fence: bool,
+    in_fence_lang: bool,
     in_inline: bool,
     in_heading: bool,
+    in_bold: bool,
+    pending_star: bool,
+    pending_bullet: Option<char>,
     in_think: bool,
+    think_header_emitted: bool,
     prose_color_active: bool,
-    think_chunks: usize,
+    think_bytes: usize,
     at_line_start: bool,
     fence_buf: String,
     tag_buf: String,
@@ -157,11 +186,16 @@ impl StreamColorizer {
     pub fn new() -> Self {
         Self {
             in_code_fence: false,
+            in_fence_lang: false,
             in_inline: false,
             in_heading: false,
+            in_bold: false,
+            pending_star: false,
+            pending_bullet: None,
             in_think: false,
+            think_header_emitted: false,
             prose_color_active: false,
-            think_chunks: 0,
+            think_bytes: 0,
             at_line_start: true,
             fence_buf: String::new(),
             tag_buf: String::new(),
@@ -172,8 +206,8 @@ impl StreamColorizer {
         self.in_think
     }
 
-    pub fn think_chunks(&self) -> usize {
-        self.think_chunks
+    pub fn think_est_tokens(&self) -> usize {
+        (self.think_bytes / 4).max(usize::from(self.think_bytes > 0))
     }
 
     fn trailing_tag_prefix_len(text: &str, tags: &[&str]) -> usize {
@@ -244,7 +278,7 @@ impl StreamColorizer {
                 let hold = Self::trailing_tag_prefix_len(&self.tag_buf, CLOSE);
                 let safe = self.tag_buf.len() - hold;
                 if safe > 0 {
-                    self.think_chunks += 1;
+                    self.think_bytes += safe;
                     if verbose {
                         think_text.push_str(&self.tag_buf[..safe]);
                     }
@@ -255,9 +289,79 @@ impl StreamColorizer {
         }
 
         let mut out = String::new();
+        let mut closed_think_now = false;
+
+        while !self.tag_buf.is_empty() {
+            if !self.in_think {
+                // Strip stray closing tags if a template prefilled `<think>` without echoing it.
+                if let Some((cidx, ctag)) = CLOSE
+                    .iter()
+                    .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
+                    .min_by_key(|(i, _)| *i)
+                    && OPEN.iter().all(|&o| self.tag_buf.find(o).is_none_or(|oi| cidx < oi))
+                {
+                    visible.push_str(&self.tag_buf[..cidx]);
+                    self.tag_buf.drain(..cidx + ctag.len());
+                    continue;
+                }
+                if let Some((idx, tag)) = OPEN
+                    .iter()
+                    .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
+                    .min_by_key(|(i, _)| *i)
+                {
+                    visible.push_str(&self.tag_buf[..idx]);
+                    self.tag_buf.drain(..idx + tag.len());
+                    self.in_think = true;
+                    continue;
+                }
+                let hold = Self::trailing_tag_prefix_len(&self.tag_buf, OPEN)
+                    .max(Self::trailing_tag_prefix_len(&self.tag_buf, CLOSE));
+                let safe = self.tag_buf.len() - hold;
+                if safe > 0 {
+                    visible.push_str(&self.tag_buf[..safe]);
+                    self.tag_buf.drain(..safe);
+                }
+                break;
+            } else {
+                if let Some((idx, tag)) = CLOSE
+                    .iter()
+                    .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
+                    .min_by_key(|(i, _)| *i)
+                {
+                    if verbose {
+                        think_text.push_str(&self.tag_buf[..idx]);
+                    }
+                    self.tag_buf.drain(..idx + tag.len());
+                    self.in_think = false;
+                    closed_think_now = true;
+                    continue;
+                }
+                let hold = Self::trailing_tag_prefix_len(&self.tag_buf, CLOSE);
+                let safe = self.tag_buf.len() - hold;
+                if safe > 0 {
+                    self.think_bytes += safe;
+                    if verbose {
+                        think_text.push_str(&self.tag_buf[..safe]);
+                    }
+                    self.tag_buf.drain(..safe);
+                }
+                break;
+            }
+        }
+
         if !think_text.is_empty() {
+            if !self.think_header_emitted {
+                self.think_header_emitted = true;
+                out.push_str(&paint(BORDER_GRAY, "\n  ╭─ thinking\n"));
+            }
             out.push_str(&paint(THINK_COLOR, &think_text));
             self.prose_color_active = false;
+        }
+        if closed_think_now && self.think_header_emitted {
+            self.think_header_emitted = false;
+            out.push_str(&paint(BORDER_GRAY, "\n  ╰─\n"));
+            self.prose_color_active = false;
+            self.at_line_start = true;
         }
         if !visible.is_empty() {
             out.push_str(&self.colorize_chars(&visible));
@@ -277,6 +381,17 @@ impl StreamColorizer {
                 out.push_str(&self.colorize_chars(&rem));
             }
         }
+        if self.think_header_emitted {
+            self.think_header_emitted = false;
+            out.push_str(&paint(BORDER_GRAY, "\n  ╰─\n"));
+        }
+        if let Some(b) = self.pending_bullet.take() {
+            out.push(b);
+        }
+        if self.pending_star {
+            self.pending_star = false;
+            out.push('*');
+        }
         if !self.fence_buf.is_empty() {
             out.push_str(&std::mem::take(&mut self.fence_buf));
         }
@@ -284,8 +399,10 @@ impl StreamColorizer {
             out.push_str(RESET);
         }
         self.in_code_fence = false;
+        self.in_fence_lang = false;
         self.in_inline = false;
         self.in_heading = false;
+        self.in_bold = false;
         self.prose_color_active = false;
         self.at_line_start = true;
         out
@@ -297,11 +414,72 @@ impl StreamColorizer {
         }
         let mut out = String::with_capacity(text.len() + 24);
         // Emit crisp bright-white prose ONCE when entering prose (never repeat `\x1b[97m` on every 2-byte token!).
-        if !self.prose_color_active && !self.in_code_fence && !self.in_inline && !self.in_heading {
+        if !self.prose_color_active
+            && !self.in_code_fence
+            && !self.in_inline
+            && !self.in_heading
+            && !self.in_bold
+        {
             out.push_str(WHITE);
             self.prose_color_active = true;
         }
         for ch in text.chars() {
+            // Handle 1-char line-start bullet lookahead (`- ` or `* `)
+            if let Some(bch) = self.pending_bullet.take() {
+                if ch == ' ' {
+                    out.push_str(CYAN);
+                    out.push_str("• ");
+                    out.push_str(WHITE);
+                    self.prose_color_active = true;
+                    self.at_line_start = false;
+                    continue;
+                } else if bch == '*' && ch == '*' {
+                    // Line started with `**bold**`!
+                    self.in_bold = !self.in_bold;
+                    self.at_line_start = false;
+                    if self.in_bold {
+                        out.push_str(BOLD);
+                        out.push_str(WHITE);
+                        self.prose_color_active = false;
+                    } else {
+                        out.push_str(RESET);
+                        out.push_str(WHITE);
+                        self.prose_color_active = true;
+                    }
+                    continue;
+                } else {
+                    out.push(bch);
+                    self.at_line_start = false;
+                    // Fall through to process `ch` normally.
+                }
+            }
+
+            // Handle 1-char `*` lookahead for `**bold**`
+            if self.pending_star {
+                self.pending_star = false;
+                if ch == '*' {
+                    self.in_bold = !self.in_bold;
+                    if self.in_bold {
+                        out.push_str(BOLD);
+                        out.push_str(WHITE);
+                        self.prose_color_active = false;
+                    } else {
+                        out.push_str(RESET);
+                        if self.in_heading {
+                            out.push_str(BOLD);
+                            out.push_str(BLUE);
+                        } else {
+                            out.push_str(WHITE);
+                            self.prose_color_active = true;
+                        }
+                    }
+                    continue;
+                } else {
+                    out.push('*');
+                    // Fall through to process `ch` normally.
+                }
+            }
+
             if self.at_line_start && ch == '`' {
                 self.fence_buf.push('`');
                 if self.fence_buf == "```" {
@@ -309,12 +487,13 @@ impl StreamColorizer {
                     self.in_code_fence = !self.in_code_fence;
                     self.at_line_start = false;
                     if self.in_code_fence {
+                        self.in_fence_lang = true;
                         out.push_str(BORDER_GRAY);
                         out.push_str("```");
-                        out.push_str(RESET);
-                        out.push_str(BRIGHT_CYAN);
+                        out.push_str(YELLOW);
                         self.prose_color_active = false;
                     } else {
+                        self.in_fence_lang = false;
                         out.push_str(RESET);
                         out.push_str(BORDER_GRAY);
                         out.push_str("```");
@@ -347,10 +526,15 @@ impl StreamColorizer {
                 }
             }
             if ch == '\n' {
-                if self.in_heading || self.in_inline {
+                if self.in_fence_lang {
+                    self.in_fence_lang = false;
+                    out.push('\n');
+                    out.push_str(BRIGHT_CYAN);
+                } else if self.in_heading || self.in_inline || self.in_bold {
                     out.push_str(RESET);
                     self.in_heading = false;
                     self.in_inline = false;
+                    self.in_bold = false;
                     out.push('\n');
                     if self.in_code_fence {
                         out.push_str(BRIGHT_CYAN);
@@ -375,7 +559,15 @@ impl StreamColorizer {
                 out.push('#');
                 continue;
             }
+            if self.at_line_start && !self.in_code_fence && !self.in_inline && matches!(ch, '-' | '*') {
+                self.pending_bullet = Some(ch);
+                continue;
+            }
             self.at_line_start = false;
+            if !self.in_code_fence && !self.in_inline && ch == '*' {
+                self.pending_star = true;
+                continue;
+            }
             if !self.in_code_fence && ch == '`' {
                 self.in_inline = !self.in_inline;
                 if self.in_inline {
@@ -385,8 +577,13 @@ impl StreamColorizer {
                 } else {
                     out.push('`');
                     out.push_str(RESET);
-                    out.push_str(WHITE);
-                    self.prose_color_active = true;
+                    if self.in_bold {
+                        out.push_str(BOLD);
+                        out.push_str(WHITE);
+                    } else {
+                        out.push_str(WHITE);
+                        self.prose_color_active = true;
+                    }
                 }
                 continue;
             }
@@ -430,5 +627,12 @@ mod tests {
         assert!(first.contains(WHITE));
         assert!(!second.contains(WHITE), "redundant WHITE emitted on token 2: {second:?}");
         assert!(!third.contains(WHITE), "redundant WHITE emitted on token 3: {third:?}");
+
+        // Verify **bold**, cyan bullets, and code fence language highlighting
+        let mut c3 = StreamColorizer::new();
+        let md = c3.push("**Key:**\n- item one\n```rust\nfn f() {}\n```\n", false);
+        assert!(md.contains(BOLD) && !md.contains("**"), "bold delimiters should render cleanly: {md:?}");
+        assert!(md.contains("• "), "bullet marker should render as cyan dot: {md:?}");
+        assert!(md.contains(YELLOW) && md.contains("rust"), "fence language should be highlighted: {md:?}");
     }
 }
