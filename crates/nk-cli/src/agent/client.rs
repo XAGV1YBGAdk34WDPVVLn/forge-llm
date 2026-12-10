@@ -171,17 +171,27 @@ impl NkClient {
         let mut tc_map: Vec<ToolCallDelta> = Vec::new();
         let mut perf: Option<StreamPerf> = None;
         let mut cancelled = false;
+        let mut saw_done = false;
 
-        loop {
+        'outer: loop {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
-            let next_chunk = tokio::select! {
-                res = resp.chunk() => res.map_err(|e| e.to_string())?,
-                _ = tokio::time::sleep(Duration::from_millis(120)) => {
-                    on_tick();
-                    continue;
+            // Pin `resp.chunk()` across 120ms tick/cancel checks so the underlying HTTP body future
+            // is NEVER dropped/recreated mid-prefill.
+            let chunk_fut = resp.chunk();
+            tokio::pin!(chunk_fut);
+            let next_chunk = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break 'outer;
+                }
+                tokio::select! {
+                    res = &mut chunk_fut => break res.map_err(|e| e.to_string())?,
+                    _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                        on_tick();
+                    }
                 }
             };
             let Some(chunk) = next_chunk else {
@@ -195,7 +205,11 @@ impl NkClient {
                     continue;
                 };
                 let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
+                if data.is_empty() {
+                    continue;
+                }
+                if data == "[DONE]" {
+                    saw_done = true;
                     continue;
                 }
                 let Ok(evt) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -315,9 +329,16 @@ impl NkClient {
             }
         }
 
+        let tool_calls: Vec<ToolCallDelta> = tc_map.into_iter().filter(|t| !t.name.is_empty()).collect();
+        if !cancelled && !saw_done && content.is_empty() && tool_calls.is_empty() && perf.is_none() {
+            return Err(
+                "server closed SSE stream before responding (run `docker logs --tail 30 nulkast-llm-ui` — possible GPU OOM, CUDA fault, or container restart)".into()
+            );
+        }
+
         Ok(StreamTurnResult {
             content,
-            tool_calls: tc_map.into_iter().filter(|t| !t.name.is_empty()).collect(),
+            tool_calls,
             perf,
             cancelled,
         })
