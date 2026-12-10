@@ -11,7 +11,7 @@ use super::config::{self, format_ctx_short, parse_ctx_value};
 use super::dock::DockTerminal;
 use super::mcp::McpManager;
 use super::session::{self, SessionStore};
-use super::theme::{self, BOLD, CYAN, DIM, GRAY, GREEN, MAGENTA, StreamColorizer, YELLOW};
+use super::theme::{self, BOLD, CYAN, GRAY, GREEN, MAGENTA, StreamColorizer, YELLOW};
 use super::tools::{self, ActiveCommandHandle};
 use super::typeahead::TypeaheadQueue;
 use super::AgentArgs;
@@ -197,7 +197,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     println!(
         "{}",
         theme::paint(
-            &format!("{DIM}{GRAY}"),
+            GRAY,
             "Type /help · Enter queues while busy · ↑ recall · Alt-M steer · Ctrl-O expand · Esc stop · Ctrl-D exit"
         )
     );
@@ -735,7 +735,7 @@ async fn run_agent_turn(
                             d.render_status_line(v_now, &ta_ref, true);
                         }
                         if !printed_any.get() {
-                            print!("{} ", theme::paint(GREEN, "nk ›"));
+                            print!("{} ", theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"));
                             printed_any.set(true);
                         }
                         print!("{rendered}");
@@ -771,7 +771,7 @@ async fn run_agent_turn(
         let tail = colorizer.flush(verbose.load(Ordering::Relaxed));
         if !tail.is_empty() {
             if !printed_any.get() {
-                print!("{} ", theme::paint(GREEN, "nk ›"));
+                print!("{} ", theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"));
                 printed_any.set(true);
             }
             print!("{tail}");

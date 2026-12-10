@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::theme::{self, BOLD, CYAN, DIM, GREEN, MAGENTA, RESET, YELLOW};
+use super::theme::{self, BOLD, BORDER_GRAY, CYAN, GRAY, GREEN, MAGENTA, RESET, WHITE, YELLOW};
 use super::tools::ActiveCommandHandle;
 use super::typeahead::TypeaheadQueue;
 
@@ -421,7 +421,7 @@ impl DockState {
         } else if self.reading_input {
             CYAN
         } else {
-            DIM
+            BORDER_GRAY
         };
         let rule = format!("{border_color}{}{RESET}", "─".repeat(rule_len));
         let top_border = if s_cnt > 0 {
@@ -438,11 +438,12 @@ impl DockState {
 
         let status_plain = self.format_status_line(verbose, typeahead);
         let low = status_plain.to_ascii_lowercase();
-        let status_color = if self.busy {
+        // High-contrast bold black text on bright color pill (WCAG AAA on #000000 black backgrounds).
+        let status_style = if self.busy {
             if self.status_text.starts_with("Loading") || self.status_text.starts_with("Queued") {
-                "\x1b[1;33m"
+                "\x1b[1;30;103m"
             } else if low.contains("subagent") || low.contains("sub:") {
-                MAGENTA
+                "\x1b[1;30;105m"
             } else if low.contains("cmd:")
                 || low.contains("read_file:")
                 || low.contains("edit_file:")
@@ -451,18 +452,18 @@ impl DockState {
                 || low.contains("list_dir:")
                 || low.contains("tool:")
             {
-                YELLOW
+                "\x1b[1;30;103m"
             } else {
-                CYAN
+                "\x1b[1;30;106m"
             }
         } else if q_cnt > 0 {
-            YELLOW
+            "\x1b[1;30;103m"
         } else {
-            GREEN
+            "\x1b[1;30;102m"
         };
         let pad_len = rule_len.saturating_sub(status_plain.chars().count());
         let status_bar = format!(
-            "\x1b[7m{status_color}{status_plain}{}{RESET}",
+            "{status_style}{status_plain}{}{RESET}",
             " ".repeat(pad_len)
         );
 
@@ -470,7 +471,7 @@ impl DockState {
             String::new()
         } else {
             let (input_plain, has_draft) = self.format_input_line(typeahead);
-            let inp_color = if has_draft { GREEN } else { DIM };
+            let inp_color = if has_draft { GREEN } else { GRAY };
             format!(
                 "\x1b[{};1H\x1b[2K{inp_color}{input_plain}{RESET}",
                 self.input_top_row()
@@ -864,10 +865,10 @@ impl DockTerminal {
             if !submitted.trim().is_empty() {
                 let mut lines = submitted.lines();
                 if let Some(first) = lines.next() {
-                    seq.push_str(&format!("\n{BOLD}{CYAN}you ›{RESET} {first}\n"));
+                    seq.push_str(&format!("\n{BOLD}{CYAN}you ›{RESET} {WHITE}{first}{RESET}\n"));
                 }
                 for extra in lines {
-                    seq.push_str(&format!("{DIM}    │{RESET} {extra}\n"));
+                    seq.push_str(&format!("{BORDER_GRAY}    │{RESET} {WHITE}{extra}{RESET}\n"));
                 }
             }
             let mut out = io::stdout().lock();
@@ -926,9 +927,9 @@ impl DockTerminal {
             return Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) });
         };
 
-        let prompt_ansi = format!("{BOLD}{CYAN} › {RESET}");
+        let prompt_ansi = format!("{BOLD}{CYAN} › {RESET}{WHITE}");
         let prompt_plain_len = 3usize;
-        let cont_ansi = format!("{DIM} · {RESET}");
+        let cont_ansi = format!("{BORDER_GRAY} · {RESET}{WHITE}");
         let cont_plain_len = 3usize;
 
         let mut buf = prefill.to_string();

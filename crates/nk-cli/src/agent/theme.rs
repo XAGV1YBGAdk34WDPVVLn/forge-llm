@@ -5,16 +5,25 @@ use std::sync::OnceLock;
 
 pub const RESET: &str = "\x1b[0m";
 pub const BOLD: &str = "\x1b[1m";
+#[allow(dead_code)]
 pub const DIM: &str = "\x1b[2m";
+#[allow(dead_code)]
 pub const ITALIC: &str = "\x1b[3m";
-pub const CYAN: &str = "\x1b[36m";
+pub const WHITE: &str = "\x1b[97m";
+pub const CYAN: &str = "\x1b[96m";
 pub const BRIGHT_CYAN: &str = "\x1b[96m";
-pub const BLUE: &str = "\x1b[94m";
+pub const BLUE: &str = "\x1b[38;5;117m";
 pub const GREEN: &str = "\x1b[92m";
+pub const SOFT_GREEN: &str = "\x1b[38;5;114m";
 pub const YELLOW: &str = "\x1b[93m";
 pub const MAGENTA: &str = "\x1b[95m";
 pub const RED: &str = "\x1b[91m";
-pub const GRAY: &str = "\x1b[90m";
+/// High-contrast light silver (legible on pure black backgrounds — never dark ANSI 90!).
+pub const GRAY: &str = "\x1b[38;5;250m";
+/// Soft steel gray for subtle borders & fence markers (still clearly visible on #000000).
+pub const BORDER_GRAY: &str = "\x1b[38;5;245m";
+/// Readable soft lavender italic for `<think>` reasoning blocks on black backgrounds.
+pub const THINK_COLOR: &str = "\x1b[3;38;5;147m";
 
 pub fn color_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -71,7 +80,7 @@ pub fn tool_compact(name: &str, summary: &str) -> String {
 }
 
 pub fn ok_msg(msg: &str) -> String {
-    format!("{} {}", paint(GREEN, "✓"), msg)
+    format!("{} {}", paint(&format!("{BOLD}{GREEN}"), "✓"), paint(WHITE, msg))
 }
 
 pub fn warn_msg(msg: &str) -> String {
@@ -115,12 +124,12 @@ pub fn perf_footer(gen_toks: usize, tok_s: f64, prompt_toks: usize, max_ctx: usi
     } else if pct >= 60.0 {
         YELLOW
     } else {
-        GREEN
+        SOFT_GREEN
     };
     let stats = format!(
         "{gen_toks} tok · {tok_s:.1} tok/s · ctx {prompt_toks}/{max_ctx} ({pct:.0}%)"
     );
-    paint(&format!("{DIM}{ctx_col}"), &format!("  [{stats}]"))
+    paint(ctx_col, &format!("  [{stats}]"))
 }
 
 /// Zero-latency token-by-token streaming Markdown + `<think>` ANSI colorizer.
@@ -245,7 +254,7 @@ impl StreamColorizer {
 
         let mut out = String::new();
         if !think_text.is_empty() {
-            out.push_str(&paint(&format!("{DIM}{ITALIC}{GRAY}"), &think_text));
+            out.push_str(&paint(THINK_COLOR, &think_text));
         }
         if !visible.is_empty() {
             out.push_str(&self.colorize_chars(&visible));
@@ -259,7 +268,7 @@ impl StreamColorizer {
         if !rem.is_empty() {
             if self.in_think {
                 if verbose {
-                    out.push_str(&paint(&format!("{DIM}{ITALIC}{GRAY}"), &rem));
+                    out.push_str(&paint(THINK_COLOR, &rem));
                 }
             } else {
                 out.push_str(&self.colorize_chars(&rem));
@@ -268,7 +277,7 @@ impl StreamColorizer {
         if !self.fence_buf.is_empty() {
             out.push_str(&std::mem::take(&mut self.fence_buf));
         }
-        if color_enabled() && (self.in_code_fence || self.in_inline || self.in_heading) {
+        if color_enabled() {
             out.push_str(RESET);
         }
         self.in_code_fence = false;
@@ -282,7 +291,11 @@ impl StreamColorizer {
         if !color_enabled() {
             return text.to_string();
         }
-        let mut out = String::with_capacity(text.len() + 16);
+        let mut out = String::with_capacity(text.len() + 24);
+        // Ensure crisp bright-white prose on black backgrounds (never dim/dark-grey terminal defaults).
+        if !self.in_code_fence && !self.in_inline && !self.in_heading {
+            out.push_str(WHITE);
+        }
         for ch in text.chars() {
             if self.at_line_start && ch == '`' {
                 self.fence_buf.push('`');
@@ -291,13 +304,16 @@ impl StreamColorizer {
                     self.in_code_fence = !self.in_code_fence;
                     self.at_line_start = false;
                     if self.in_code_fence {
-                        out.push_str(DIM);
-                        out.push_str("```");
-                        out.push_str(BRIGHT_CYAN);
-                    } else {
-                        out.push_str(DIM);
+                        out.push_str(BORDER_GRAY);
                         out.push_str("```");
                         out.push_str(RESET);
+                        out.push_str(BRIGHT_CYAN);
+                    } else {
+                        out.push_str(RESET);
+                        out.push_str(BORDER_GRAY);
+                        out.push_str("```");
+                        out.push_str(RESET);
+                        out.push_str(WHITE);
                     }
                 }
                 continue;
@@ -314,6 +330,7 @@ impl StreamColorizer {
                         } else {
                             out.push(bch);
                             out.push_str(RESET);
+                            out.push_str(WHITE);
                         }
                     } else {
                         out.push(bch);
@@ -329,6 +346,8 @@ impl StreamColorizer {
                 out.push('\n');
                 if self.in_code_fence {
                     out.push_str(BRIGHT_CYAN);
+                } else {
+                    out.push_str(WHITE);
                 }
                 self.at_line_start = true;
                 continue;
@@ -336,6 +355,7 @@ impl StreamColorizer {
             if self.at_line_start && !self.in_code_fence && ch == '#' {
                 self.in_heading = true;
                 self.at_line_start = false;
+                out.push_str(RESET);
                 out.push_str(BOLD);
                 out.push_str(BLUE);
                 out.push('#');
@@ -350,6 +370,7 @@ impl StreamColorizer {
                 } else {
                     out.push('`');
                     out.push_str(RESET);
+                    out.push_str(WHITE);
                 }
                 continue;
             }
@@ -378,5 +399,11 @@ mod tests {
         let shown = c.push("\n# Title\n```rust\nlet x = 1;\n```\n", true);
         assert!(shown.contains("Title"));
         assert!(shown.contains("let x = 1;"));
+        // High-contrast dark-background invariant: never emit unreadable ANSI 90 (dark gray) or DIM in responses
+        assert!(!shown.contains("\x1b[90m"), "dark gray ANSI 90 should not be used");
+        assert!(!shown.contains("\x1b[2m"), "DIM should not leak into responses/code");
+        let thought = c.push("<think>reasoning</think>Answer", true);
+        assert!(!thought.contains("\x1b[90m") && !thought.contains("\x1b[2m"));
+        assert!(thought.contains(THINK_COLOR) && thought.contains(WHITE));
     }
 }
