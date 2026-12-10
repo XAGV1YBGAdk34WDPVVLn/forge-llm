@@ -344,8 +344,8 @@ pub fn execute_tool(
                 }
                 combined.push_str(&stderr);
             }
-            if combined.len() > 8000 {
-                combined.truncate(8000);
+            if combined.chars().count() > 8000 {
+                combined = combined.chars().take(8000).collect();
                 combined.push_str("\n...[truncated]");
             }
             Ok((format!("exit {code}"), format!("exit_code={code}\n{combined}")))

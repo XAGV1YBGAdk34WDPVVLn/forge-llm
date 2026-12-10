@@ -117,6 +117,28 @@ mod tty_ffi {
         let n = unsafe { read(0, (&mut b as *mut u8).cast::<std::ffi::c_void>(), 1) };
         if n == 1 { Some(b) } else { None }
     }
+
+    /// Decode a full UTF-8 scalar starting from `first` (handles 1–4 byte sequences cleanly).
+    pub fn finish_utf8_char(first: u8) -> Option<char> {
+        if first < 0x80 {
+            return Some(first as char);
+        }
+        let need = if (first & 0xE0) == 0xC0 {
+            1
+        } else if (first & 0xF0) == 0xE0 {
+            2
+        } else if (first & 0xF8) == 0xF0 {
+            3
+        } else {
+            return None;
+        };
+        let mut bytes = [0u8; 4];
+        bytes[0] = first;
+        for slot in bytes.iter_mut().take(need + 1).skip(1) {
+            *slot = read_byte_timeout()?;
+        }
+        std::str::from_utf8(&bytes[..=need]).ok()?.chars().next()
+    }
 }
 
 /// Soft-wrap `text` into visual lines of at most `width` chars (preserving explicit `\n`).
@@ -337,9 +359,11 @@ impl DockTerminal {
                         }
                     }
                     c if c >= 0x20 => {
-                        buf.push(c as char);
-                        write!(out, "{}", c as char)?;
-                        out.flush()?;
+                        if let Some(ch) = tty_ffi::finish_utf8_char(c) {
+                            buf.push(ch);
+                            write!(out, "{ch}")?;
+                            out.flush()?;
+                        }
                     }
                     _ => {}
                 }
@@ -423,7 +447,9 @@ impl DockTerminal {
                                 }
                             }
                             other => {
-                                let _ = typeahead.feed_char(other as char);
+                                if let Some(ch) = tty_ffi::finish_utf8_char(other) {
+                                    let _ = typeahead.feed_char(ch);
+                                }
                             }
                         }
                     }

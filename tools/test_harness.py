@@ -12,11 +12,17 @@ Validates:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
+import pty
+import select
 import shutil
+import signal
+import struct
 import subprocess
 import sys
+import termios
 import time
 import urllib.request
 from pathlib import Path
@@ -84,6 +90,83 @@ def test_layer4_native_rust_cli() -> str:
     return f"native Rust binary verified ({nk_bin})"
 
 
+def test_layer5_real_pty_interactive_rust_cli() -> str:
+    """Spawn the compiled native Rust `nk` binary inside a real POSIX PTY and drive interactive commands."""
+    nk_bin = shutil.which("nk") or str(Path.home() / ".local/bin/nk")
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    pid = os.fork()
+    if pid == 0:
+        os.close(master_fd)
+        os.setsid()
+        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        os.dup2(slave_fd, 0)
+        os.dup2(slave_fd, 1)
+        os.dup2(slave_fd, 2)
+        if slave_fd > 2:
+            os.close(slave_fd)
+        os.execv(nk_bin, [nk_bin, "--url", SERVER_URL, "-m", "ollama:smollm2:135m", "--mode", "ask"])
+        os._exit(127)
+
+    os.close(slave_fd)
+    captured = bytearray()
+
+    def drain(wait: float) -> None:
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            r, _, _ = select.select([master_fd], [], [], 0.04)
+            if not r:
+                continue
+            try:
+                chunk = os.read(master_fd, 8192)
+                if not chunk:
+                    break
+                captured.extend(chunk)
+            except OSError:
+                break
+
+    try:
+        drain(0.6)
+        # Exercise slash commands + raw Ctrl-O toggle + Ctrl-U clear + live prompt + /exit
+        os.write(master_fd, b"/help\r")
+        drain(0.25)
+        os.write(master_fd, b"/list\r")
+        drain(0.35)
+        os.write(master_fd, b"\x0f")  # Ctrl-O live toggle
+        drain(0.15)
+        os.write(master_fd, b"typo\x15/mode\r")  # Ctrl-U clears "typo", sends /mode
+        drain(0.25)
+        os.write(master_fd, b"/mode ask\r")
+        drain(0.25)
+        os.write(master_fd, b"Reply with the single word PONG\r")
+        drain(3.0)
+        os.write(master_fd, b"/exit\r")
+        drain(0.5)
+
+        deadline = time.monotonic() + 3.0
+        exit_code = -1
+        while time.monotonic() < deadline:
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                exit_code = os.waitstatus_to_exitcode(status)
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise AssertionError("Native Rust `nk` did not exit cleanly after /exit")
+    finally:
+        os.close(master_fd)
+
+    text = captured.decode("utf-8", errors="replace")
+    assert exit_code == 0, f"nk exited with {exit_code}; output tail: {text[-400:]}"
+    assert "NulKast-LLM Native Rust CLI" in text, f"missing banner in PTY output: {text[:300]}"
+    assert "NulKast-LLM Native Rust CLI Commands:" in text, "missing /help output"
+    assert "[1]" in text, "missing 1-based /list output"
+    assert "tok/s" in text, f"missing live perf footer in PTY output: {text[-400:]}"
+    return "real PTY interactive session (/help, /list, Ctrl-O, Ctrl-U, /mode, live stream, /exit) PASS"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-docker", action="store_true", help="Skip Docker clippy/cargo test layer")
@@ -95,6 +178,7 @@ def main() -> int:
     steps.extend([
         ("Layer 3: Live :8205 API Contract", test_layer3_live_api),
         ("Layer 4: Native Rust `nk` CLI", test_layer4_native_rust_cli),
+        ("Layer 5: Real-PTY Interactive Rust `nk`", test_layer5_real_pty_interactive_rust_cli),
     ])
 
     failed = 0

@@ -22,11 +22,22 @@ Use the available workspace tools to inspect files before editing them. Make cle
 fn short_model(name: &str) -> String {
     let tail = name.rsplit('/').next().unwrap_or(name);
     let tail = tail.strip_prefix("ollama:").unwrap_or(tail);
-    if tail.len() > 26 {
-        format!("{}…", &tail[..25])
+    if tail.chars().count() > 26 {
+        let head: String = tail.chars().take(25).collect();
+        format!("{head}…")
     } else {
         tail.to_string()
     }
+}
+
+fn resolve_model_arg(arg: &str, installed: &[String]) -> String {
+    if let Ok(idx) = arg.trim().parse::<usize>()
+        && idx >= 1
+        && idx <= installed.len()
+    {
+        return installed[idx - 1].clone();
+    }
+    arg.trim().to_string()
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -50,11 +61,12 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let mut cfg = config::load_config();
     let client = NkClient::new(args.url.clone());
 
-    // Resolve model: CLI flag > saved default > first installed model on :8205
+    // Resolve model: CLI flag (supports 1-based index!) > saved default > first installed model on :8205
     let installed = client.list_models().await.unwrap_or_default();
     let mut model = args
         .model
         .clone()
+        .map(|m| resolve_model_arg(&m, &installed))
         .or_else(|| cfg.default_model.clone())
         .or_else(|| installed.first().cloned())
         .unwrap_or_else(|| "qwen4-35b-a3b:q4_k_m".to_string());
@@ -229,9 +241,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 }
                 "/list" => match client.list_models().await {
                     Ok(list) => {
-                        for m in list {
-                            let mark = if m == model { "*" } else { " " };
-                            println!("  {mark} {m}");
+                        for (i, m) in list.iter().enumerate() {
+                            let mark = if *m == model { "*" } else { " " };
+                            println!("  {mark} [{}] {m}", i + 1);
                         }
                     }
                     Err(e) => println!("{}", theme::err_msg(&e)),
@@ -240,7 +252,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     if arg.is_empty() {
                         println!("Current model: {}", theme::paint(GREEN, &model));
                     } else {
-                        model = arg.to_string();
+                        let list = client.list_models().await.unwrap_or_default();
+                        model = resolve_model_arg(arg, &list);
                         cfg.default_model = Some(model.clone());
                         let _ = config::save_config(&cfg);
                         dock.set_meta(short_model(&model), mode.clone());
@@ -284,12 +297,24 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 }
                 "/rm" => {
                     if arg.is_empty() {
-                        println!("{}", theme::warn_msg("Usage: /rm <model>"));
+                        println!("{}", theme::warn_msg("Usage: /rm <#|model>"));
                     } else {
-                        match client.delete_json("/api/delete", &serde_json::json!({"name": arg})).await {
-                            Ok(_) => println!("{}", theme::ok_msg(&format!("Removed {arg}"))),
+                        let list = client.list_models().await.unwrap_or_default();
+                        let target = resolve_model_arg(arg, &list);
+                        match client.delete_json("/api/delete", &serde_json::json!({"name": target})).await {
+                            Ok(_) => println!("{}", theme::ok_msg(&format!("Removed {target}"))),
                             Err(e) => println!("{}", theme::err_msg(&e)),
                         }
+                    }
+                }
+                "/doctor" => {
+                    if let Err(e) = super::commands::cmd_doctor(&args.url).await {
+                        println!("{}", theme::err_msg(&e));
+                    }
+                }
+                "/recommend" => {
+                    if let Err(e) = super::commands::cmd_recommend(&args.url).await {
+                        println!("{}", theme::err_msg(&e));
                     }
                 }
                 "/diff" => match ckpt.diff() {
@@ -541,8 +566,14 @@ async fn run_agent_turn(
     }
 
     let active_detail = Arc::new(Mutex::new(String::new()));
+    let mut last_prompt_tokens: Option<usize> = None;
+    let mut known_max_ctx: usize = 16384;
 
     for _step in 0..24 {
+        if let Some(note) = session::auto_enforce_budget(messages, known_max_ctx, last_prompt_tokens) {
+            println!("{}", theme::warn_msg(&note));
+            last_prompt_tokens = None;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut d) = active_detail.lock() {
             d.clear();
@@ -573,12 +604,12 @@ async fn run_agent_turn(
                     dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref);
                 },
                 |chunk| {
-                    if !printed_any {
-                        DockTerminal::clear_status_line_if_tty(is_tty);
-                        printed_any = true;
-                    }
                     let rendered = colorizer.push(chunk, v_flag.load(Ordering::Relaxed));
                     if !rendered.is_empty() {
+                        if !printed_any {
+                            DockTerminal::clear_status_line_if_tty(is_tty);
+                            printed_any = true;
+                        }
                         print!("{rendered}");
                         let _ = io::stdout().flush();
                     }
@@ -603,6 +634,12 @@ async fn run_agent_turn(
 
         let turn = res?;
         if let Some(p) = &turn.perf {
+            if p.prompt_tokens > 0 {
+                last_prompt_tokens = Some(p.prompt_tokens + p.generated_tokens);
+            }
+            if p.max_seq_len >= 512 {
+                known_max_ctx = p.max_seq_len;
+            }
             println!(
                 "{}",
                 theme::perf_footer(p.generated_tokens, p.decode_tok_s, p.prompt_tokens, p.max_seq_len)

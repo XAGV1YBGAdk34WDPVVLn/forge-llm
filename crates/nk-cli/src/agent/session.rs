@@ -284,6 +284,56 @@ pub fn compact_messages(messages: &mut Vec<serde_json::Value>, keep_tail: usize)
     dropped
 }
 
+/// Rough char-based token estimator (~3.6 chars/tok) for pre-send auto-budget checks.
+pub fn estimate_messages_tokens(messages: &[serde_json::Value]) -> usize {
+    let chars: usize = messages
+        .iter()
+        .map(|m| {
+            m.get("content")
+                .map(|c| c.to_string().len())
+                .unwrap_or(0)
+                + m.get("tool_calls")
+                    .map(|tc| tc.to_string().len())
+                    .unwrap_or(0)
+                + 24
+        })
+        .sum();
+    (chars / 4).max(1)
+}
+
+/// Auto-enforce context budget before sending: shakes bulky tool outputs and compacts older
+/// turns down to ~55% when estimated or last-reported prompt tokens approach `max_ctx`.
+/// Returns `Some(summary_note)` if any compaction occurred.
+pub fn auto_enforce_budget(
+    messages: &mut Vec<serde_json::Value>,
+    max_ctx: usize,
+    last_prompt_tokens: Option<usize>,
+) -> Option<String> {
+    if max_ctx < 1024 {
+        return None;
+    }
+    let reserve = (max_ctx / 6).clamp(1024, 3072);
+    let threshold = max_ctx.saturating_sub(reserve);
+    let est = estimate_messages_tokens(messages);
+    let current = est.max(last_prompt_tokens.unwrap_or(0));
+    if current < threshold {
+        return None;
+    }
+    let shook = shake_messages(messages, 4);
+    let est_after_shake = estimate_messages_tokens(messages);
+    let mut compacted = 0usize;
+    if est_after_shake >= (threshold * 60 / 100) && messages.len() > 6 {
+        compacted = compact_messages(messages, 4);
+    }
+    if shook == 0 && compacted == 0 {
+        return None;
+    }
+    let after = estimate_messages_tokens(messages);
+    Some(format!(
+        "auto-budget: {current} -> ~{after} tok (shook {shook}, compacted {compacted}; full FTS5 history in SQLite)"
+    ))
+}
+
 #[allow(dead_code)]
 pub fn default_db_path() -> PathBuf {
     nk_home_dir().join("sessions.db")
@@ -314,6 +364,16 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(shake_messages(&mut msgs, 0), 1);
         assert!(msgs[1]["content"].as_str().unwrap().contains("shaken"));
+
+        // Auto-budget enforcement compacts bulky histories cleanly below threshold
+        let mut big_msgs = vec![serde_json::json!({"role":"system","content":"sys"})];
+        for i in 0..12 {
+            big_msgs.push(serde_json::json!({"role":"user","content": format!("u{i}")}));
+            big_msgs.push(serde_json::json!({"role":"tool","name":"read_file","content":"y".repeat(600)}));
+        }
+        let note = auto_enforce_budget(&mut big_msgs, 2048, Some(1900));
+        assert!(note.is_some(), "expected auto_enforce_budget to compact near threshold");
+        assert!(estimate_messages_tokens(&big_msgs) < 1500);
 
         let _ = std::fs::remove_file(&p);
     }
