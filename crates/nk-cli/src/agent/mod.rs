@@ -53,7 +53,7 @@ pub struct AgentArgs {
     #[arg(short = 'p', long)]
     pub prompt: Option<String>,
 
-    /// Reasoning effort: `off` | `low` | `medium` | `high` | `xhigh`
+    /// Reasoning effort: `off` | `low` | `medium` | `high` | `xhigh` (default: `xhigh`)
     #[arg(long)]
     pub effort: Option<String>,
 

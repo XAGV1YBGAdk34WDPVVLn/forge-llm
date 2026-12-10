@@ -995,28 +995,31 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     let tools_owned = req.tools.clone();
     let allowed_tools = tool_names_from_defs(req.tools.as_deref());
     let mut turns = build_turns(&req.messages);
-    if let Some(ref eff) = req.reasoning_effort {
-        let hint = match eff.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" => Some("Answer directly without internal <think> reasoning."),
-            "low" => Some("Keep internal reasoning very brief (1-3 short sentences)."),
-            "high" => Some("Think carefully through edge cases and verify details before answering."),
-            "xhigh" | "max" => Some("Reason exhaustively step-by-step, checking every edge case and invariant before finalizing."),
-            _ => None,
-        };
-        if let Some(h) = hint {
-            if let Some(sys) = turns.iter_mut().find(|t| t.role == "system") {
-                sys.content.push_str("\n\n");
-                sys.content.push_str(h);
-            } else {
-                turns.insert(
-                    0,
-                    ChatTurn {
-                        role: "system".into(),
-                        content: h.into(),
-                        tool_calls: Vec::new(),
-                    },
-                );
-            }
+    let eff_str = req
+        .reasoning_effort
+        .as_deref()
+        .unwrap_or(if json_mode { "medium" } else { "xhigh" });
+    let eff_hint = match eff_str.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some("Answer directly without internal <think> reasoning."),
+        "low" => Some("Keep internal reasoning very brief (1-3 short sentences)."),
+        "medium" | "med" => None,
+        "high" => Some("Think carefully through edge cases and verify details before answering."),
+        "xhigh" | "max" | "default" | "auto" => Some("Reason exhaustively step-by-step, checking every edge case and invariant before finalizing."),
+        _ => None,
+    };
+    if let Some(h) = eff_hint {
+        if let Some(sys) = turns.iter_mut().find(|t| t.role == "system") {
+            sys.content.push_str("\n\n");
+            sys.content.push_str(h);
+        } else {
+            turns.insert(
+                0,
+                ChatTurn {
+                    role: "system".into(),
+                    content: h.into(),
+                    tool_calls: Vec::new(),
+                },
+            );
         }
     }
     let created = unix_secs();

@@ -30,14 +30,14 @@ pub struct AgentConfig {
     pub reasoning_effort: Option<String>,
 }
 
-/// Normalize reasoning effort level (`off` | `low` | `medium` | `high` | `xhigh`).
+/// Normalize reasoning effort level (`off` | `low` | `medium` | `high` | `xhigh`; default `xhigh`).
 pub fn normalize_effort(raw: &str) -> Result<String, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "0" => Ok("off".into()),
         "low" | "l" => Ok("low".into()),
-        "medium" | "med" | "m" | "default" | "auto" => Ok("medium".into()),
+        "medium" | "med" | "m" => Ok("medium".into()),
         "high" | "h" => Ok("high".into()),
-        "xhigh" | "xh" | "max" | "extra" => Ok("xhigh".into()),
+        "xhigh" | "xh" | "max" | "extra" | "default" | "auto" => Ok("xhigh".into()),
         other => Err(format!(
             "invalid effort `{other}` (use: off, low, medium, high, xhigh)"
         )),
@@ -47,9 +47,9 @@ pub fn normalize_effort(raw: &str) -> Result<String, String> {
 pub fn effort_max_tokens(effort: &str) -> usize {
     match effort {
         "off" | "low" => 2048,
+        "medium" => 4096,
         "high" => 8192,
-        "xhigh" => 16384,
-        _ => 4096,
+        _ => 16384,
     }
 }
 

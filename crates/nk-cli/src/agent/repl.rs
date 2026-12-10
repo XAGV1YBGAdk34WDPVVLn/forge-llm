@@ -92,7 +92,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         .as_deref()
         .or(cfg.reasoning_effort.as_deref())
         .and_then(|e| config::normalize_effort(e).ok())
-        .unwrap_or_else(|| "medium".to_string());
+        .unwrap_or_else(|| "xhigh".to_string());
     let mut auto_yes = args.yes;
     let verbose = Arc::new(AtomicBool::new(
         args.verbose || cfg.verbose.unwrap_or(false),

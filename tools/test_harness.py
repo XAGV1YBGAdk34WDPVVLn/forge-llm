@@ -214,6 +214,11 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
     except Exception:
         pass
 
+    import tempfile
+    tmp_home = tempfile.mkdtemp(prefix="nk-pty-home-")
+    env_isolated = dict(os.environ)
+    env_isolated["HOME"] = tmp_home
+
     master_fd, slave_fd = pty.openpty()
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
     pid = os.fork()
@@ -226,7 +231,7 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
         os.dup2(slave_fd, 2)
         if slave_fd > 2:
             os.close(slave_fd)
-        os.execv(nk_bin, [nk_bin, "--url", SERVER_URL, "-m", "ollama:smollm2:135m", "--mode", "ask"])
+        os.execve(nk_bin, [nk_bin, "--url", SERVER_URL, "-m", "ollama:smollm2:135m", "--mode", "ask"], env_isolated)
         os._exit(127)
 
     os.close(slave_fd)
@@ -289,6 +294,7 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
 
     assert exit_code == 0, f"nk exited with {exit_code}; visible tail:\n{visible[-500:]}"
     assert "NulKast-LLM Native Rust CLI" in visible, f"missing banner on visible screen:\n{visible[:400]}"
+    assert "effort xhigh" in visible, f"expected default effort xhigh in banner:\n{visible[:400]}"
     assert "NulKast-LLM Native Rust CLI Commands:" in visible, "missing /help output on visible screen"
     assert "[1]" in visible, "missing 1-based /list output on visible screen"
     assert vt.saw_loading, f"cold-load 'Loading ... into GPU' status was NEVER shown on screen! raw={raw_text[-600:]!r}"
@@ -354,6 +360,7 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
         stdin=s2,
         stdout=s2,
         stderr=s2,
+        env=env_isolated,
         start_new_session=True,
         close_fds=True,
     )
@@ -412,6 +419,7 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
         os.close(m2)
         srv.shutdown()
         srv.server_close()
+        shutil.rmtree(tmp_home, ignore_errors=True)
 
     vt2 = _VT100Screen(rows=30, cols=100)
     vt2.feed(cap2.decode("utf-8", errors="replace"))
