@@ -89,9 +89,12 @@ impl SessionStore {
     }
 
     pub fn create_session(&self, model: &str, cwd: &Path) -> Result<String, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
         let now = Self::now_secs();
         let pid = std::process::id();
-        let id = format!("s{now}-{pid:x}");
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("s{now}-{pid:x}-{seq}");
         self.conn
             .execute(
                 "INSERT INTO sessions(id, model, cwd, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
@@ -101,12 +104,20 @@ impl SessionStore {
         Ok(id)
     }
 
-    pub fn latest_session_id(&self, cwd: Option<&Path>) -> Option<String> {
+    /// Return the most recent **non-empty** session ID (contains at least one user/assistant/tool
+    /// message beyond the system prompt), preferring `cwd` and optionally excluding `exclude_id`
+    /// (so `/continue` inside a fresh REPL never resumes its own empty session!).
+    pub fn latest_session_id(&self, cwd: Option<&Path>, exclude_id: Option<&str>) -> Option<String> {
+        let excl = exclude_id.filter(|s| !s.is_empty());
         if let Some(dir) = cwd {
             let cwd_s = dir.display().to_string();
             if let Ok(id) = self.conn.query_row(
-                "SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC LIMIT 1",
-                params![cwd_s],
+                "SELECT s.id FROM sessions s
+                 WHERE s.cwd = ?1
+                   AND (?2 IS NULL OR s.id != ?2)
+                   AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.role != 'system')
+                 ORDER BY s.updated_at DESC, s.rowid DESC LIMIT 1",
+                params![cwd_s, excl],
                 |r| r.get::<_, String>(0),
             ) {
                 return Some(id);
@@ -114,8 +125,11 @@ impl SessionStore {
         }
         self.conn
             .query_row(
-                "SELECT id FROM sessions ORDER BY updated_at DESC LIMIT 1",
-                [],
+                "SELECT s.id FROM sessions s
+                 WHERE (?1 IS NULL OR s.id != ?1)
+                   AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.role != 'system')
+                 ORDER BY s.updated_at DESC, s.rowid DESC LIMIT 1",
+                params![excl],
                 |r| r.get::<_, String>(0),
             )
             .ok()
@@ -127,7 +141,9 @@ impl SessionStore {
             .prepare(
                 "SELECT s.id, s.model, s.cwd, s.updated_at,
                         (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
-                 FROM sessions s ORDER BY s.updated_at DESC LIMIT ?1",
+                 FROM sessions s
+                 WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.role != 'system')
+                 ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -187,8 +203,9 @@ impl SessionStore {
                 all.push(val);
             }
         }
-        // Cap resumed history to the latest 120 messages (preserving `messages[0]` system prompt)
-        // and strip old `<think>` blocks so `/continue` never floods RAM or context on resume.
+        // Cap resumed history to the latest 120 messages (preserving `messages[0]` system prompt),
+        // align past any orphaned leading `tool` message, and strip old `<think>` blocks so
+        // `/continue` never breaks tool-call ordering or floods RAM/context on resume.
         let mut out = if all.len() > MAX_LOAD_MSGS {
             let has_sys = all
                 .first()
@@ -199,7 +216,12 @@ impl SessionStore {
             if has_sys {
                 trimmed.push(all[0].clone());
             }
-            let tail_start = all.len().saturating_sub(MAX_LOAD_MSGS);
+            let mut tail_start = all.len().saturating_sub(MAX_LOAD_MSGS).max(usize::from(has_sys));
+            while tail_start < all.len()
+                && all[tail_start].get("role").and_then(|r| r.as_str()) == Some("tool")
+            {
+                tail_start += 1;
+            }
             trimmed.extend_from_slice(&all[tail_start..]);
             trimmed
         } else {
@@ -550,6 +572,42 @@ mod tests {
         assert!(burst[2]["content"].as_str().unwrap().len() < 4000);
         // Verify strip_think_blocks preserves visible answer
         assert_eq!(strip_think_blocks("<think>long chain</think>\nFinal answer."), "Final answer.");
+
+        // Verify latest_session_id skips empty system-only sessions and honors exclude_id!
+        let empty_sid = store.create_session("qwen4", Path::new("/tmp")).unwrap();
+        store
+            .append_message(&empty_sid, &serde_json::json!({"role":"system","content":"sys only"}))
+            .unwrap();
+        assert_eq!(
+            store.latest_session_id(Some(Path::new("/tmp")), None).as_deref(),
+            Some(sid.as_str()),
+            "latest_session_id must skip system-only empty sessions"
+        );
+        assert_eq!(
+            store.latest_session_id(Some(Path::new("/tmp")), Some(&sid)),
+            None,
+            "latest_session_id must honor exclude_id"
+        );
+        let listed = store.list_sessions(10).unwrap();
+        assert_eq!(listed.len(), 1, "list_sessions must filter out empty system-only sessions");
+        assert_eq!(listed[0].id, sid);
+
+        // Verify >120-message resume never leaves an orphaned leading `tool` message at index 1!
+        let big_sid = store.create_session("qwen4", Path::new("/tmp")).unwrap();
+        store
+            .append_message(&big_sid, &serde_json::json!({"role":"system","content":"sys"}))
+            .unwrap();
+        for i in 0..70 {
+            store
+                .append_message(&big_sid, &serde_json::json!({"role":"user","content": format!("q{i}")}))
+                .unwrap();
+            store
+                .append_message(&big_sid, &serde_json::json!({"role":"tool","tool_call_id": format!("c{i}"),"name":"read_file","content":"ok"}))
+                .unwrap();
+        }
+        let loaded_big = store.load_messages(&big_sid).unwrap();
+        assert_eq!(loaded_big[0]["role"], "system");
+        assert_ne!(loaded_big[1]["role"], "tool", "resumed history must not start with orphaned tool msg");
 
         let _ = std::fs::remove_file(&p);
     }

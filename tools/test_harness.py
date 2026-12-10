@@ -539,9 +539,116 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
         shutil.rmtree(tmp_home3, ignore_errors=True)
     assert "off" in seen_efforts, f"expected auto-retry with effort=off, got {seen_efforts}"
 
+    # Verify BOTH `nk -c` (--continue) AND in-REPL `/continue` actually restore prior messages
+    # even after an empty open/exit session!
+    seen_payloads: list[list[dict]] = []
+
+    class _ContinueHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                body = json.dumps({"data": [{"id": "mock:qwen4-35b"}]}).encode()
+            elif self.path == "/api/diagnostics":
+                body = json.dumps({"loaded_model": {"max_seq": 65536}}).encode()
+            else:
+                body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(ln) if ln > 0 else b"{}"
+            req = json.loads(raw.decode("utf-8", "replace"))
+            msgs = req.get("messages") or []
+            seen_payloads.append(msgs)
+            has_secret = any("COBALT-9942" in str(m.get("content") or "") for m in msgs)
+            reply = "Context confirmed: COBALT-9942." if has_secret else "No codeword seen."
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            evts = [
+                {"choices": [{"delta": {"content": reply}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}], "nk_perf": {"prompt_tokens": 50 * len(msgs), "generated_tokens": 8, "decode_tok_s": 60.0, "max_seq_len": 65536}},
+            ]
+            for e in evts:
+                self.wfile.write(f"data: {json.dumps(e)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    tmp_home4 = tempfile.mkdtemp(prefix="nk-test-cont-")
+    env4 = dict(os.environ, HOME=tmp_home4, TERM="xterm-256color")
+    srv4 = ThreadingHTTPServer(("127.0.0.1", 0), _ContinueHandler)
+    port4 = srv4.server_address[1]
+    threading.Thread(target=srv4.serve_forever, daemon=True).start()
+
+    def run_pty_session(extra_args: list[str], cmds: list[tuple[bytes, bytes]]) -> str:
+        mf, sf = pty.openpty()
+        fcntl.ioctl(sf, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        p = subprocess.Popen(
+            [nk_bin, "--url", f"http://127.0.0.1:{port4}", "-m", "mock:qwen4-35b", "--mode", "ask", *extra_args],
+            stdin=sf, stdout=sf, stderr=sf, env=env4, start_new_session=True, close_fds=True,
+        )
+        os.close(sf)
+        buf = bytearray()
+        try:
+            def wait_for(needle: bytes, timeout: float = 3.0) -> bool:
+                end = time.monotonic() + timeout
+                while time.monotonic() < end:
+                    if needle in buf:
+                        return True
+                    r, _, _ = select.select([mf], [], [], 0.03)
+                    if not r:
+                        continue
+                    try:
+                        c = os.read(mf, 8192)
+                        if not c:
+                            break
+                        buf.extend(c)
+                    except OSError:
+                        break
+                return needle in buf
+
+            assert wait_for(b"ready"), f"dock never became ready: {buf.decode('utf-8','replace')[-300:]}"
+            for send_b, expect_b in cmds:
+                os.write(mf, send_b)
+                assert wait_for(expect_b), f"missing {expect_b!r} after {send_b!r}; tail={buf.decode('utf-8','replace')[-400:]}"
+            os.write(mf, b"/exit\r")
+            p.wait(timeout=3.0)
+        finally:
+            os.close(mf)
+        return buf.decode("utf-8", "replace")
+
+    try:
+        # 1) Turn 1 establishes codeword
+        run_pty_session([], [(b"Remember codeword COBALT-9942.\r", b"Context confirmed: COBALT-9942.")])
+        # 2) Empty open/exit session must NOT hijack continue!
+        run_pty_session([], [])
+        # 3) `nk -c` must resume Turn 1, print summary, and send COBALT-9942 in messages!
+        out_c = run_pty_session(["-c"], [(b"What was my codeword?\r", b"Context confirmed: COBALT-9942.")])
+        assert "Resumed session" in out_c, f"`nk -c` missing startup resume summary: {out_c[:400]}"
+        assert len(seen_payloads) >= 2 and any("COBALT-9942" in str(m.get("content") or "") for m in seen_payloads[-1][:-1]), (
+            f"`nk -c` did NOT pass prior context in messages! payload={seen_payloads[-1]}"
+        )
+        # 4) In-REPL `/continue` inside a fresh `nk` must also restore prior context!
+        out_slash = run_pty_session([], [(b"/continue\r", b"Resumed session"), (b"Repeat codeword?\r", b"Context confirmed: COBALT-9942.")])
+        assert "last" in out_slash, f"`/continue` missing last-turn preview: {out_slash[-400:]}"
+        assert any("COBALT-9942" in str(m.get("content") or "") for m in seen_payloads[-1][:-1]), (
+            f"`/continue` did NOT pass prior context in messages! payload={seen_payloads[-1]}"
+        )
+    finally:
+        srv4.shutdown()
+        srv4.server_close()
+        shutil.rmtree(tmp_home4, ignore_errors=True)
+
     return (
-        f"VT100 DECSTBM dock + recovery verified (saw_loading=True, spinner_frames={len(vt2.loading_frames)}, "
-        f"live_input={vt2.saw_live_draft[:30]!r}, steer_border=True, multiline=3/3, recovery=2/2)"
+        f"VT100 DECSTBM dock + recovery + continue verified (saw_loading=True, spinner_frames={len(vt2.loading_frames)}, "
+        f"live_input={vt2.saw_live_draft[:30]!r}, steer_border=True, multiline=3/3, recovery=2/2, continue=2/2)"
     )
 
 

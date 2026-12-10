@@ -130,6 +130,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         "content": system_prompt
     })];
     let mut session_id = String::new();
+    let mut resume_banner: Option<Result<String, String>> = None;
 
     if let Some(ref st) = store {
         if let Some(ref rid) = args.resume {
@@ -138,19 +139,20 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             {
                 messages = loaded;
                 session_id = rid.clone();
+                resume_banner = Some(Ok(rid.clone()));
+            } else {
+                resume_banner = Some(Err(format!("Session `{rid}` not found — starting a new session.")));
             }
-        } else if args.continue_last
-            && let Some(last) = st.latest_session_id(Some(&workspace))
-            && let Ok(loaded) = st.load_messages(&last)
-            && !loaded.is_empty()
-        {
-            messages = loaded;
-            session_id = last;
-        }
-        if session_id.is_empty() {
-            session_id = st.create_session(&model, &workspace).unwrap_or_default();
-            if !session_id.is_empty() {
-                let _ = st.append_message(&session_id, &messages[0]);
+        } else if args.continue_last {
+            if let Some(last) = st.latest_session_id(Some(&workspace), None)
+                && let Ok(loaded) = st.load_messages(&last)
+                && !loaded.is_empty()
+            {
+                messages = loaded;
+                session_id = last.clone();
+                resume_banner = Some(Ok(last));
+            } else {
+                resume_banner = Some(Err("No previous session found — starting a new session.".into()));
             }
         }
     }
@@ -197,7 +199,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &verbose,
             &workspace,
             &store,
-            &session_id,
+            &mut session_id,
             &mut messages,
             &mut ckpt,
             &mut mcp,
@@ -247,6 +249,12 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         None => ctx_mode.to_string(),
     };
 
+    // Update status bar ctx% immediately if we resumed an existing session on launch.
+    if messages.len() > 1 && known_max_ctx > 0 {
+        let est = session::estimate_messages_tokens_with_tools(&messages, tool_schema_tokens);
+        dock.set_ctx_pct((est as f32 / known_max_ctx as f32) * 100.0);
+    }
+
     // Activate the pinned DECSTBM bottom dock (top border + always-visible input box + bottom border + status bar)
     dock.start(typeahead.clone(), Arc::clone(&verbose));
 
@@ -268,6 +276,12 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             "/help · Enter queues while busy · ↑ recall · Alt-M steer · ^O verbose · Esc stop · ^D exit"
         )
     );
+    if let Some(res) = resume_banner {
+        match res {
+            Ok(tid) => print_resume_summary(&tid, &messages, tool_schema_tokens),
+            Err(msg) => println!("{}\n", theme::warn_msg(&msg)),
+        }
+    }
 
     loop {
         let input = if let Some(queued) = typeahead.pop_queued() {
@@ -293,9 +307,11 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 "/help" => print_help(),
                 "/clear" => {
                     messages.truncate(1);
+                    session_id.clear();
                     last_prompt_tokens = None;
                     ckpt.clear();
                     dock.set_ctx_pct(0.0);
+                    dock.refresh_force();
                     println!("{}", theme::ok_msg("Cleared conversation context."));
                 }
                 "/mode" => {
@@ -485,7 +501,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 "/continue" | "/resume" => {
                     if let Some(ref st) = store {
                         let target = if arg.is_empty() {
-                            st.latest_session_id(Some(&workspace))
+                            st.latest_session_id(Some(&workspace), Some(&session_id))
                         } else {
                             Some(arg.to_string())
                         };
@@ -496,9 +512,14 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             messages = loaded;
                             session_id = tid.clone();
                             last_prompt_tokens = None;
-                            println!("{}", theme::ok_msg(&format!("Resumed session {tid} ({} msgs)", messages.len())));
+                            if known_max_ctx > 0 {
+                                let est = session::estimate_messages_tokens_with_tools(&messages, tool_schema_tokens);
+                                dock.set_ctx_pct((est as f32 / known_max_ctx as f32) * 100.0);
+                                dock.refresh_force();
+                            }
+                            print_resume_summary(&tid, &messages, tool_schema_tokens);
                         } else {
-                            println!("{}", theme::warn_msg("No matching session found."));
+                            println!("{}", theme::warn_msg("No previous session found to resume."));
                         }
                     }
                 }
@@ -646,7 +667,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &verbose,
             &workspace,
             &store,
-            &session_id,
+            &mut session_id,
             &mut messages,
             &mut ckpt,
             &mut mcp,
@@ -682,7 +703,7 @@ async fn run_agent_turn(
     verbose: &Arc<AtomicBool>,
     workspace: &std::path::Path,
     store: &Option<SessionStore>,
-    session_id: &str,
+    session_id: &mut String,
     messages: &mut Vec<serde_json::Value>,
     ckpt: &mut TurnCheckpointer,
     mcp: &mut McpManager,
@@ -696,6 +717,18 @@ async fn run_agent_turn(
     last_prompt_tokens: &mut Option<usize>,
 ) -> Result<(), String> {
     ckpt.begin_turn();
+
+    // Lazily create a SQLite session on the first real user turn so opening/exiting `nk`
+    // without chatting never pollutes `sessions.db` or breaks `nk -c` / `/continue`!
+    if session_id.is_empty()
+        && let Some(st) = store
+        && let Ok(new_id) = st.create_session(model, workspace)
+    {
+        *session_id = new_id;
+        if let Some(sys_msg) = messages.first() {
+            let _ = st.append_message(session_id, sys_msg);
+        }
+    }
 
     let user_msg = if pending_images.is_empty() {
         serde_json::json!({"role": "user", "content": user_text})
@@ -1210,6 +1243,46 @@ async fn run_agent_turn(
         }
     }
     Ok(())
+}
+
+fn print_resume_summary(session_id: &str, messages: &[serde_json::Value], tool_schema_tokens: usize) {
+    let turns = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
+        .count();
+    let est_toks = session::estimate_messages_tokens_with_tools(messages, tool_schema_tokens);
+    println!(
+        "{}",
+        theme::ok_msg(&format!(
+            "Resumed session {session_id} ({turns} msgs · ~{est_toks} tok)"
+        ))
+    );
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+        .and_then(|m| m.get("content").and_then(|v| v.as_str()));
+    let last_asst = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("assistant"))
+        .and_then(|m| m.get("content").and_then(|v| v.as_str()))
+        .map(session::strip_think_blocks);
+    let clip = |s: &str| -> String {
+        let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one_line.chars().count() > 88 {
+            let head: String = one_line.chars().take(87).collect();
+            format!("{head}…")
+        } else {
+            one_line
+        }
+    };
+    if let Some(u) = last_user.filter(|s| !s.trim().is_empty()) {
+        println!("  {} {}", theme::paint(BORDER_GRAY, "last ›"), theme::paint(GRAY, &clip(u)));
+    }
+    if let Some(a) = last_asst.as_deref().filter(|s| !s.trim().is_empty()) {
+        println!("  {} {}", theme::paint(BORDER_GRAY, "  nk ›"), theme::paint(GRAY, &clip(a)));
+    }
 }
 
 fn print_help() {
