@@ -728,4 +728,24 @@ mod tests {
         png.extend_from_slice(&240u32.to_be_bytes());
         assert_eq!(probe_image_dimensions(&png), Some((320, 240)));
     }
+
+    #[test]
+    fn decodes_24bit_bmp_correctly() {
+        // Minimal 2x2 24-bit bottom-up BMP (row stride = 8 bytes with 2 bytes padding per row)
+        let mut bmp = vec![0u8; 54 + 16];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&2i32.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        // Bottom row (y=1): pixel (0,1) BGR=(10,20,30) -> RGB=(30,20,10)
+        bmp[54..57].copy_from_slice(&[10, 20, 30]);
+        // Top row (y=0): pixel (0,0) BGR=(1,2,3) -> RGB=(3,2,1)
+        bmp[62..65].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(probe_image_dimensions(&bmp), Some((2, 2)));
+        let img = decode_ppm_or_bmp(&bmp).unwrap();
+        assert_eq!((img.width, img.height), (2, 2));
+        assert_eq!(&img.data[0..3], &[3, 2, 1]);
+        assert_eq!(&img.data[6..9], &[30, 20, 10]);
+    }
 }

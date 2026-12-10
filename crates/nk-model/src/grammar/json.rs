@@ -48,7 +48,11 @@ impl JsonGrammarState {
 
     #[inline]
     pub fn is_complete(&self) -> bool {
-        self.lex == LexState::Done && self.stack.is_empty()
+        self.stack.is_empty()
+            && matches!(
+                self.lex,
+                LexState::Done | LexState::InNumber { need_digit: false, .. }
+            )
     }
 
     fn finish_value(&mut self) {

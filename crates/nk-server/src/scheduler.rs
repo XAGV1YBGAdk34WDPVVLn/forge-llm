@@ -197,4 +197,34 @@ mod tests {
         assert_eq!(st.total_cancelled, 1);
         assert_eq!(st.total_completed, 1);
     }
+
+    #[test]
+    fn multi_slot_concurrency_respects_max_concurrent_cap() {
+        use std::sync::atomic::AtomicUsize;
+        let sched = RequestScheduler::new(2);
+        let peak = Arc::new(AtomicUsize::new(0));
+        let cur = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&sched);
+            let p = Arc::clone(&peak);
+            let c = Arc::clone(&cur);
+            handles.push(thread::spawn(move || {
+                let cancel = AtomicBool::new(false);
+                let _tk = s.acquire(&cancel).unwrap();
+                let now = c.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(now, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(8));
+                c.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        let st = sched.snapshot();
+        assert_eq!(st.active_requests, 0);
+        assert_eq!(st.queued_requests, 0);
+        assert_eq!(st.total_completed, 8);
+    }
 }

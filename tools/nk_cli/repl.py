@@ -1007,8 +1007,11 @@ def run_repl(
                             with EscCancelMonitor(
                                 typeahead=typeahead,
                                 on_toggle_verbose=_toggle_verbose_live,
-                            ):
-                                return fn_call()
+                            ) as mon:
+                                res = fn_call()
+                                if mon.cancelled.is_set():
+                                    raise TurnCancelled()
+                                return res
                         finally:
                             statusbar.finish_task("tool")
 

@@ -2884,4 +2884,41 @@ mod tests {
             cache.prefix_pool_hits
         );
     }
+
+    #[test]
+    fn multimodal_image_embeddings_attend_into_llm_logits() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/tiny_llama_f32.gguf");
+        if !path.exists() {
+            return;
+        }
+        let model = TransformerModel::load_path(&path, Arc::new(ScalarTestBackend)).unwrap();
+        let dim = model.config.dim;
+        let vocab = model.config.vocab_size;
+
+        let run_with_visual = |scale: f32| -> Vec<f32> {
+            let mut cache = ModelSessionCache::new(&model);
+            let vis: Vec<f32> = (0..(3 * dim)).map(|i| ((i as f32) * 0.13).sin() * scale).collect();
+            let next_pos = model
+                .inject_image_embeddings(&vis, 0, &mut cache.kv, &mut cache.arena)
+                .unwrap();
+            assert_eq!(next_pos, 3);
+            let mut logits = vec![0.0f32; vocab];
+            model
+                .forward_token(1, next_pos, &mut cache.kv, &mut cache.arena, &mut logits)
+                .unwrap();
+            logits
+        };
+
+        let l1 = run_with_visual(0.5);
+        let l2 = run_with_visual(-1.5);
+        assert!(l1.iter().all(|v| v.is_finite()));
+        assert!(l2.iter().all(|v| v.is_finite()));
+        let max_diff = l1
+            .iter()
+            .zip(l2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 1e-4, "visual embeddings must influence subsequent LLM logits (diff={max_diff})");
+    }
 }

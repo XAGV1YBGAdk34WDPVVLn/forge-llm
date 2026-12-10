@@ -185,13 +185,29 @@ impl NkClient {
                         _ => {}
                     }
                 }
+                if let Some(u) = evt.get("usage") {
+                    let entry = perf.get_or_insert_with(StreamPerf::default);
+                    if let Some(pt) = u.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                        entry.prompt_tokens = pt as usize;
+                    }
+                    if let Some(ct) = u.get("completion_tokens").and_then(|v| v.as_u64()) {
+                        entry.generated_tokens = ct as usize;
+                    }
+                }
                 if let Some(p) = evt.get("nk_perf") {
-                    perf = Some(StreamPerf {
-                        prompt_tokens: p.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-                        generated_tokens: p.get("generated_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-                        decode_tok_s: p.get("decode_tok_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        max_seq_len: p.get("max_seq_len").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-                    });
+                    let entry = perf.get_or_insert_with(StreamPerf::default);
+                    if let Some(pt) = p.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                        entry.prompt_tokens = pt as usize;
+                    }
+                    if let Some(gt) = p.get("generated_tokens").and_then(|v| v.as_u64()) {
+                        entry.generated_tokens = gt as usize;
+                    }
+                    if let Some(tps) = p.get("decode_tok_s").and_then(|v| v.as_f64()) {
+                        entry.decode_tok_s = tps;
+                    }
+                    if let Some(ms) = p.get("max_seq_len").and_then(|v| v.as_u64()) {
+                        entry.max_seq_len = ms as usize;
+                    }
                 }
                 if let Some(delta) = evt
                     .get("choices")

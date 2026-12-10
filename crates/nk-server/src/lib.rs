@@ -1261,7 +1261,8 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                                 "kv_compactions": stats.kv_compactions,
                                 "kv_tokens_evicted": stats.kv_tokens_evicted,
                                 "prefill_tok_s": stats.prefill_tok_s(),
-                                "decode_tok_s": stats.decode_tok_s()
+                                "decode_tok_s": stats.decode_tok_s(),
+                                "max_seq_len": model.config.max_seq_len
                             }
                         });
                         let _ = tx.blocking_send(Ok(Event::default().data(tc_done.to_string())));
@@ -1291,7 +1292,8 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                                 "kv_compactions": stats.kv_compactions,
                                 "kv_tokens_evicted": stats.kv_tokens_evicted,
                                 "prefill_tok_s": stats.prefill_tok_s(),
-                                "decode_tok_s": stats.decode_tok_s()
+                                "decode_tok_s": stats.decode_tok_s(),
+                                "max_seq_len": model.config.max_seq_len
                             }
                         });
                         let _ = tx.blocking_send(Ok(Event::default().data(done_chunk.to_string())));

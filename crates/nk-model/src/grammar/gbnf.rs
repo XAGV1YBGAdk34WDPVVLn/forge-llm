@@ -540,4 +540,25 @@ mod tests {
         assert!(!g0.can_advance("foo=maybe"));
         assert!(g0.can_advance("a=0,b=no"));
     }
+
+    #[test]
+    fn gbnf_handles_negated_char_class_nullable_loops_and_errors() {
+        // Negated char class for quoted strings
+        let mut qs = GbnfGrammarState::parse(r#"root ::= "\"" [^"\n]* "\"" "#).unwrap();
+        assert!(qs.feed_str("\"hello world\""));
+        assert!(qs.is_complete());
+        let qs0 = GbnfGrammarState::parse(r#"root ::= "\"" [^"\n]* "\"" "#).unwrap();
+        assert!(!qs0.can_advance("\"bad\nline\""));
+
+        // Nullable star inside star must terminate cleanly without infinite epsilon loop
+        let mut nl = GbnfGrammarState::parse(r#"root ::= ("a"*)*"#).unwrap();
+        assert!(nl.is_complete());
+        assert!(nl.feed_str("aaa"));
+        assert!(nl.is_complete());
+
+        // Malformed grammars fail cleanly with Err
+        assert!(GbnfGrammarState::parse("foo ::= \"x\"").is_err());
+        assert!(GbnfGrammarState::parse("root ::= missing_rule").is_err());
+        assert!(GbnfGrammarState::parse("root ::= \"unterminated").is_err());
+    }
 }

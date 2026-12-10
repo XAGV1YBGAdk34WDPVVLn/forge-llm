@@ -217,7 +217,16 @@ impl JsonSchemaGrammarState {
     }
 
     pub fn is_complete(&self) -> bool {
-        matches!(self.lex, Lex::Done) && self.stack.is_empty()
+        if !self.stack.is_empty() {
+            return false;
+        }
+        match &self.lex {
+            Lex::Done => true,
+            Lex::InNumber { need_digit: false, buf, allowed, .. } => {
+                allowed.as_ref().is_none_or(|opts| opts.iter().any(|o| o == buf))
+            }
+            _ => false,
+        }
     }
 
     fn finish_value(&mut self) {
@@ -336,8 +345,18 @@ impl JsonSchemaGrammarState {
                         self.lex = Lex::InString { escape: false, unicode_rem: 4, buf, allowed };
                         return true;
                     }
-                    if matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
-                        buf.push(b as char);
+                    if let Some(decoded) = match b {
+                        b'"' => Some('"'),
+                        b'\\' => Some('\\'),
+                        b'/' => Some('/'),
+                        b'b' => Some('\x08'),
+                        b'f' => Some('\x0c'),
+                        b'n' => Some('\n'),
+                        b'r' => Some('\r'),
+                        b't' => Some('\t'),
+                        _ => None,
+                    } {
+                        buf.push(decoded);
                         self.lex = Lex::InString { escape: false, unicode_rem: 0, buf, allowed };
                         return true;
                     }
@@ -711,5 +730,41 @@ mod tests {
         assert!(!g.can_advance(r#"{"status":"ok"}"#));
         // Wrong array element type rejected
         assert!(!g.can_advance(r#"{"status":"ok","count":1,"tags":[123]}"#));
+    }
+
+    #[test]
+    fn schema_handles_root_integer_refs_nested_arrays_and_additional_properties() {
+        // Root-level integer completes without trailing whitespace
+        let int_schema = serde_json::json!({"type": "integer"});
+        let mut gi = JsonSchemaGrammarState::from_schema(&int_schema).unwrap();
+        assert!(gi.feed_str("-128"));
+        assert!(gi.is_complete());
+        assert!(!gi.can_advance(".5"));
+
+        // Nested $defs/$ref inside array + additionalProperties: true
+        let nested = serde_json::json!({
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer" },
+                        "active": { "type": "boolean" }
+                    },
+                    "required": ["id", "active"],
+                    "additionalProperties": false
+                }
+            },
+            "type": "object",
+            "properties": {
+                "items": { "type": "array", "items": { "$ref": "#/$defs/Item" } }
+            },
+            "required": ["items"],
+            "additionalProperties": true
+        });
+        let mut gn = JsonSchemaGrammarState::from_schema(&nested).unwrap();
+        assert!(gn.feed_str(r#"{"items":[{"id":1,"active":true}],"extra_note":"allowed"}"#));
+        assert!(gn.is_complete());
+        let gn0 = JsonSchemaGrammarState::from_schema(&nested).unwrap();
+        assert!(!gn0.can_advance(r#"{"items":[{"id":1,"active":true,"bad":0}]}"#));
     }
 }

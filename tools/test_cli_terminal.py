@@ -303,6 +303,65 @@ class TestCliTerminal(unittest.TestCase):
         self.assertIn("--nocapture", details[0][1])
         sb.finish_task("tool")
 
+    def test_real_pty_esc_monitor_recall_alt_m_steer_and_ctrl_o(self) -> None:
+        """Drive EscCancelMonitor over a real POSIX PTY with raw escape bytes."""
+        master_fd, slave_fd = pty.openpty()
+        pid = os.fork()
+        if pid == 0:
+            os.close(master_fd)
+            os.setsid()
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            os.dup2(slave_fd, 0)
+            os.dup2(slave_fd, 1)
+            if slave_fd > 2:
+                os.close(slave_fd)
+            from nk_cli.terminal import EscCancelMonitor, TypeaheadQueue
+
+            ta = TypeaheadQueue()
+            toggled = [0]
+
+            with EscCancelMonitor(
+                typeahead=ta,
+                on_toggle_verbose=lambda: toggled.__setitem__(0, toggled[0] + 1),
+            ) as mon:
+                # Wait up to 2s for parent to drive all sequences ending with bare Esc
+                deadline = time.monotonic() + 2.5
+                while not mon.cancelled.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            steers = ta.pop_steer_all()
+            ok = (
+                steers == ["hello nk"]
+                and ta.queued_count() == 0
+                and toggled[0] == 1
+                and mon.cancelled.is_set()
+            )
+            os._exit(0 if ok else 1)
+
+        os.close(slave_fd)
+        try:
+            time.sleep(0.15)
+            # 1. Type "hello world" + Enter -> queues it
+            os.write(master_fd, b"hello world\r")
+            time.sleep(0.08)
+            # 2. Press Up arrow (\x1b[A) -> recalls "hello world" into draft
+            os.write(master_fd, b"\x1b[A")
+            time.sleep(0.08)
+            # 3. Backspace 5 chars ("world") and type "nk" -> draft is "hello nk"
+            os.write(master_fd, b"\x7f\x7f\x7f\x7f\x7fnk")
+            time.sleep(0.08)
+            # 4. Press Alt-M (\x1bm) -> submits "hello nk" as live steering (does NOT cancel!)
+            os.write(master_fd, b"\x1bm")
+            time.sleep(0.08)
+            # 5. Press Ctrl-O (\x0f) -> toggles verbose
+            os.write(master_fd, b"\x0f")
+            time.sleep(0.08)
+            # 6. Press bare Esc (\x1b) -> sets cancelled
+            os.write(master_fd, b"\x1b")
+            _, status = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0, "Real PTY EscCancelMonitor sequence failed")
+        finally:
+            os.close(master_fd)
+
 
 if __name__ == "__main__":
     unittest.main()
