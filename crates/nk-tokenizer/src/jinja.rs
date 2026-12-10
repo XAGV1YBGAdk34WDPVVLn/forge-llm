@@ -244,6 +244,22 @@ fn looks_like_jinja_chat_template(tmpl: &str) -> bool {
     (tmpl.contains("{{") || tmpl.contains("{%")) && tmpl.contains("messages")
 }
 
+fn resolve_jinja_thinking(req_effort: Option<&str>) -> (bool, Option<String>) {
+    if let Some(raw) = req_effort {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => return (false, Some("off".to_owned())),
+            "low" | "l" => return (true, Some("low".to_owned())),
+            "medium" | "med" | "m" => return (true, None),
+            "high" | "h" => return (true, Some("high".to_owned())),
+            "xhigh" | "xh" | "max" | "extra" => return (true, Some("xhigh".to_owned())),
+            _ => {}
+        }
+    }
+    let enable_thinking = enable_thinking_default();
+    let reasoning_effort = reasoning_effort_default(enable_thinking);
+    (enable_thinking, reasoning_effort)
+}
+
 impl Tokenizer {
     /// Returns true if the GGUF contains a `tokenizer.chat_template` that compiles cleanly in `minijinja`.
     pub fn has_valid_jinja_template(&self) -> bool {
@@ -256,11 +272,29 @@ impl Tokenizer {
         build_jinja_env(tmpl).is_ok()
     }
 
+    /// Returns true if the GGUF's Jinja template natively handles `reasoning_effort` or `enable_thinking`.
+    pub fn template_supports_reasoning_effort(&self) -> bool {
+        self.chat_template
+            .as_deref()
+            .is_some_and(|t| t.contains("reasoning_effort") || t.contains("enable_thinking"))
+            && self.has_valid_jinja_template()
+    }
+
     /// Attempt to render `messages` + optional `tools` using the GGUF's embedded Jinja2 `chat_template`.
     pub fn try_render_jinja(
         &self,
         messages: &[ChatTurn],
         tools: Option<&[JsonValue]>,
+    ) -> Result<String, String> {
+        self.try_render_jinja_with_effort(messages, tools, None)
+    }
+
+    /// Attempt to render `messages` + optional `tools` with an explicit per-request `reasoning_effort`.
+    pub fn try_render_jinja_with_effort(
+        &self,
+        messages: &[ChatTurn],
+        tools: Option<&[JsonValue]>,
+        req_effort: Option<&str>,
     ) -> Result<String, String> {
         let tmpl_src = self
             .chat_template
@@ -284,8 +318,7 @@ impl Tokenizer {
             .get(self.eos_id as usize)
             .cloned()
             .unwrap_or_default();
-        let enable_thinking = enable_thinking_default();
-        let reasoning_effort = reasoning_effort_default(enable_thinking);
+        let (enable_thinking, reasoning_effort) = resolve_jinja_thinking(req_effort);
 
         let rendered = if let Some(t_list) = tools.filter(|t| !t.is_empty()) {
             tmpl.render(context! {
@@ -332,6 +365,15 @@ impl Tokenizer {
         messages: &[ChatTurn],
         tools: Option<&[JsonValue]>,
     ) -> Option<String> {
+        self.try_jinja_checkpoint_prefix_with_effort(messages, tools, None)
+    }
+
+    pub fn try_jinja_checkpoint_prefix_with_effort(
+        &self,
+        messages: &[ChatTurn],
+        tools: Option<&[JsonValue]>,
+        req_effort: Option<&str>,
+    ) -> Option<String> {
         let first_sys = messages.first().filter(|m| m.role == "system");
         if first_sys.is_none() && tools.filter(|t| !t.is_empty()).is_none() {
             return None;
@@ -348,8 +390,8 @@ impl Tokenizer {
         turns_a.push(ChatTurn::new("user", SENT_A));
         turns_b.push(ChatTurn::new("user", SENT_B));
 
-        let r_a = self.try_render_jinja(&turns_a, tools).ok()?;
-        let r_b = self.try_render_jinja(&turns_b, tools).ok()?;
+        let r_a = self.try_render_jinja_with_effort(&turns_a, tools, req_effort).ok()?;
+        let r_b = self.try_render_jinja_with_effort(&turns_b, tools, req_effort).ok()?;
 
         let mut lcp_bytes = 0usize;
         for (ca, cb) in r_a.chars().zip(r_b.chars()) {
@@ -563,6 +605,41 @@ mod tests {
         assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
         let ckpt = tok.try_jinja_checkpoint_prefix(&turns, Some(&tools)).expect("ckpt");
         assert!(prompt.starts_with(&ckpt));
+    }
+
+    #[test]
+    fn renders_qwen4_per_request_reasoning_effort_levels() {
+        let tmpl = r#"
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('bad effort ' ~ reasoning_effort) -}}
+{%- endif -%}
+{%- if enable_thinking is not none and enable_thinking and reasoning_effort == 'off' -%}
+    {{- raise_exception('conflict') -}}
+{%- endif -%}
+{%- set effort = 'off' if (enable_thinking is not none and not enable_thinking) else (reasoning_effort if reasoning_effort is not none else 'high') -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.<|im_end|>\n' -}}
+{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}{%- endfor -%}
+{{- '<|im_start|>assistant\n<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+"#;
+        let tok = mk_tok(&["<|endoftext|>", "<|im_end|>", "<|im_start|>"], tmpl, false);
+        assert!(tok.template_supports_reasoning_effort());
+        let turns = vec![ChatTurn::new("user", "Hi")];
+
+        let p_off = tok.try_render_jinja_with_effort(&turns, None, Some("off")).expect("off");
+        assert!(p_off.contains("Reasoning effort is set to off."));
+        assert!(p_off.ends_with("<think></think>"), "effort=off must close think tag: {p_off}");
+
+        let p_low = tok.try_render_jinja_with_effort(&turns, None, Some("low")).expect("low");
+        assert!(p_low.contains("Reasoning effort is set to low."));
+        assert!(p_low.ends_with("<think>"));
+
+        let p_med = tok.try_render_jinja_with_effort(&turns, None, Some("medium")).expect("medium");
+        assert!(p_med.contains("Reasoning effort is set to high."));
+
+        let p_xhigh = tok.try_render_jinja_with_effort(&turns, None, Some("xhigh")).expect("xhigh");
+        assert!(p_xhigh.contains("Reasoning effort is set to xhigh."));
     }
 
     #[test]

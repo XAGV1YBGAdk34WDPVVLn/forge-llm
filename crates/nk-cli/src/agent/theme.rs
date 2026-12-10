@@ -230,64 +230,6 @@ impl StreamColorizer {
         self.tag_buf.push_str(chunk);
         let mut visible = String::new();
         let mut think_text = String::new();
-
-        while !self.tag_buf.is_empty() {
-            if !self.in_think {
-                // Strip stray closing tags if a template prefilled `<think>` without echoing it.
-                if let Some((cidx, ctag)) = CLOSE
-                    .iter()
-                    .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
-                    .min_by_key(|(i, _)| *i)
-                    && OPEN.iter().all(|&o| self.tag_buf.find(o).is_none_or(|oi| cidx < oi))
-                {
-                    visible.push_str(&self.tag_buf[..cidx]);
-                    self.tag_buf.drain(..cidx + ctag.len());
-                    continue;
-                }
-                if let Some((idx, tag)) = OPEN
-                    .iter()
-                    .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
-                    .min_by_key(|(i, _)| *i)
-                {
-                    visible.push_str(&self.tag_buf[..idx]);
-                    self.tag_buf.drain(..idx + tag.len());
-                    self.in_think = true;
-                    continue;
-                }
-                let hold = Self::trailing_tag_prefix_len(&self.tag_buf, OPEN)
-                    .max(Self::trailing_tag_prefix_len(&self.tag_buf, CLOSE));
-                let safe = self.tag_buf.len() - hold;
-                if safe > 0 {
-                    visible.push_str(&self.tag_buf[..safe]);
-                    self.tag_buf.drain(..safe);
-                }
-                break;
-            } else {
-                if let Some((idx, tag)) = CLOSE
-                    .iter()
-                    .filter_map(|&t| self.tag_buf.find(t).map(|i| (i, t)))
-                    .min_by_key(|(i, _)| *i)
-                {
-                    if verbose {
-                        think_text.push_str(&self.tag_buf[..idx]);
-                    }
-                    self.tag_buf.drain(..idx + tag.len());
-                    self.in_think = false;
-                    continue;
-                }
-                let hold = Self::trailing_tag_prefix_len(&self.tag_buf, CLOSE);
-                let safe = self.tag_buf.len() - hold;
-                if safe > 0 {
-                    self.think_bytes += safe;
-                    if verbose {
-                        think_text.push_str(&self.tag_buf[..safe]);
-                    }
-                    self.tag_buf.drain(..safe);
-                }
-                break;
-            }
-        }
-
         let mut out = String::new();
         let mut closed_think_now = false;
 
@@ -395,7 +337,13 @@ impl StreamColorizer {
         if !self.fence_buf.is_empty() {
             out.push_str(&std::mem::take(&mut self.fence_buf));
         }
-        if color_enabled() {
+        let had_active_style = self.in_code_fence
+            || self.in_fence_lang
+            || self.in_inline
+            || self.in_heading
+            || self.in_bold
+            || self.prose_color_active;
+        if color_enabled() && (had_active_style || !out.is_empty()) {
             out.push_str(RESET);
         }
         self.in_code_fence = false;
@@ -618,6 +566,7 @@ mod tests {
         let thought = c.push("<think>reasoning</think>Answer", true);
         assert!(!thought.contains("\x1b[90m") && !thought.contains("\x1b[2m"));
         assert!(thought.contains(THINK_COLOR) && thought.contains(WHITE));
+        assert!(thought.contains("╭─ thinking") && thought.contains("╰─"), "verbose think frame should open and close immediately: {thought:?}");
 
         // Verify WHITE is emitted ONCE across consecutive prose tokens (no redundant ANSI flood!)
         let mut c2 = StreamColorizer::new();
@@ -634,5 +583,10 @@ mod tests {
         assert!(md.contains(BOLD) && !md.contains("**"), "bold delimiters should render cleanly: {md:?}");
         assert!(md.contains("• "), "bullet marker should render as cyan dot: {md:?}");
         assert!(md.contains(YELLOW) && md.contains("rust"), "fence language should be highlighted: {md:?}");
+
+        // Hidden-only `<think>` in compact mode MUST flush empty (never a stray RESET that fakes visible text!)
+        let mut c4 = StreamColorizer::new();
+        assert!(c4.push("<think>hidden thoughts only", false).is_empty());
+        assert!(c4.flush(false).is_empty(), "hidden-only think must flush empty");
     }
 }

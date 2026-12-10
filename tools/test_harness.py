@@ -432,9 +432,116 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
     assert "Line one of reply." in vis2 and "Line two flows upward." in vis2 and "Line three stays visible." in vis2, (
         f"multi-line upward flow broken on VT100 screen!\n{vis2[-600:]}"
     )
+
+    # Also verify empty/unclosed-<think> recovery:
+    # 1) Turn 1 hits finish_reason="length" inside `<think>` -> CLI auto-retries with effort="off" and shows answer.
+    # 2) Turn 2 omits `</think>` with finish_reason="stop" -> CLI recovers text directly instead of blank stop.
+    seen_efforts: list[str] = []
+
+    class _RecoveryHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                body = json.dumps({"data": [{"id": "mock:qwen4-35b"}]}).encode()
+            elif self.path == "/api/diagnostics":
+                body = json.dumps({"loaded_model": {"max_seq": 65536}}).encode()
+            else:
+                body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(ln) if ln > 0 else b"{}"
+            req = json.loads(raw.decode("utf-8", "replace"))
+            eff = str(req.get("reasoning_effort") or "")
+            seen_efforts.append(eff)
+            last_user = ""
+            for m in reversed(req.get("messages") or []):
+                if m.get("role") == "user":
+                    last_user = str(m.get("content") or "")
+                    break
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            def send_evt(obj: dict) -> None:
+                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+                self.wfile.flush()
+
+            if "turn1" in last_user and eff != "off":
+                # Simulate thinking exhausting token limit with NO `</think>`!
+                send_evt({"choices": [{"delta": {"content": "<think>Exhaustive reasoning that hits limit"}}]})
+                send_evt({"choices": [{"delta": {}, "finish_reason": "length"}], "nk_perf": {"prompt_tokens": 100, "generated_tokens": 512, "decode_tok_s": 45.0, "max_seq_len": 65536}})
+            elif "turn1" in last_user and eff == "off":
+                send_evt({"choices": [{"delta": {"content": "Recovered direct answer after length retry."}}]})
+                send_evt({"choices": [{"delta": {}, "finish_reason": "stop"}], "nk_perf": {"prompt_tokens": 100, "generated_tokens": 12, "decode_tok_s": 50.0, "max_seq_len": 65536}})
+            else:
+                # Simulate model omitting `</think>` on a normal `finish_reason="stop"` turn!
+                send_evt({"choices": [{"delta": {"content": "<think>Direct answer emitted without closing tag."}}]})
+                send_evt({"choices": [{"delta": {}, "finish_reason": "stop"}], "nk_perf": {"prompt_tokens": 120, "generated_tokens": 15, "decode_tok_s": 50.0, "max_seq_len": 65536}})
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    tmp_home3 = tempfile.mkdtemp(prefix="nk-test-rec-")
+    env3 = dict(os.environ, HOME=tmp_home3, TERM="xterm-256color")
+    srv3 = ThreadingHTTPServer(("127.0.0.1", 0), _RecoveryHandler)
+    port3 = srv3.server_address[1]
+    threading.Thread(target=srv3.serve_forever, daemon=True).start()
+    m3, s3 = pty.openpty()
+    fcntl.ioctl(s3, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    proc3 = subprocess.Popen(
+        [nk_bin, "--url", f"http://127.0.0.1:{port3}", "-m", "mock:qwen4-35b", "--mode", "ask"],
+        stdin=s3, stdout=s3, stderr=s3, env=env3, start_new_session=True, close_fds=True,
+    )
+    os.close(s3)
+    cap3 = bytearray()
+    try:
+        def drain3_until(needle: bytes, timeout: float) -> bool:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if needle in cap3:
+                    return True
+                r, _, _ = select.select([m3], [], [], 0.03)
+                if not r:
+                    continue
+                try:
+                    c = os.read(m3, 8192)
+                    if not c:
+                        break
+                    cap3.extend(c)
+                except OSError:
+                    break
+            return needle in cap3
+
+        assert drain3_until(b"ready", 3.0), "recovery test dock did not reach ready state"
+        os.write(m3, b"turn1 test\r")
+        assert drain3_until(b"Recovered direct answer after length retry.", 3.0), (
+            f"Auto-retry on unclosed-<think> length limit failed! efforts={seen_efforts} out={cap3.decode('utf-8','replace')[-500:]}"
+        )
+        os.write(m3, b"turn2 test\r")
+        assert drain3_until(b"Direct answer emitted without closing tag.", 3.0), (
+            f"Recovery on omitted </think> with stop failed! out={cap3.decode('utf-8','replace')[-500:]}"
+        )
+        os.write(m3, b"/exit\r")
+        proc3.wait(timeout=3.0)
+    finally:
+        os.close(m3)
+        srv3.shutdown()
+        srv3.server_close()
+        shutil.rmtree(tmp_home3, ignore_errors=True)
+    assert "off" in seen_efforts, f"expected auto-retry with effort=off, got {seen_efforts}"
+
     return (
-        f"VT100 DECSTBM dock verified (saw_loading=True, spinner_frames={len(vt2.loading_frames)}, "
-        f"live_input={vt2.saw_live_draft[:30]!r}, steer_border=True, multiline=3/3)"
+        f"VT100 DECSTBM dock + recovery verified (saw_loading=True, spinner_frames={len(vt2.loading_frames)}, "
+        f"live_input={vt2.saw_live_draft[:30]!r}, steer_border=True, multiline=3/3, recovery=2/2)"
     )
 
 

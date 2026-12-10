@@ -994,39 +994,27 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let tools_owned = req.tools.clone();
     let allowed_tools = tool_names_from_defs(req.tools.as_deref());
-    let mut turns = build_turns(&req.messages);
-    let eff_str = req
+    let turns_base = build_turns(&req.messages);
+    let eff_owned: String = req
         .reasoning_effort
-        .as_deref()
-        .unwrap_or(if json_mode { "medium" } else { "xhigh" });
-    let eff_hint = match eff_str.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => Some("Answer directly without internal <think> reasoning."),
-        "low" => Some("Keep internal reasoning very brief (1-3 short sentences)."),
-        "medium" | "med" => None,
-        "high" => Some("Think carefully through edge cases and verify details before answering."),
-        "xhigh" | "max" | "default" | "auto" => Some("Reason exhaustively step-by-step, checking every edge case and invariant before finalizing."),
-        _ => None,
-    };
-    if let Some(h) = eff_hint {
-        if let Some(sys) = turns.iter_mut().find(|t| t.role == "system") {
-            sys.content.push_str("\n\n");
-            sys.content.push_str(h);
-        } else {
-            turns.insert(
-                0,
-                ChatTurn {
-                    role: "system".into(),
-                    content: h.into(),
-                    tool_calls: Vec::new(),
-                },
-            );
+        .clone()
+        .unwrap_or_else(|| if json_mode { "medium".into() } else { "xhigh".into() });
+    let eff_hint_for_non_native = |eff_s: &str| -> Option<&'static str> {
+        match eff_s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some("Answer directly without internal <think> reasoning."),
+            "low" => Some("Keep internal reasoning very brief (1-3 short sentences)."),
+            "medium" | "med" => None,
+            "high" => Some("Think carefully through edge cases and verify details before answering."),
+            "xhigh" | "max" | "default" | "auto" => Some("Think thoroughly step-by-step and verify edge cases before answering."),
+            _ => None,
         }
-    }
+    };
     let created = unix_secs();
 
     if req.stream {
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
         let state_clone = Arc::clone(&state);
+        let mut turns = turns_base;
         tokio::task::spawn_blocking(move || {
             let already_loaded = state_clone
                 .loaded
@@ -1060,15 +1048,34 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                     return;
                 }
             };
+            // Only append a system-prompt reasoning hint if the model's Jinja template does NOT
+            // natively handle `reasoning_effort` (prevents double-prompting Qwen4 into endless <think>!).
+            if !model.tokenizer.template_supports_reasoning_effort()
+                && let Some(h) = eff_hint_for_non_native(&eff_owned)
+            {
+                if let Some(sys) = turns.iter_mut().find(|t| t.role == "system") {
+                    sys.content.push_str("\n\n");
+                    sys.content.push_str(h);
+                } else {
+                    turns.insert(
+                        0,
+                        ChatTurn {
+                            role: "system".into(),
+                            content: h.into(),
+                            tool_calls: Vec::new(),
+                        },
+                    );
+                }
+            }
             let (prompt, tpl_engine, tpl_err) = model
                 .tokenizer
-                .format_messages_with_engine(&turns, tools_owned.as_deref());
+                .format_messages_with_engine_and_effort(&turns, tools_owned.as_deref(), Some(&eff_owned));
             if let Some(ref e) = tpl_err {
                 tracing::debug!("chat template fallback ({tpl_engine}) for {model_name}: {e}");
             }
             let checkpoint = model
                 .tokenizer
-                .system_checkpoint_prefix(&turns, tools_owned.as_deref())
+                .system_checkpoint_prefix_with_effort(&turns, tools_owned.as_deref(), Some(&eff_owned))
                 .filter(|ckpt| prompt.starts_with(ckpt));
             let is_qwen4 = matches!(model.config.arch, nk_model::ModelArch::Qwen4Exp);
             let top_p = req_top_p.unwrap_or(if is_qwen4 { 0.95 } else { 0.9 });
@@ -1094,6 +1101,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 String::new()
             };
             let mut suppress_tool_markup = false;
+            let mut suppressed_buf = String::new();
             let mut tool_markup_tokens: usize = 0;
             let mut in_think = prefilled_think;
             let mut emitted_prefilled_think = !prefilled_think;
@@ -1185,16 +1193,32 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                             }
                         }
                         full_out.push_str(piece);
-                        if piece.contains("<think>") || piece.contains("[THINK]") {
-                            in_think = true;
+                        // Split-safe `<think>` / `</think>` state check across token boundaries.
+                        let scan_from = full_out.len().saturating_sub(piece.len() + 16);
+                        let mut scan_start = scan_from;
+                        while scan_start > 0 && !full_out.is_char_boundary(scan_start) {
+                            scan_start -= 1;
                         }
-                        if piece.contains("</think>") || piece.contains("[/THINK]") {
-                            in_think = false;
+                        let tail = &full_out[scan_start..];
+                        let last_open = ["<think>", "[THINK]"]
+                            .iter()
+                            .filter_map(|t| tail.rfind(t).map(|i| i + t.len()))
+                            .max();
+                        let last_close = ["</think>", "[/THINK]"]
+                            .iter()
+                            .filter_map(|t| tail.rfind(t).map(|i| i + t.len()))
+                            .max();
+                        match (last_open, last_close) {
+                            (Some(o), Some(c)) => in_think = o > c,
+                            (Some(_), None) => in_think = true,
+                            (None, Some(_)) => in_think = false,
+                            (None, None) => {}
                         }
                         let mut emit: &str = piece;
                         let mut pending_tool_status: Option<usize> = None;
                         if has_tools && !in_think {
                             if suppress_tool_markup {
+                                suppressed_buf.push_str(piece);
                                 emit = "";
                                 tool_markup_tokens += 1;
                                 if tool_markup_tokens == 1 || tool_markup_tokens.is_multiple_of(8) {
@@ -1210,6 +1234,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                                 ] {
                                     if let Some(pos) = piece.find(marker) {
                                         suppress_tool_markup = true;
+                                        suppressed_buf.push_str(&piece[pos..]);
                                         tool_markup_tokens = 1;
                                         emit = &piece[..pos];
                                         pending_tool_status = Some(1);
@@ -1325,7 +1350,26 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                         });
                         let _ = tx.blocking_send(Ok(Event::default().data(tc_done.to_string())));
                     } else {
-                        let finish_reason = if stats.generated_tokens >= max_tokens {
+                        // CRITICAL: If we suppressed raw tool markup during streaming but `extract_openai_tool_calls`
+                        // found no valid tool call (e.g. malformed/truncated JSON or prose mentioning `<tool_call>`),
+                        // flush the suppressed text now so the client NEVER sees a silent empty stop!
+                        if !suppressed_buf.is_empty() {
+                            let flush_chunk = serde_json::json!({
+                                "id": "chatcmpl-nk",
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": suppressed_buf},
+                                    "finish_reason": null
+                                }]
+                            });
+                            let _ = tx.blocking_send(Ok(Event::default().data(flush_chunk.to_string())));
+                        }
+                        let finish_reason = if stats.generated_tokens >= max_tokens
+                            || stats.prompt_tokens + stats.generated_tokens >= model.config.max_seq_len
+                        {
                             "length"
                         } else {
                             "stop"
@@ -1375,17 +1419,35 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     }
 
     let state_clone = Arc::clone(&state);
+    let mut turns = turns_base;
     let res = tokio::task::spawn_blocking(move || {
         let (model, cache_arc) = get_or_load_model(&state_clone, &model_name)?;
+        if !model.tokenizer.template_supports_reasoning_effort()
+            && let Some(h) = eff_hint_for_non_native(&eff_owned)
+        {
+            if let Some(sys) = turns.iter_mut().find(|t| t.role == "system") {
+                sys.content.push_str("\n\n");
+                sys.content.push_str(h);
+            } else {
+                turns.insert(
+                    0,
+                    ChatTurn {
+                        role: "system".into(),
+                        content: h.into(),
+                        tool_calls: Vec::new(),
+                    },
+                );
+            }
+        }
         let (prompt, tpl_engine, tpl_err) = model
             .tokenizer
-            .format_messages_with_engine(&turns, tools_owned.as_deref());
+            .format_messages_with_engine_and_effort(&turns, tools_owned.as_deref(), Some(&eff_owned));
         if let Some(ref e) = tpl_err {
             tracing::debug!("chat template fallback ({tpl_engine}) for {model_name}: {e}");
         }
         let checkpoint = model
             .tokenizer
-            .system_checkpoint_prefix(&turns, tools_owned.as_deref())
+            .system_checkpoint_prefix_with_effort(&turns, tools_owned.as_deref(), Some(&eff_owned))
             .filter(|ckpt| prompt.starts_with(ckpt));
         let is_qwen4 = matches!(model.config.arch, nk_model::ModelArch::Qwen4Exp);
         let top_p = req_top_p.unwrap_or(if is_qwen4 { 0.95 } else { 0.9 });
@@ -1402,7 +1464,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             grammar: grammar_constraint,
             ..Default::default()
         };
-        let prefilled_think = prompt.ends_with("<think>");
+        let prefilled_think = prompt.trim_end().ends_with("<think>");
         let cancel_sync = AtomicBool::new(false);
         let Some(_ticket) = state_clone.scheduler.acquire(&cancel_sync) else {
             return Err("request cancelled while queued".into());
@@ -1411,12 +1473,13 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
         let stats = model
             .generate_with_cache(&prompt, checkpoint.as_deref(), max_tokens, cfg, &mut cache, |_, _, _| {}, |_| {})
             .map_err(|e| e.to_string())?;
-        Ok::<_, String>((stats, prefilled_think))
+        let max_seq_len = model.config.max_seq_len;
+        Ok::<_, String>((stats, prefilled_think, max_seq_len))
     })
     .await;
 
     match res {
-        Ok(Ok((stats, prefilled_think))) => {
+        Ok(Ok((stats, prefilled_think, max_seq_len))) => {
             let full_text = if prefilled_think && !stats.text.starts_with("<think>") {
                 format!("<think>{}", stats.text)
             } else {
@@ -1427,7 +1490,15 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             } else {
                 (full_text, Vec::new())
             };
-            let finish_reason = if tool_calls.is_empty() { "stop" } else { "tool_calls" };
+            let finish_reason = if !tool_calls.is_empty() {
+                "tool_calls"
+            } else if stats.generated_tokens >= max_tokens
+                || stats.prompt_tokens + stats.generated_tokens >= max_seq_len
+            {
+                "length"
+            } else {
+                "stop"
+            };
             let mut msg = serde_json::json!({
                 "role": "assistant",
                 "content": content

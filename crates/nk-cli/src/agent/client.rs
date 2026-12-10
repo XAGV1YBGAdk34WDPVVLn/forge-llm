@@ -26,6 +26,7 @@ pub struct StreamTurnResult {
     pub content: String,
     pub tool_calls: Vec<ToolCallDelta>,
     pub perf: Option<StreamPerf>,
+    pub finish_reason: Option<String>,
     pub cancelled: bool,
 }
 
@@ -151,6 +152,7 @@ impl NkClient {
                     content: String::new(),
                     tool_calls: Vec::new(),
                     perf: None,
+                    finish_reason: None,
                     cancelled: true,
                 });
             }
@@ -174,6 +176,7 @@ impl NkClient {
         let mut content = String::new();
         let mut tc_map: Vec<ToolCallDelta> = Vec::new();
         let mut perf: Option<StreamPerf> = None;
+        let mut finish_reason: Option<String> = None;
         let mut cancelled = false;
         let mut saw_done = false;
 
@@ -296,44 +299,50 @@ impl NkClient {
                         entry.max_seq_len = ms as usize;
                     }
                 }
-                if let Some(delta) = evt
+                if let Some(choice0) = evt
                     .get("choices")
                     .and_then(|c| c.as_array())
                     .and_then(|a| a.first())
-                    .and_then(|c| c.get("delta"))
                 {
-                    if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str())
-                        && !rc.is_empty()
+                    if let Some(fr) = choice0.get("finish_reason").and_then(|v| v.as_str())
+                        && !fr.is_empty()
                     {
-                        batch_text.push_str(rc);
+                        finish_reason = Some(fr.to_string());
                     }
-                    if let Some(c) = delta.get("content").and_then(|v| v.as_str())
-                        && !c.is_empty()
-                    {
-                        content.push_str(c);
-                        batch_text.push_str(c);
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                        for tc in tcs {
-                            let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                            while tc_map.len() <= idx {
-                                tc_map.push(ToolCallDelta {
-                                    id: format!("call_{}", tc_map.len()),
-                                    name: String::new(),
-                                    arguments: String::new(),
-                                });
-                            }
-                            if let Some(id) = tc.get("id").and_then(|v| v.as_str())
-                                && !id.is_empty()
-                            {
-                                tc_map[idx].id = id.to_string();
-                            }
-                            if let Some(f) = tc.get("function") {
-                                if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-                                    tc_map[idx].name.push_str(n);
+                    if let Some(delta) = choice0.get("delta") {
+                        if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str())
+                            && !rc.is_empty()
+                        {
+                            batch_text.push_str(rc);
+                        }
+                        if let Some(c) = delta.get("content").and_then(|v| v.as_str())
+                            && !c.is_empty()
+                        {
+                            content.push_str(c);
+                            batch_text.push_str(c);
+                        }
+                        if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                            for tc in tcs {
+                                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                while tc_map.len() <= idx {
+                                    tc_map.push(ToolCallDelta {
+                                        id: format!("call_{}", tc_map.len()),
+                                        name: String::new(),
+                                        arguments: String::new(),
+                                    });
                                 }
-                                if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
-                                    tc_map[idx].arguments.push_str(a);
+                                if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                                    && !id.is_empty()
+                                {
+                                    tc_map[idx].id = id.to_string();
+                                }
+                                if let Some(f) = tc.get("function") {
+                                    if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
+                                        tc_map[idx].name.push_str(n);
+                                    }
+                                    if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
+                                        tc_map[idx].arguments.push_str(a);
+                                    }
                                 }
                             }
                         }
@@ -366,6 +375,7 @@ impl NkClient {
             content,
             tool_calls,
             perf,
+            finish_reason,
             cancelled,
         })
     }

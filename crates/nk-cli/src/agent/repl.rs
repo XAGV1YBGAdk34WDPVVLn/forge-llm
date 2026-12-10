@@ -714,6 +714,8 @@ async fn run_agent_turn(
     }
 
     let active_detail = Arc::new(Mutex::new(String::new()));
+    let mut empty_retry_used = false;
+    let mut step_effort_override: Option<&'static str> = None;
 
     for _step in 0..24 {
         if let Some(note) = session::auto_enforce_budget(
@@ -756,8 +758,9 @@ async fn run_agent_turn(
             status_on_line.set(true);
         }
 
+        let active_effort = step_effort_override.take().unwrap_or(effort);
         let est_prompt = session::estimate_messages_tokens_with_tools(messages, tool_schema_tokens);
-        let eff_max = config::effort_max_tokens(effort);
+        let eff_max = config::effort_max_tokens(active_effort);
         let max_toks = (*known_max_ctx)
             .saturating_sub(est_prompt)
             .clamp(512, eff_max);
@@ -769,7 +772,7 @@ async fn run_agent_turn(
                 if tool_defs.is_empty() { None } else { Some(tool_defs) },
                 0.4,
                 max_toks,
-                Some(effort),
+                Some(active_effort),
                 &cancel,
                 |st| {
                     // Never clobber an unfinished line of assistant text when a non-dock status phase begins!
@@ -894,13 +897,16 @@ async fn run_agent_turn(
 
         let tail = colorizer.flush(verbose.load(Ordering::Relaxed));
         if !tail.is_empty() {
-            if !printed_any.get() {
+            let only_reset = tail == theme::RESET;
+            if !printed_any.get() && !only_reset {
                 print!("{} ", theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"));
                 printed_any.set(true);
             }
-            print!("{tail}");
-            let _ = io::stdout().flush();
-            ended_with_newline.set(tail.ends_with('\n'));
+            if printed_any.get() {
+                print!("{tail}");
+                let _ = io::stdout().flush();
+                ended_with_newline.set(tail.ends_with('\n'));
+            }
         }
         if printed_any.get() && !ended_with_newline.get() {
             println!();
@@ -931,6 +937,91 @@ async fn run_agent_turn(
         }
 
         if turn.tool_calls.is_empty() {
+            let trimmed_raw = turn.content.trim();
+            let unclosed_think = (trimmed_raw.starts_with("<think>") && !trimmed_raw.contains("</think>"))
+                || (trimmed_raw.starts_with("[THINK]") && !trimmed_raw.contains("[/THINK]"));
+            let hit_length = turn.finish_reason.as_deref() == Some("length");
+            let visible_clean = session::strip_think_blocks(&turn.content);
+            let gen_toks = turn.perf.as_ref().map_or(0, |p| p.generated_tokens);
+            let fin_label = turn.finish_reason.as_deref().unwrap_or("stop");
+
+            // Case 1: Model finished speaking (`finish_reason=stop`) but omitted `</think>`, so
+            // compact mode hid its answer. Recover and render the text cleanly immediately!
+            if !printed_any.get() && unclosed_think && !hit_length {
+                let recovered = trimmed_raw
+                    .strip_prefix("<think>")
+                    .or_else(|| trimmed_raw.strip_prefix("[THINK]"))
+                    .unwrap_or(trimmed_raw)
+                    .trim();
+                if !recovered.is_empty() {
+                    let mut rec_col = StreamColorizer::new();
+                    let body = rec_col.push(recovered, false);
+                    let tail = rec_col.flush(false);
+                    println!(
+                        "{} {body}{tail}",
+                        theme::paint(&format!("{BOLD}{GREEN}"), "nk ›")
+                    );
+                    let asst = serde_json::json!({"role": "assistant", "content": recovered});
+                    messages.push(asst.clone());
+                    if let Some(st) = store
+                        && !session_id.is_empty()
+                    {
+                        let _ = st.append_message(session_id, &asst);
+                    }
+                    let steers = typeahead.pop_steer_all();
+                    if !steers.is_empty() {
+                        let joined = steers.join("\n");
+                        println!("\n{} {joined}", theme::paint(MAGENTA, "↳ [steering]"));
+                        let steer_msg = serde_json::json!({
+                            "role": "user",
+                            "content": format!("[Live user guidance while working]: {joined}")
+                        });
+                        messages.push(steer_msg.clone());
+                        if let Some(st) = store
+                            && !session_id.is_empty()
+                        {
+                            let _ = st.append_message(session_id, &steer_msg);
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            // Case 2: No visible text was printed (e.g. `<think>` exhausted `max_tokens`/`max_seq`,
+            // closed `</think>` then stopped empty, or immediate EOS). Auto-retry ONCE with
+            // `effort=off` (which emits `<think></think>` so the model answers directly) instead
+            // of silently dropping back to the prompt!
+            if !printed_any.get() && (hit_length || visible_clean.is_empty() || unclosed_think) {
+                if !empty_retry_used {
+                    empty_retry_used = true;
+                    step_effort_override = Some("off");
+                    if unclosed_think && hit_length {
+                        println!(
+                            "{}",
+                            theme::warn_msg(&format!(
+                                "Reasoning hit token limit ({gen_toks} tok) before answering — retrying directly (effort=off)..."
+                            ))
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            theme::warn_msg(&format!(
+                                "Model stopped without visible output ({gen_toks} tok, finish={fin_label}) — retrying directly (effort=off)..."
+                            ))
+                        );
+                    }
+                    continue;
+                }
+                println!(
+                    "{}",
+                    theme::warn_msg(&format!(
+                        "Model returned no visible output ({gen_toks} tok, finish={fin_label}). Try /effort low, /ctx 32k, or /clear."
+                    ))
+                );
+                break;
+            }
+
             let asst = serde_json::json!({"role": "assistant", "content": turn.content});
             messages.push(asst.clone());
             if let Some(st) = store

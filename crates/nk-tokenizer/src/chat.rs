@@ -134,8 +134,19 @@ impl Tokenizer {
         messages: &[ChatTurn],
         tools: Option<&[Value]>,
     ) -> (String, &'static str, Option<String>) {
+        self.format_messages_with_engine_and_effort(messages, tools, None)
+    }
+
+    /// Format messages using the GGUF's Jinja template with an explicit per-request `reasoning_effort`
+    /// (`"off"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`), falling back to native `ChatDialect` on error.
+    pub fn format_messages_with_engine_and_effort(
+        &self,
+        messages: &[ChatTurn],
+        tools: Option<&[Value]>,
+        reasoning_effort: Option<&str>,
+    ) -> (String, &'static str, Option<String>) {
         let tools = tools.filter(|t| !t.is_empty());
-        match self.try_render_jinja(messages, tools) {
+        match self.try_render_jinja_with_effort(messages, tools, reasoning_effort) {
             Ok(rendered) if !rendered.is_empty() => return (rendered, "jinja", None),
             Ok(_) => {}
             Err(err) => {
@@ -174,8 +185,17 @@ impl Tokenizer {
         messages: &[ChatTurn],
         tools: Option<&[Value]>,
     ) -> Option<String> {
+        self.system_checkpoint_prefix_with_effort(messages, tools, None)
+    }
+
+    pub fn system_checkpoint_prefix_with_effort(
+        &self,
+        messages: &[ChatTurn],
+        tools: Option<&[Value]>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<String> {
         let tools = tools.filter(|t| !t.is_empty());
-        if let Some(jinja_ckpt) = self.try_jinja_checkpoint_prefix(messages, tools) {
+        if let Some(jinja_ckpt) = self.try_jinja_checkpoint_prefix_with_effort(messages, tools, reasoning_effort) {
             return Some(jinja_ckpt);
         }
         let first_sys = messages.first().filter(|m| m.role == "system");
