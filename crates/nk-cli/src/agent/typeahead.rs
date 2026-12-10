@@ -99,7 +99,6 @@ impl TypeaheadQueue {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
     pub fn peek_draft(&self) -> String {
         self.inner
             .lock()
@@ -108,7 +107,6 @@ impl TypeaheadQueue {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
     pub fn queued_count(&self) -> usize {
         self.inner.lock().map(|g| g.queued.len()).unwrap_or(0)
     }
@@ -126,6 +124,7 @@ impl TypeaheadQueue {
     }
 
     /// Compact badge rendered in the live status bar while busy.
+    #[allow(dead_code)]
     pub fn status_badge(&self) -> String {
         let Ok(g) = self.inner.lock() else {
             return String::new();

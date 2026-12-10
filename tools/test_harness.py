@@ -91,21 +91,47 @@ def test_layer4_native_rust_cli() -> str:
 
 
 class _VT100Screen:
-    """Minimal VT100 2D screen emulator verifying what is ACTUALLY visible after ANSI escapes (\r, \x1b[2K, \n)."""
+    """Full 2D VT100 + DECSTBM scroll-region terminal emulator verifying pinned dock & transcript rendering."""
 
-    def __init__(self, cols: int = 100) -> None:
+    def __init__(self, rows: int = 30, cols: int = 100) -> None:
+        self.rows = rows
         self.cols = cols
-        self.lines: list[list[str]] = [[]]
+        self.grid: list[list[str]] = [[" "] * cols for _ in range(rows)]
+        self.scrollback: list[str] = []
+        self.scroll_top = 0
+        self.scroll_bot = rows - 1
         self.row = 0
         self.col = 0
+        self.saved_cursor = (0, 0)
         self.saw_loading = False
         self.loading_frames: set[str] = set()
+        self.saw_live_draft: str = ""
+        self.saw_steer_border = False
+        self.saw_dock_borders = False
 
-    def _record_line(self) -> None:
-        cur_line = "".join(self.lines[self.row]).strip()
-        if "Loading " in cur_line and "into GPU" in cur_line:
+    def _snapshot_dock(self) -> None:
+        status_ln = "".join(self.grid[self.rows - 1]).strip()
+        bot_border = "".join(self.grid[self.rows - 2]).strip()
+        inp_ln = "".join(self.grid[self.rows - 3]).strip()
+        top_border = "".join(self.grid[self.rows - 4]).strip()
+        if "Loading " in status_ln and "into GPU" in status_ln:
             self.saw_loading = True
-            self.loading_frames.add(cur_line)
+            self.loading_frames.add(status_ln)
+        if "▌" in inp_ln and "Alt-M steer" in inp_ln:
+            self.saw_live_draft = inp_ln
+        if "steering (" in top_border:
+            self.saw_steer_border = True
+        if "────" in top_border and "────" in bot_border:
+            self.saw_dock_borders = True
+
+    def _newline(self) -> None:
+        if self.row == self.scroll_bot:
+            self.scrollback.append("".join(self.grid[self.scroll_top]).rstrip())
+            del self.grid[self.scroll_top]
+            self.grid.insert(self.scroll_bot, [" "] * self.cols)
+        elif self.row < self.rows - 1:
+            self.row += 1
+        self.col = 0
 
     def feed(self, text: str) -> None:
         i = 0
@@ -113,7 +139,15 @@ class _VT100Screen:
         while i < n:
             ch = text[i]
             if ch == "\x1b":
-                # CSI sequence `\x1b[...<final>`
+                if i + 1 < n and text[i + 1] == "7":
+                    self.saved_cursor = (self.row, self.col)
+                    i += 2
+                    continue
+                if i + 1 < n and text[i + 1] == "8":
+                    self._snapshot_dock()
+                    self.row, self.col = self.saved_cursor
+                    i += 2
+                    continue
                 if i + 1 < n and text[i + 1] == "[":
                     j = i + 2
                     while j < n and not ("@" <= text[j] <= "~"):
@@ -122,41 +156,53 @@ class _VT100Screen:
                         cmd = text[j]
                         params = text[i + 2 : j]
                         if cmd == "K":
-                            if params in ("2", ""):
-                                if params == "2":
-                                    self.lines[self.row] = []
-                                else:
-                                    self.lines[self.row] = self.lines[self.row][: self.col]
+                            if params == "2":
+                                self.grid[self.row] = [" "] * self.cols
+                            elif params in ("", "0"):
+                                for c in range(self.col, self.cols):
+                                    self.grid[self.row][c] = " "
+                        elif cmd in ("H", "f"):
+                            parts = params.split(";") if params else []
+                            r = int(parts[0]) - 1 if len(parts) >= 1 and parts[0].isdigit() else 0
+                            c = int(parts[1]) - 1 if len(parts) >= 2 and parts[1].isdigit() else 0
+                            self.row = max(0, min(self.rows - 1, r))
+                            self.col = max(0, min(self.cols - 1, c))
+                        elif cmd == "r":
+                            if not params:
+                                self.scroll_top = 0
+                                self.scroll_bot = self.rows - 1
+                            else:
+                                parts = params.split(";")
+                                t = int(parts[0]) - 1 if parts[0].isdigit() else 0
+                                b = int(parts[1]) - 1 if len(parts) >= 2 and parts[1].isdigit() else self.rows - 1
+                                self.scroll_top = max(0, min(self.rows - 1, t))
+                                self.scroll_bot = max(self.scroll_top, min(self.rows - 1, b))
+                            self.row, self.col = self.scroll_top, 0
                         i = j + 1
                         continue
                 i += 1
                 continue
             if ch == "\r":
-                self._record_line()
                 self.col = 0
                 i += 1
                 continue
             if ch == "\n":
-                self._record_line()
-                self.row += 1
-                if self.row >= len(self.lines):
-                    self.lines.append([])
-                self.col = 0
+                self._newline()
                 i += 1
                 continue
             if ch == "\x08":
                 self.col = max(0, self.col - 1)
                 i += 1
                 continue
-            buf = self.lines[self.row]
-            while len(buf) <= self.col:
-                buf.append(" ")
-            buf[self.col] = ch
-            self.col += 1
+            if 0 <= self.row < self.rows and 0 <= self.col < self.cols:
+                self.grid[self.row][self.col] = ch
+                self.col = min(self.cols - 1, self.col + 1)
             i += 1
+        self._snapshot_dock()
 
     def visible_text(self) -> str:
-        return "\n".join("".join(ln).rstrip() for ln in self.lines)
+        all_lines = self.scrollback + ["".join(r).rstrip() for r in self.grid]
+        return "\n".join(all_lines)
 
 
 def test_layer5_real_pty_interactive_rust_cli() -> str:
@@ -314,10 +360,12 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
     os.close(s2)
     cap2 = bytearray()
     try:
-        def drain2(wait: float) -> None:
-            end = time.monotonic() + wait
+        def drain_until(needle: bytes, timeout: float) -> bool:
+            end = time.monotonic() + timeout
             while time.monotonic() < end:
-                r, _, _ = select.select([m2], [], [], 0.04)
+                if needle in cap2:
+                    return True
+                r, _, _ = select.select([m2], [], [], 0.03)
                 if not r:
                     continue
                 try:
@@ -327,9 +375,36 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
                     cap2.extend(c)
                 except OSError:
                     break
-        drain2(0.4)
+            return needle in cap2
+
+        def drain2(wait: float) -> None:
+            end = time.monotonic() + wait
+            while time.monotonic() < end:
+                r, _, _ = select.select([m2], [], [], 0.03)
+                if not r:
+                    continue
+                try:
+                    c = os.read(m2, 8192)
+                    if not c:
+                        break
+                    cap2.extend(c)
+                except OSError:
+                    break
+
+        assert drain_until(b"ready", 3.0), "nk dock did not reach ready state"
+        drain2(0.1)
         os.write(m2, b"test multiline\r")
-        drain2(1.2)
+        assert drain_until(b"Loading mock:qwen4-35b into GPU", 2.0), "Loading status never appeared on dock!"
+        # Type live into the pinned input field WHILE the model is loading into GPU!
+        os.write(m2, b"steer live")
+        assert drain_until(b"steer live", 1.5), "Live input draft never echoed in pinned input field!"
+        drain2(0.15)
+        # Press Alt-M to promote the live draft to steering!
+        os.write(m2, b"\x1bm")
+        assert drain_until(b"steering (1)", 1.5), "Alt-M steering badge never appeared on top dock border!"
+        # Wait for BOTH the initial turn AND the automatically injected steering turn to complete
+        assert drain_until(b"[steering]", 3.0), "Steering turn was never injected!"
+        drain2(1.0)
         os.write(m2, b"/exit\r")
         drain2(0.4)
         proc2.wait(timeout=3.0)
@@ -338,17 +413,20 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
         srv.shutdown()
         srv.server_close()
 
-    vt2 = _VT100Screen(cols=100)
+    vt2 = _VT100Screen(rows=30, cols=100)
     vt2.feed(cap2.decode("utf-8", errors="replace"))
     vis2 = vt2.visible_text()
+    assert vt2.saw_dock_borders, "pinned top & bottom dock borders not rendered!"
     assert len(vt2.loading_frames) >= 3, f"expected >=3 animated spinner frames during 0.55s GPU load, got {len(vt2.loading_frames)}: {vt2.loading_frames}"
+    assert "steer live" in vt2.saw_live_draft, f"live input field did NOT echo user typing while busy! got={vt2.saw_live_draft!r}"
+    assert vt2.saw_steer_border, "Alt-M did NOT show 'steering (1)' on top dock border!"
     assert "Loaded mock:qwen4-35b into GPU" in vis2, f"missing persistent Loaded line:\n{vis2[-500:]}"
     assert "Line one of reply." in vis2 and "Line two flows upward." in vis2 and "Line three stays visible." in vis2, (
         f"multi-line upward flow broken on VT100 screen!\n{vis2[-600:]}"
     )
     return (
-        f"VT100 screen verified (saw_loading=True, spinner_frames={len(vt2.loading_frames)}, "
-        f"multiline=3/3, visible_reply={nk_lines[-1][:45]!r})"
+        f"VT100 DECSTBM dock verified (saw_loading=True, spinner_frames={len(vt2.loading_frames)}, "
+        f"live_input={vt2.saw_live_draft[:30]!r}, steer_border=True, multiline=3/3)"
     )
 
 

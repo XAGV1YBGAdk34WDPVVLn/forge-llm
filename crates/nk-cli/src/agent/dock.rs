@@ -1,19 +1,23 @@
-//! Pure-Rust expandable bottom-dock terminal & live throttled status bar (zero external crates).
+//! Pure-Rust pinned DECSTBM bottom dock (top border + auto-expanding input box + bottom border + status bar).
 //!
-//! Supports:
-//! - Live typeahead queuing (`Enter`), `↑` recall queued prompt, `Alt-M` live mid-turn steering
-//! - `Ctrl-O` live verbose toggle + active tool command expansion
-//! - `Esc` / `Ctrl-C` instant cancellation (including process-group kill of hung commands)
-//! - 10Hz redraw throttle + dirty-frame deduplication (zero ConPTY/terminal flooding)
+//! Layout on a terminal of height `H` with `N` input rows (`1 <= N <= max_input_rows`, default `1`):
+//! - Rows `1 .. H-(N+3)`     : Scrolling transcript (banner, `✓ Loaded ...`, streaming tokens, tools, diffs)
+//! - Row  `H-(N+2)`          : Top border divider (shows `queued (N)` or `steering (N)` badges)
+//! - Rows `H-(N+1) .. H-2`   : Dedicated always-visible input box (expands upward while typing; live typeahead while busy!)
+//! - Row  `H-1`              : Bottom border divider (clean 1-line padding above status bar)
+//! - Row  `H`                : Pinned inverse-video live status/task bar (spinner, elapsed timer, active task, model/ctx)
 
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::theme::{self, CYAN, DIM, GRAY, MAGENTA, YELLOW};
+use super::theme::{self, BOLD, CYAN, DIM, GREEN, MAGENTA, RESET, YELLOW};
 use super::tools::ActiveCommandHandle;
 use super::typeahead::TypeaheadQueue;
+
+const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 #[cfg(unix)]
 mod tty_ffi {
@@ -45,6 +49,8 @@ mod tty_ffi {
     const TIOCGWINSZ: u64 = 0x5413;
     const ICANON: u32 = 0x0002;
     const ECHO: u32 = 0x0008;
+    const ISIG: u32 = 0x0001;
+    const ICRNL: u32 = 0x0100;
     const IXON: u32 = 0x0400;
     const VMIN: usize = 6;
     const VTIME: usize = 5;
@@ -81,7 +87,7 @@ mod tty_ffi {
     }
 
     impl RawModeGuard {
-        pub fn enter() -> Option<Self> {
+        pub fn enter(raw_crnl: bool) -> Option<Self> {
             let mut orig = MaybeUninit::<Termios>::zeroed();
             // SAFETY: `tcgetattr` populates `orig` for stdin fd 0.
             if unsafe { tcgetattr(0, orig.as_mut_ptr()) } != 0 {
@@ -90,8 +96,11 @@ mod tty_ffi {
             // SAFETY: `tcgetattr` succeeded, so `orig` is initialized.
             let orig = unsafe { orig.assume_init() };
             let mut raw = orig;
-            raw.c_lflag &= !(ICANON | ECHO);
+            raw.c_lflag &= !(ICANON | ECHO | ISIG);
             raw.c_iflag &= !IXON;
+            if raw_crnl {
+                raw.c_iflag &= !ICRNL;
+            }
             raw.c_cc[VMIN] = 0;
             raw.c_cc[VTIME] = 1; // 100ms poll timeout
             // SAFETY: `tcsetattr` applies the valid modified `Termios` struct to stdin fd 0.
@@ -139,6 +148,37 @@ mod tty_ffi {
         }
         std::str::from_utf8(&bytes[..=need]).ok()?.chars().next()
     }
+
+    /// Read the remainder of an ANSI escape sequence after `\x1b` (non-blocking timeout).
+    pub fn read_escape_seq() -> Vec<u8> {
+        let mut seq = Vec::with_capacity(16);
+        while seq.len() < 16 {
+            let Some(b) = read_byte_timeout() else {
+                break;
+            };
+            seq.push(b);
+            if seq.len() == 1 && b != b'[' && b != b'O' {
+                break;
+            }
+            if seq.len() >= 2 && (0x40..=0x7E).contains(&b) {
+                break;
+            }
+        }
+        seq
+    }
+}
+
+fn fit_plain(text: &str, max_cols: usize) -> String {
+    if max_cols <= 1 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_cols {
+        return text.to_string();
+    }
+    let mut s: String = text.chars().take(max_cols.saturating_sub(1)).collect();
+    s.push('…');
+    s
 }
 
 /// Soft-wrap `text` into visual lines of at most `width` chars (preserving explicit `\n`).
@@ -169,38 +209,339 @@ pub fn soft_wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// Soft-wrap a multi-line input buffer (char-indexed) and map `cursor` (char index) to `(visual_row, visual_col)`.
+/// Leaves a 1-column right-edge safety margin so terminals never hardware-wrap onto the bottom border.
+pub fn wrap_input_buffer(
+    buf: &str,
+    cursor_chars: usize,
+    width: usize,
+    first_prefix_len: usize,
+    cont_prefix_len: usize,
+) -> (Vec<(String, bool)>, usize, usize) {
+    let total_chars = buf.chars().count();
+    let cursor = cursor_chars.min(total_chars);
+    let avail_first = width.saturating_sub(first_prefix_len + 1).max(4);
+    let avail_cont = width.saturating_sub(cont_prefix_len + 1).max(4);
+
+    let mut vlines: Vec<(String, bool)> = Vec::new();
+    let mut cur_row = 0usize;
+    let mut cur_col = first_prefix_len;
+    let mut found = false;
+
+    let mut offset = 0usize;
+    for ltext in buf.split('\n') {
+        let chars: Vec<char> = ltext.chars().collect();
+        let line_start = offset;
+        let line_end = line_start + chars.len();
+        if chars.is_empty() {
+            let is_first = vlines.is_empty();
+            let plen = if is_first { first_prefix_len } else { cont_prefix_len };
+            if !found && cursor == line_start {
+                cur_row = vlines.len();
+                cur_col = plen;
+                found = true;
+            }
+            vlines.push((String::new(), is_first));
+        } else {
+            let mut pos = 0usize;
+            while pos < chars.len() {
+                let is_first = vlines.is_empty();
+                let plen = if is_first { first_prefix_len } else { cont_prefix_len };
+                let avail = if is_first { avail_first } else { avail_cont };
+                let end = (pos + avail).min(chars.len());
+                let chunk: String = chars[pos..end].iter().collect();
+                let c_start = line_start + pos;
+                let c_end = line_start + end;
+                let is_last_chunk = end >= chars.len();
+                if !found && ((c_start <= cursor && cursor < c_end) || (is_last_chunk && cursor == c_end)) {
+                    cur_row = vlines.len();
+                    cur_col = plen + (cursor - c_start);
+                    found = true;
+                }
+                vlines.push((chunk, is_first));
+                pos = end;
+            }
+        }
+        offset = line_end + 1; // skip '\n'
+    }
+    if vlines.is_empty() {
+        vlines.push((String::new(), true));
+    }
+    (vlines, cur_row, cur_col)
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(s.len())
+}
 
 #[derive(Debug)]
-pub struct DockTerminal {
-    is_tty: bool,
-    history: Vec<String>,
+struct DockState {
+    rows: usize,
+    cols: usize,
+    input_rows: usize,
+    reading_input: bool,
+    busy: bool,
     status_text: String,
     model_short: String,
     mode: String,
-    last_render: Instant,
+    ctx_pct: f32,
     phase_started: Instant,
     spinner_idx: usize,
     last_frame: String,
+    last_render: Instant,
+}
+
+impl DockState {
+    fn max_input_rows(&self) -> usize {
+        self.rows.saturating_sub(6).div_ceil(2).clamp(1, 6)
+    }
+
+    fn dock_rows(&self) -> usize {
+        3 + self.input_rows
+    }
+
+    fn transcript_bottom_row(&self) -> usize {
+        self.rows.saturating_sub(self.dock_rows()).max(1)
+    }
+
+    fn divider_row(&self) -> usize {
+        (self.rows.saturating_sub(self.dock_rows()) + 1).max(2)
+    }
+
+    fn input_top_row(&self) -> usize {
+        self.divider_row() + 1
+    }
+
+    fn bottom_border_row(&self) -> usize {
+        self.rows.saturating_sub(1).max(4)
+    }
+
+    fn status_row(&self) -> usize {
+        self.rows.max(5)
+    }
+
+    fn format_input_line(&self, typeahead: &TypeaheadQueue) -> (String, bool) {
+        let draft = typeahead.peek_draft();
+        let max_c = self.cols.saturating_sub(1).max(10);
+        if !draft.is_empty() {
+            let prefix = " › ";
+            let hint = " [Alt-M steer · Enter queue]";
+            let avail = max_c
+                .saturating_sub(prefix.chars().count() + hint.chars().count() + 1)
+                .max(6);
+            let shown: String = if draft.chars().count() <= avail {
+                draft
+            } else {
+                let tail: String = draft
+                    .chars()
+                    .rev()
+                    .take(avail.saturating_sub(1))
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                format!("…{tail}")
+            };
+            return (format!("{prefix}{shown}▌{hint}"), true);
+        }
+        if self.busy {
+            if typeahead.queued_count() > 0 {
+                return (
+                    fit_plain(
+                        " › ↑ recall queued to edit · Alt-M steer live · ^O expand · Esc stop",
+                        max_c,
+                    ),
+                    false,
+                );
+            }
+            return (
+                fit_plain(
+                    " › Type to queue (Enter) · Alt-M steer live · ^O expand · Esc stop",
+                    max_c,
+                ),
+                false,
+            );
+        }
+        (" › ".to_string(), false)
+    }
+
+    fn format_status_line(&self, verbose: bool, typeahead: &TypeaheadQueue) -> String {
+        let max_c = self.cols.saturating_sub(1).max(10);
+        let spin = SPINNER_FRAMES[self.spinner_idx % SPINNER_FRAMES.len()];
+        let v_tag = if verbose { "verbose" } else { "compact" };
+        let q_cnt = typeahead.queued_count();
+        let s_cnt = typeahead.steer_count();
+        let q_tag = if q_cnt > 0 { format!(" │ queued:{q_cnt}") } else { String::new() };
+        let s_tag = if s_cnt > 0 { format!(" │ steer:{s_cnt}") } else { String::new() };
+        let elapsed = self.phase_started.elapsed().as_secs_f64();
+
+        let raw = if self.busy {
+            let is_loading = self.status_text.starts_with("Loading");
+            let is_queued = self.status_text.starts_with("Queued");
+            if is_loading {
+                format!(
+                    " {spin} Loading {} into GPU... {elapsed:.1}s │ {v_tag} (^O){s_tag}{q_tag}",
+                    self.model_short
+                )
+            } else if is_queued {
+                format!(
+                    " {spin} {} · {} ({elapsed:.1}s) │ {v_tag} (^O){s_tag}{q_tag}",
+                    self.model_short, self.status_text
+                )
+            } else if elapsed >= 0.4 {
+                format!(
+                    " {spin} {} {elapsed:.1}s │ {} · {v_tag} (^O){s_tag}{q_tag}",
+                    self.status_text, self.model_short
+                )
+            } else {
+                format!(
+                    " {spin} {} │ {} · {v_tag} (^O){s_tag}{q_tag}",
+                    self.status_text, self.model_short
+                )
+            }
+        } else {
+            format!(
+                " ● ready │ {} · {} · ctx:{:.0}% · {v_tag}{s_tag}{q_tag} │ ^O verbose · Esc stops",
+                self.mode, self.model_short, self.ctx_pct
+            )
+        };
+        fit_plain(&raw, max_c)
+    }
+
+    fn build_dock_frame(&self, verbose: bool, typeahead: &TypeaheadQueue) -> String {
+        let cols = self.cols.max(20);
+        let rule_len = cols.saturating_sub(1).max(1);
+        let q_cnt = typeahead.queued_count();
+        let s_cnt = typeahead.steer_count();
+
+        let border_color = if s_cnt > 0 {
+            MAGENTA
+        } else if q_cnt > 0 {
+            YELLOW
+        } else if self.reading_input {
+            CYAN
+        } else {
+            DIM
+        };
+        let rule = format!("{border_color}{}{RESET}", "─".repeat(rule_len));
+        let top_border = if s_cnt > 0 {
+            let label = format!(" steering ({s_cnt}) — will inject after step ");
+            let rem = rule_len.saturating_sub(label.chars().count() + 2);
+            format!("{MAGENTA}──{BOLD}{label}{RESET}{MAGENTA}{}{RESET}", "─".repeat(rem))
+        } else if q_cnt > 0 {
+            let label = format!(" queued ({q_cnt}) · ↑ recall · Alt-M steer ");
+            let rem = rule_len.saturating_sub(label.chars().count() + 2);
+            format!("{YELLOW}──{BOLD}{label}{RESET}{YELLOW}{}{RESET}", "─".repeat(rem))
+        } else {
+            rule.clone()
+        };
+
+        let status_plain = self.format_status_line(verbose, typeahead);
+        let low = status_plain.to_ascii_lowercase();
+        let status_color = if self.busy {
+            if self.status_text.starts_with("Loading") || self.status_text.starts_with("Queued") {
+                "\x1b[1;33m"
+            } else if low.contains("subagent") || low.contains("sub:") {
+                MAGENTA
+            } else if low.contains("cmd:")
+                || low.contains("read_file:")
+                || low.contains("edit_file:")
+                || low.contains("write_file:")
+                || low.contains("grep:")
+                || low.contains("list_dir:")
+                || low.contains("tool:")
+            {
+                YELLOW
+            } else {
+                CYAN
+            }
+        } else if q_cnt > 0 {
+            YELLOW
+        } else {
+            GREEN
+        };
+        let pad_len = rule_len.saturating_sub(status_plain.chars().count());
+        let status_bar = format!(
+            "\x1b[7m{status_color}{status_plain}{}{RESET}",
+            " ".repeat(pad_len)
+        );
+
+        let inp_seq = if self.reading_input {
+            String::new()
+        } else {
+            let (input_plain, has_draft) = self.format_input_line(typeahead);
+            let inp_color = if has_draft { GREEN } else { DIM };
+            format!(
+                "\x1b[{};1H\x1b[2K{inp_color}{input_plain}{RESET}",
+                self.input_top_row()
+            )
+        };
+
+        format!(
+            "\x1b7\x1b[{};1H\x1b[2K{top_border}{inp_seq}\x1b[{};1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{status_bar}\x1b8",
+            self.divider_row(),
+            self.bottom_border_row(),
+            self.status_row()
+        )
+    }
+}
+
+/// Thread-safe handle to the pinned DECSTBM bottom dock.
+pub struct DockTerminal {
+    is_tty: bool,
+    active: Arc<AtomicBool>,
+    state: Arc<Mutex<DockState>>,
+    typeahead: TypeaheadQueue,
+    verbose: Arc<AtomicBool>,
+    history: Vec<String>,
+    stop_tick: Arc<AtomicBool>,
+    tick_thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for DockTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DockTerminal")
+            .field("is_tty", &self.is_tty)
+            .field("active", &self.active.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl DockTerminal {
     pub fn new(model_short: String, mode: String) -> Self {
         #[cfg(unix)]
-        let is_tty = tty_ffi::is_tty();
+        let (is_tty, (cols, rows)) = if tty_ffi::is_tty() {
+            (true, tty_ffi::terminal_size())
+        } else {
+            (false, (100, 30))
+        };
         #[cfg(not(unix))]
-        let is_tty = false;
+        let (is_tty, (cols, rows)) = (false, (100, 30));
+
         let now = Instant::now();
         Self {
             is_tty,
+            active: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(DockState {
+                rows,
+                cols,
+                input_rows: 1,
+                reading_input: false,
+                busy: false,
+                status_text: "Ready".into(),
+                model_short,
+                mode,
+                ctx_pct: 0.0,
+                phase_started: now,
+                spinner_idx: 0,
+                last_frame: String::new(),
+                last_render: now - Duration::from_secs(1),
+            })),
+            typeahead: TypeaheadQueue::new(),
+            verbose: Arc::new(AtomicBool::new(false)),
             history: Vec::new(),
-            status_text: "Ready".into(),
-            model_short,
-            mode,
-            last_render: now - Duration::from_secs(1),
-            phase_started: now,
-            spinner_idx: 0,
-            last_frame: String::new(),
+            stop_tick: Arc::new(AtomicBool::new(false)),
+            tick_thread: None,
         }
     }
 
@@ -208,99 +549,226 @@ impl DockTerminal {
         self.is_tty
     }
 
-    pub fn set_meta(&mut self, model_short: String, mode: String) {
-        self.model_short = model_short;
-        self.mode = mode;
+    pub fn is_dock_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
     }
 
-    pub fn set_status(&mut self, status: &str) {
-        if self.status_text != status {
-            let old_key = self.status_text.split_whitespace().next().unwrap_or("");
-            let new_key = status.split_whitespace().next().unwrap_or("");
-            if old_key != new_key {
-                self.phase_started = Instant::now();
-            }
-            self.status_text = status.to_string();
-        }
-    }
-
-    /// Render the live animated status/task bar. When `force == false`, throttles to <=10 Hz with dirty-frame dedup.
-    /// Phase transitions (`Loading`, `Queued`, `Sending`, tool start) MUST pass `force = true` so they are never dropped.
-    pub fn render_status_line(&mut self, verbose: bool, typeahead: &TypeaheadQueue, force: bool) {
-        if !self.is_tty {
-            return;
-        }
-        let now = Instant::now();
-        if !force && now.duration_since(self.last_render) < Duration::from_millis(100) {
+    /// Activate the pinned DECSTBM bottom dock (top border + input box + bottom border + status bar)
+    /// and spawn the 140ms spinner/resize background thread. Call once at interactive REPL startup.
+    pub fn start(&mut self, typeahead: TypeaheadQueue, verbose: Arc<AtomicBool>) {
+        self.typeahead = typeahead;
+        self.verbose = verbose;
+        if !self.is_tty || std::env::var("NULKAST_NO_STATUSBAR").ok().as_deref() == Some("1") {
             return;
         }
         #[cfg(unix)]
-        let max_cols = tty_ffi::terminal_size().0.saturating_sub(2).max(20);
+        let (cols, rows) = tty_ffi::terminal_size();
         #[cfg(not(unix))]
-        let max_cols = 98usize;
+        let (cols, rows) = (100usize, 30usize);
 
-        let spin = SPINNER_FRAMES[self.spinner_idx % SPINNER_FRAMES.len()];
-        self.spinner_idx = self.spinner_idx.wrapping_add(1);
-        let elapsed = now.duration_since(self.phase_started).as_secs_f64();
-        let is_loading = self.status_text.starts_with("Loading");
-        let is_queued = self.status_text.starts_with("Queued");
-
-        let v_tag = if verbose { "verbose" } else { "compact" };
-        let ta_badge = typeahead.status_badge();
-        let plain_body = if !ta_badge.is_empty() {
-            format!(
-                "  {spin} {} · {} · {} │ {}",
-                self.model_short, v_tag, self.status_text, ta_badge
-            )
-        } else if is_loading {
-            format!(
-                "  {spin} Loading {} into GPU... {elapsed:.1}s  (Esc cancel)",
-                self.model_short
-            )
-        } else if is_queued {
-            format!(
-                "  {spin} {} · {} ({elapsed:.1}s)  (Esc cancel)",
-                self.model_short, self.status_text
-            )
-        } else if elapsed >= 0.4 {
-            format!(
-                "  {spin} {} · {} · {} · {} ({elapsed:.1}s)  (^O · Alt-M · Esc)",
-                self.model_short, self.mode, v_tag, self.status_text
-            )
-        } else {
-            format!(
-                "  {spin} {} · {} · {} · {}  (^O · Alt-M · Esc)",
-                self.model_short, self.mode, v_tag, self.status_text
-            )
-        };
-        let fitted: String = if plain_body.chars().count() > max_cols {
-            let mut s: String = plain_body.chars().take(max_cols.saturating_sub(1)).collect();
-            s.push('…');
-            s
-        } else {
-            plain_body
-        };
-        let bar = if typeahead.steer_count() > 0 {
-            theme::paint(MAGENTA, &fitted)
-        } else if is_loading || is_queued {
-            theme::paint("\x1b[1;33m", &fitted)
-        } else if !ta_badge.is_empty() {
-            theme::paint(YELLOW, &fitted)
-        } else {
-            theme::paint(CYAN, &fitted)
-        };
-        if bar == self.last_frame {
+        if rows < 10 || cols < 28 {
             return;
         }
-        self.last_frame = bar.clone();
-        self.last_render = now;
-        let mut out = io::stdout();
+        if let Ok(mut st) = self.state.lock() {
+            st.cols = cols;
+            st.rows = rows;
+            st.input_rows = 1;
+            st.last_frame.clear();
+            let tb = st.transcript_bottom_row();
+            let pad = "\n".repeat(st.dock_rows());
+            let mut out = io::stdout().lock();
+            let _ = write!(out, "{pad}\x1b[1;{tb}r\x1b[{tb};1H");
+            let _ = out.flush();
+        }
+        self.active.store(true, Ordering::Relaxed);
+        self.stop_tick.store(false, Ordering::Relaxed);
+        self.refresh_force();
+
+        let active_bg = Arc::clone(&self.active);
+        let state_bg = Arc::clone(&self.state);
+        let ta_bg = self.typeahead.clone();
+        let v_bg = Arc::clone(&self.verbose);
+        let stop_bg = Arc::clone(&self.stop_tick);
+        self.tick_thread = Some(thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(140));
+                if stop_bg.load(Ordering::Relaxed) || !active_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut resized = false;
+                let mut need_refresh = false;
+                if let Ok(mut st) = state_bg.lock() {
+                    #[cfg(unix)]
+                    {
+                        let (nc, nr) = tty_ffi::terminal_size();
+                        if nr >= 10 && nc >= 28 && (nr != st.rows || nc != st.cols) {
+                            st.rows = nr;
+                            st.cols = nc;
+                            st.input_rows = st.input_rows.min(st.max_input_rows()).max(1);
+                            st.last_frame.clear();
+                            let tb = st.transcript_bottom_row();
+                            let mut out = io::stdout().lock();
+                            let _ = write!(out, "\x1b[1;{tb}r\x1b[{tb};1H");
+                            let _ = out.flush();
+                            resized = true;
+                        }
+                    }
+                    if st.busy {
+                        st.spinner_idx = st.spinner_idx.wrapping_add(1);
+                        need_refresh = true;
+                    }
+                }
+                if resized || need_refresh {
+                    Self::refresh_shared(&active_bg, &state_bg, &ta_bg, &v_bg, true);
+                }
+            }
+        }));
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_tick.store(true, Ordering::Relaxed);
+        if let Some(h) = self.tick_thread.take() {
+            let _ = h.join();
+        }
+        if !self.active.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.reading_input = false;
+            let div = st.divider_row();
+            let sr = st.status_row();
+            let mut seq = String::from("\x1b[r");
+            for r in div..=sr {
+                seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+            }
+            seq.push_str(&format!("\x1b[{div};1H"));
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(seq.as_bytes());
+            let _ = out.flush();
+        }
+    }
+
+    fn refresh_shared(
+        active: &AtomicBool,
+        state: &Mutex<DockState>,
+        typeahead: &TypeaheadQueue,
+        verbose: &AtomicBool,
+        force: bool,
+    ) {
+        if !active.load(Ordering::Relaxed) {
+            return;
+        }
+        let v_now = verbose.load(Ordering::Relaxed);
+        let frame_opt = {
+            let Ok(mut st) = state.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            if !force && now.duration_since(st.last_render) < Duration::from_millis(80) {
+                return;
+            }
+            let frame = st.build_dock_frame(v_now, typeahead);
+            if frame == st.last_frame {
+                None
+            } else {
+                st.last_frame = frame.clone();
+                st.last_render = now;
+                Some(frame)
+            }
+        };
+        if let Some(frame) = frame_opt {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(frame.as_bytes());
+            let _ = out.flush();
+        }
+    }
+
+    pub fn refresh_force(&self) {
+        Self::refresh_shared(&self.active, &self.state, &self.typeahead, &self.verbose, true);
+    }
+
+    pub fn set_meta(&mut self, model_short: String, mode: String) {
+        if let Ok(mut st) = self.state.lock() {
+            st.model_short = model_short;
+            st.mode = mode;
+        }
+        self.refresh_force();
+    }
+
+    pub fn set_ctx_pct(&mut self, pct: f32) {
+        if let Ok(mut st) = self.state.lock() {
+            st.ctx_pct = pct.clamp(0.0, 100.0);
+        }
+        self.refresh_force();
+    }
+
+    pub fn set_status(&mut self, status: &str) {
+        if let Ok(mut st) = self.state.lock() {
+            st.busy = true;
+            if st.status_text != status {
+                let old_key = st.status_text.split_whitespace().next().unwrap_or("");
+                let new_key = status.split_whitespace().next().unwrap_or("");
+                if old_key != new_key {
+                    st.phase_started = Instant::now();
+                }
+                st.status_text = status.to_string();
+            }
+        }
+    }
+
+    pub fn set_idle(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.busy = false;
+            st.status_text = "Ready".into();
+        }
+        self.refresh_force();
+    }
+
+    /// Update the pinned bottom status bar (or inline status line when dock is inactive, e.g. `-p` mode).
+    pub fn render_status_line(&mut self, verbose: bool, typeahead: &TypeaheadQueue, force: bool) {
+        if self.active.load(Ordering::Relaxed) {
+            self.verbose.store(verbose, Ordering::Relaxed);
+            Self::refresh_shared(&self.active, &self.state, typeahead, &self.verbose, force);
+            return;
+        }
+        // Fallback when DECSTBM dock is inactive (e.g. non-interactive `-p` single-prompt mode on a TTY)
+        if !self.is_tty {
+            return;
+        }
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !force && now.duration_since(st.last_render) < Duration::from_millis(100) {
+            return;
+        }
+        st.spinner_idx = st.spinner_idx.wrapping_add(1);
+        let plain = st.format_status_line(verbose, typeahead);
+        let bar = if st.status_text.starts_with("Loading") || st.status_text.starts_with("Queued") {
+            theme::paint("\x1b[1;33m", &plain)
+        } else {
+            theme::paint(CYAN, &plain)
+        };
+        if bar == st.last_frame {
+            return;
+        }
+        st.last_frame = bar.clone();
+        st.last_render = now;
+        let mut out = io::stdout().lock();
         let _ = write!(out, "\r\x1b[2K{bar}\r");
         let _ = out.flush();
     }
 
     pub fn clear_status_line(&mut self) {
-        self.last_frame.clear();
+        if self.active.load(Ordering::Relaxed) {
+            // In DECSTBM dock mode, the status bar lives on row H (never on the transcript row!) —
+            // just reset to idle/ready and refresh the pinned bar!
+            self.set_idle();
+            return;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.last_frame.clear();
+        }
         Self::clear_status_line_if_tty(self.is_tty);
     }
 
@@ -308,12 +776,109 @@ impl DockTerminal {
         if !is_tty {
             return;
         }
-        let mut out = io::stdout();
+        let mut out = io::stdout().lock();
         let _ = write!(out, "\r\x1b[2K");
         let _ = out.flush();
     }
 
-    /// Read a user prompt with optional prefill (from typeahead draft), history, and Ctrl-O toggle.
+    fn set_input_rows(&self, target_rows: usize) -> usize {
+        let mut changed = false;
+        let res = if let Ok(mut st) = self.state.lock() {
+            let target = target_rows.clamp(1, st.max_input_rows());
+            if target != st.input_rows {
+                let old_rows = st.input_rows;
+                let old_tb = st.transcript_bottom_row();
+                let old_div = st.divider_row();
+                st.input_rows = target;
+                st.last_frame.clear();
+                let new_tb = st.transcript_bottom_row();
+                let new_div = st.divider_row();
+                let bot_r = st.bottom_border_row();
+                let mut seq = String::new();
+                if target > old_rows {
+                    let delta = target - old_rows;
+                    seq.push_str(&format!("\x1b[{old_tb};1H{}", "\n".repeat(delta)));
+                    seq.push_str(&format!("\x1b[1;{new_tb}r"));
+                    for r in new_div..bot_r {
+                        seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+                    }
+                } else {
+                    seq.push_str(&format!("\x1b[1;{new_tb}r"));
+                    for r in old_div..=new_div {
+                        seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+                    }
+                }
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(seq.as_bytes());
+                let _ = out.flush();
+                changed = true;
+            }
+            st.input_rows
+        } else {
+            1
+        };
+        if changed {
+            self.refresh_force();
+        }
+        res
+    }
+
+    fn begin_input_prompt(&self) {
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.reading_input = true;
+            st.last_frame.clear();
+        }
+        self.refresh_force();
+        if let Ok(st) = self.state.lock() {
+            let mut seq = String::new();
+            for r in st.input_top_row()..st.bottom_border_row() {
+                seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+            }
+            seq.push_str(&format!("\x1b[{};1H", st.input_top_row()));
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(seq.as_bytes());
+            let _ = out.flush();
+        }
+    }
+
+    fn end_input_prompt(&self, submitted: &str) {
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.reading_input = false;
+            st.last_frame.clear();
+            let mut seq = String::new();
+            for r in st.divider_row()..st.bottom_border_row() {
+                seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+            }
+            if st.input_rows > 1 {
+                st.input_rows = 1;
+                seq.push_str(&format!("\x1b[1;{}r", st.transcript_bottom_row()));
+            }
+            let tb = st.transcript_bottom_row();
+            seq.push_str(&format!("\x1b[{tb};1H"));
+            if !submitted.trim().is_empty() {
+                let mut lines = submitted.lines();
+                if let Some(first) = lines.next() {
+                    seq.push_str(&format!("\n{BOLD}{CYAN}you ›{RESET} {first}\n"));
+                }
+                for extra in lines {
+                    seq.push_str(&format!("{DIM}    │{RESET} {extra}\n"));
+                }
+            }
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(seq.as_bytes());
+            let _ = out.flush();
+        }
+        self.refresh_force();
+    }
+
+    /// Read a user prompt inside the pinned auto-expanding bottom input box (with history, cursor editing,
+    /// multi-line wrap, bracketed paste, `Ctrl-J` newline, `Ctrl-U` clear, and `Ctrl-O` live verbose toggle).
     pub fn read_prompt(&mut self, verbose: &Arc<AtomicBool>, prefill: &str) -> io::Result<Option<String>> {
         if !self.is_tty {
             let mut line = String::new();
@@ -326,114 +891,280 @@ impl DockTerminal {
 
         #[cfg(unix)]
         {
-            let (cols, _) = tty_ffi::terminal_size();
-            let rule = "─".repeat(cols.saturating_sub(2).min(100));
-            let v_tag = if verbose.load(Ordering::Relaxed) { "verbose" } else { "compact" };
-            let mut out = io::stdout();
-            writeln!(out, "\n{}", theme::paint(&format!("{DIM}{GRAY}"), &rule))?;
-            write!(
-                out,
-                "{} {prefill}",
-                theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, v_tag))
-            )?;
-            out.flush()?;
-
-            let Some(_guard) = tty_ffi::RawModeGuard::enter() else {
-                let mut line = String::new();
-                let n = io::stdin().lock().read_line(&mut line)?;
-                return Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) });
-            };
-
-            let mut buf = prefill.to_string();
-            let mut hist_idx = self.history.len();
-            loop {
-                let Some(b) = tty_ffi::read_byte_timeout() else {
-                    continue;
-                };
-                match b {
-                    b'\r' | b'\n' => {
-                        writeln!(out)?;
-                        writeln!(out, "{}", theme::paint(&format!("{DIM}{GRAY}"), &rule))?;
-                        out.flush()?;
-                        if !buf.trim().is_empty() {
-                            self.history.push(buf.clone());
-                        }
-                        return Ok(Some(buf));
-                    }
-                    0x03 | 0x04 => {
-                        writeln!(out)?;
-                        out.flush()?;
-                        return Ok(None);
-                    }
-                    0x15 => {
-                        // Ctrl-U clears input line
-                        buf.clear();
-                        let tag = if verbose.load(Ordering::Relaxed) { "verbose" } else { "compact" };
-                        write!(out, "\r\x1b[2K{} ", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, tag)))?;
-                        out.flush()?;
-                    }
-                    0x0F => {
-                        let next = !verbose.load(Ordering::Relaxed);
-                        verbose.store(next, Ordering::Relaxed);
-                        let tag = if next { "verbose" } else { "compact" };
-                        write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, tag)), buf)?;
-                        out.flush()?;
-                    }
-                    0x7f | 0x08 => {
-                        if buf.pop().is_some() {
-                            write!(out, "\x08 \x08")?;
-                            out.flush()?;
-                        }
-                    }
-                    0x1b => {
-                        if let Some(b'[') = tty_ffi::read_byte_timeout()
-                            && let Some(code) = tty_ffi::read_byte_timeout()
-                        {
-                            let tag = if verbose.load(Ordering::Relaxed) { "verbose" } else { "compact" };
-                            if code == b'A' && hist_idx > 0 {
-                                hist_idx -= 1;
-                                buf = self.history[hist_idx].clone();
-                                write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, tag)), buf)?;
-                                out.flush()?;
-                            } else if code == b'B' {
-                                if hist_idx + 1 < self.history.len() {
-                                    hist_idx += 1;
-                                    buf = self.history[hist_idx].clone();
-                                } else {
-                                    hist_idx = self.history.len();
-                                    buf.clear();
-                                }
-                                write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, tag)), buf)?;
-                                out.flush()?;
-                            }
-                        }
-                    }
-                    c if c >= 0x20 => {
-                        if let Some(ch) = tty_ffi::finish_utf8_char(c) {
-                            buf.push(ch);
-                            write!(out, "{ch}")?;
-                            out.flush()?;
-                        }
-                    }
-                    _ => {}
-                }
+            if self.active.load(Ordering::Relaxed) {
+                return self.read_prompt_docked(verbose, prefill);
             }
+            // Fallback non-docked TTY reader
+            let mut line = String::new();
+            {
+                let mut out = io::stdout().lock();
+                write!(out, "{} {prefill}", theme::paint(CYAN, "nk ›"))?;
+                out.flush()?;
+            }
+            let n = io::stdin().lock().read_line(&mut line)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            Ok(Some(format!("{prefill}{}", line.trim_end_matches(['\r', '\n']))))
         }
         #[cfg(not(unix))]
         {
-            let _ = prefill;
+            let _ = (verbose, prefill);
             let mut line = String::new();
             let n = io::stdin().lock().read_line(&mut line)?;
             Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) })
         }
     }
 
-    /// Spawn a background key listener during streaming & tool execution supporting:
-    /// - Typeahead queuing (`Enter`), Backspace, `Ctrl-U`
-    /// - `↑` / `Alt-↑` recall last queued prompt into draft
-    /// - `Alt-M` live mid-turn steering (non-interrupting!)
-    /// - `Ctrl-O` live verbose toggle + active tool detail expansion
-    /// - Bare `Esc` / `Ctrl-C` immediate cancellation + process-group kill
+    #[cfg(unix)]
+    fn read_prompt_docked(&mut self, verbose: &Arc<AtomicBool>, prefill: &str) -> io::Result<Option<String>> {
+        self.begin_input_prompt();
+        let Some(_guard) = tty_ffi::RawModeGuard::enter(true) else {
+            self.end_input_prompt("");
+            let mut line = String::new();
+            let n = io::stdin().lock().read_line(&mut line)?;
+            return Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) });
+        };
+
+        let prompt_ansi = format!("{BOLD}{CYAN} › {RESET}");
+        let prompt_plain_len = 3usize;
+        let cont_ansi = format!("{DIM} · {RESET}");
+        let cont_plain_len = 3usize;
+
+        let mut buf = prefill.to_string();
+        let mut cursor = buf.chars().count();
+        let mut scroll_top = 0usize;
+        let mut in_paste = false;
+        let mut hist_idx = self.history.len();
+        let mut saved_draft = String::new();
+
+        // Enable bracketed paste so multi-line pastes insert newlines instead of submitting immediately
+        {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(b"\x1b[?2004h");
+            let _ = out.flush();
+        }
+
+        let render_box = |this: &Self, buf: &str, cursor: usize, scroll_top: &mut usize| {
+            let cols = this.state.lock().map(|s| s.cols).unwrap_or(100).max(20);
+            let (vlines, cur_row, cur_col) =
+                wrap_input_buffer(buf, cursor, cols, prompt_plain_len, cont_plain_len);
+            let vis_rows = this.set_input_rows(vlines.len());
+            if cur_row < *scroll_top {
+                *scroll_top = cur_row;
+            } else if cur_row >= *scroll_top + vis_rows {
+                *scroll_top = cur_row + 1 - vis_rows;
+            }
+            let max_scroll = vlines.len().saturating_sub(vis_rows);
+            *scroll_top = (*scroll_top).min(max_scroll);
+
+            if let Ok(st) = this.state.lock() {
+                let top_r = st.input_top_row();
+                let bot_r = st.bottom_border_row();
+                let mut seq = String::new();
+                for slot in 0..vis_rows {
+                    let term_r = top_r + slot;
+                    if term_r >= bot_r {
+                        break;
+                    }
+                    let v_idx = *scroll_top + slot;
+                    seq.push_str(&format!("\x1b[{term_r};1H\x1b[2K"));
+                    if let Some((slice, is_first)) = vlines.get(v_idx) {
+                        let pref = if *is_first { &prompt_ansi } else { &cont_ansi };
+                        seq.push_str(pref);
+                        seq.push_str(slice);
+                    }
+                }
+                let park_r = (top_r + cur_row.saturating_sub(*scroll_top)).min(bot_r.saturating_sub(1));
+                let park_c = (cur_col + 1).min(cols);
+                seq.push_str(&format!("\x1b[{park_r};{park_c}H"));
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(seq.as_bytes());
+                let _ = out.flush();
+            }
+        };
+
+        render_box(self, &buf, cursor, &mut scroll_top);
+
+        let result: Option<String> = loop {
+            let Some(b) = tty_ffi::read_byte_timeout() else {
+                continue;
+            };
+            match b {
+                0x03 => break None, // Ctrl-C
+                0x04 => {
+                    // Ctrl-D: EOF on empty buffer, otherwise forward-delete
+                    if buf.is_empty() {
+                        break None;
+                    }
+                    let len = buf.chars().count();
+                    if cursor < len {
+                        let start_b = char_to_byte_idx(&buf, cursor);
+                        let end_b = char_to_byte_idx(&buf, cursor + 1);
+                        buf.replace_range(start_b..end_b, "");
+                        render_box(self, &buf, cursor, &mut scroll_top);
+                    }
+                }
+                b'\r' | b'\n' => {
+                    if in_paste {
+                        let idx = char_to_byte_idx(&buf, cursor);
+                        buf.insert(idx, '\n');
+                        cursor += 1;
+                        render_box(self, &buf, cursor, &mut scroll_top);
+                        continue;
+                    }
+                    // Support trailing `\` line continuation
+                    if cursor > 0 && buf.chars().nth(cursor - 1) == Some('\\') {
+                        let bs_b = char_to_byte_idx(&buf, cursor - 1);
+                        let end_b = char_to_byte_idx(&buf, cursor);
+                        buf.replace_range(bs_b..end_b, "\n");
+                        render_box(self, &buf, cursor, &mut scroll_top);
+                        continue;
+                    }
+                    break Some(buf.clone());
+                }
+                0x01 => {
+                    // Ctrl-A Home
+                    cursor = 0;
+                    render_box(self, &buf, cursor, &mut scroll_top);
+                }
+                0x05 => {
+                    // Ctrl-E End
+                    cursor = buf.chars().count();
+                    render_box(self, &buf, cursor, &mut scroll_top);
+                }
+                0x15 => {
+                    // Ctrl-U clear line
+                    buf.clear();
+                    cursor = 0;
+                    render_box(self, &buf, cursor, &mut scroll_top);
+                }
+                0x0F => {
+                    // Ctrl-O live verbose toggle
+                    let next = !verbose.load(Ordering::Relaxed);
+                    verbose.store(next, Ordering::Relaxed);
+                    self.refresh_force();
+                    render_box(self, &buf, cursor, &mut scroll_top);
+                }
+                0x7f | 0x08 => {
+                    if cursor > 0 {
+                        let start_b = char_to_byte_idx(&buf, cursor - 1);
+                        let end_b = char_to_byte_idx(&buf, cursor);
+                        buf.replace_range(start_b..end_b, "");
+                        cursor -= 1;
+                        render_box(self, &buf, cursor, &mut scroll_top);
+                    }
+                }
+                0x1b => {
+                    let seq = tty_ffi::read_escape_seq();
+                    match seq.as_slice() {
+                        b"[200~" => in_paste = true,
+                        b"[201~" => in_paste = false,
+                        b"\r" | b"\n" | b"[13;2u" | b"[27;2;13~" => {
+                            // Alt-Enter / Shift-Enter inserts explicit newline
+                            let idx = char_to_byte_idx(&buf, cursor);
+                            buf.insert(idx, '\n');
+                            cursor += 1;
+                            render_box(self, &buf, cursor, &mut scroll_top);
+                        }
+                        b"[A" | b"OA" => {
+                            if hist_idx > 0 {
+                                if hist_idx == self.history.len() {
+                                    saved_draft = buf.clone();
+                                }
+                                hist_idx -= 1;
+                                buf = self.history[hist_idx].clone();
+                                cursor = buf.chars().count();
+                                render_box(self, &buf, cursor, &mut scroll_top);
+                            }
+                        }
+                        b"[B" | b"OB" => {
+                            if hist_idx < self.history.len() {
+                                hist_idx += 1;
+                                buf = if hist_idx == self.history.len() {
+                                    saved_draft.clone()
+                                } else {
+                                    self.history[hist_idx].clone()
+                                };
+                                cursor = buf.chars().count();
+                                render_box(self, &buf, cursor, &mut scroll_top);
+                            }
+                        }
+                        b"[C" | b"OC" => {
+                            let len = buf.chars().count();
+                            if cursor < len {
+                                cursor += 1;
+                                render_box(self, &buf, cursor, &mut scroll_top);
+                            }
+                        }
+                        b"[D" | b"OD" => {
+                            if cursor > 0 {
+                                cursor -= 1;
+                                render_box(self, &buf, cursor, &mut scroll_top);
+                            }
+                        }
+                        b"[H" | b"OH" | b"[1~" => {
+                            cursor = 0;
+                            render_box(self, &buf, cursor, &mut scroll_top);
+                        }
+                        b"[F" | b"OF" | b"[4~" => {
+                            cursor = buf.chars().count();
+                            render_box(self, &buf, cursor, &mut scroll_top);
+                        }
+                        b"[3~" => {
+                            let len = buf.chars().count();
+                            if cursor < len {
+                                let start_b = char_to_byte_idx(&buf, cursor);
+                                let end_b = char_to_byte_idx(&buf, cursor + 1);
+                                buf.replace_range(start_b..end_b, "");
+                                render_box(self, &buf, cursor, &mut scroll_top);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                b'\t' => {
+                    let idx = char_to_byte_idx(&buf, cursor);
+                    buf.insert(idx, ' ');
+                    cursor += 1;
+                    render_box(self, &buf, cursor, &mut scroll_top);
+                }
+                c if c >= 0x20 => {
+                    if let Some(ch) = tty_ffi::finish_utf8_char(c) {
+                        let idx = char_to_byte_idx(&buf, cursor);
+                        buf.insert(idx, ch);
+                        cursor += 1;
+                        render_box(self, &buf, cursor, &mut scroll_top);
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        // Disable bracketed paste
+        {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(b"\x1b[?2004l");
+            let _ = out.flush();
+        }
+
+        if let Some(ref submitted) = result {
+            if !submitted.trim().is_empty() {
+                self.history.push(submitted.clone());
+            }
+            self.end_input_prompt(submitted);
+        } else {
+            self.end_input_prompt("");
+        }
+        Ok(result)
+    }
+
+    /// Spawn a background key listener during streaming & tool execution that:
+    /// - Captures live typing right into the visible pinned input box (`Row H-2`) with instant redraw!
+    /// - Queues follow-up prompts on `Enter`, recalls queued prompts with `↑` / `Alt-↑`
+    /// - Submits live non-interrupting steering with `Alt-M`
+    /// - Toggles verbose + expands active tool command on `Ctrl-O`
+    /// - Immediately cancels & kills hung tool process groups on bare `Esc` / `Ctrl-C`
     pub fn spawn_stream_hotkey_guard(
         &self,
         cancel: Arc<AtomicBool>,
@@ -441,7 +1172,7 @@ impl DockTerminal {
         typeahead: TypeaheadQueue,
         active_cmd: ActiveCommandHandle,
         active_detail: Arc<Mutex<String>>,
-    ) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
+    ) -> Option<(Arc<AtomicBool>, JoinHandle<()>)> {
         if !self.is_tty {
             return None;
         }
@@ -449,59 +1180,61 @@ impl DockTerminal {
         {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
-            let handle = std::thread::spawn(move || {
-                let Some(_guard) = tty_ffi::RawModeGuard::enter() else {
+            let active_bg = Arc::clone(&self.active);
+            let state_bg = Arc::clone(&self.state);
+            let handle = thread::spawn(move || {
+                let Some(_guard) = tty_ffi::RawModeGuard::enter(false) else {
                     return;
                 };
                 while !stop_bg.load(Ordering::Relaxed) {
-                    if let Some(b) = tty_ffi::read_byte_timeout() {
-                        match b {
-                            0x03 => {
+                    let Some(b) = tty_ffi::read_byte_timeout() else {
+                        continue;
+                    };
+                    let mut touched = false;
+                    match b {
+                        0x03 => {
+                            cancel.store(true, Ordering::Relaxed);
+                            active_cmd.abort();
+                            break;
+                        }
+                        0x1b => {
+                            let seq = tty_ffi::read_escape_seq();
+                            if seq.is_empty() {
                                 cancel.store(true, Ordering::Relaxed);
                                 active_cmd.abort();
                                 break;
                             }
-                            0x1b => {
-                                // Check for escape sequence (Alt-M, Up arrow, Alt-Up) vs bare Esc
-                                if let Some(b1) = tty_ffi::read_byte_timeout() {
-                                    if matches!(b1, b'm' | b'M') {
-                                        let _ = typeahead.submit_steer();
-                                    } else if (b1 == b'[' || b1 == b'O')
-                                        && let Some(b2) = tty_ffi::read_byte_timeout()
-                                    {
-                                        if b2 == b'A' {
-                                            let _ = typeahead.recall_last_queued();
-                                        } else if b2 == b'1' {
-                                            // Consume `;3A` for Alt-Up
-                                            let _ = tty_ffi::read_byte_timeout();
-                                            let _ = tty_ffi::read_byte_timeout();
-                                            if tty_ffi::read_byte_timeout() == Some(b'A') {
-                                                let _ = typeahead.recall_last_queued();
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    cancel.store(true, Ordering::Relaxed);
-                                    active_cmd.abort();
-                                    break;
-                                }
-                            }
-                            0x0F => {
-                                let next = !verbose.load(Ordering::Relaxed);
-                                verbose.store(next, Ordering::Relaxed);
-                                if next
-                                    && let Ok(d) = active_detail.lock()
-                                    && !d.is_empty()
-                                {
-                                    println!("\n{}", theme::paint(YELLOW, &format!("▸ [running] {d}")));
-                                }
-                            }
-                            other => {
-                                if let Some(ch) = tty_ffi::finish_utf8_char(other) {
-                                    let _ = typeahead.feed_char(ch);
-                                }
+                            if matches!(seq.as_slice(), [b'm'] | [b'M']) {
+                                let _ = typeahead.submit_steer();
+                                touched = true;
+                            } else if matches!(
+                                seq.as_slice(),
+                                b"[A" | b"OA" | b"[1;3A" | b"[1;2A"
+                            ) {
+                                let _ = typeahead.recall_last_queued();
+                                touched = true;
                             }
                         }
+                        0x0F => {
+                            let next = !verbose.load(Ordering::Relaxed);
+                            verbose.store(next, Ordering::Relaxed);
+                            touched = true;
+                            if next
+                                && let Ok(d) = active_detail.lock()
+                                && !d.is_empty()
+                            {
+                                println!("\n{}", theme::paint(YELLOW, &format!("▸ [running] {d}")));
+                            }
+                        }
+                        other => {
+                            if let Some(ch) = tty_ffi::finish_utf8_char(other) {
+                                let _ = typeahead.feed_char(ch);
+                                touched = true;
+                            }
+                        }
+                    }
+                    if touched {
+                        Self::refresh_shared(&active_bg, &state_bg, &typeahead, &verbose, true);
                     }
                 }
             });
@@ -515,6 +1248,12 @@ impl DockTerminal {
     }
 }
 
+impl Drop for DockTerminal {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +1262,44 @@ mod tests {
     fn soft_wrap_breaks_long_lines_cleanly() {
         let wrapped = soft_wrap("abcdefghij\nkl", 4);
         assert_eq!(wrapped, vec!["abcd", "efgh", "ij", "kl"]);
+    }
+
+    #[test]
+    fn wrap_input_buffer_tracks_multiline_and_cursor() {
+        let (vlines, row, col) = wrap_input_buffer("hello\nworld", 8, 20, 3, 3);
+        assert_eq!(vlines.len(), 2);
+        assert_eq!(vlines[0], ("hello".to_string(), true));
+        assert_eq!(vlines[1], ("world".to_string(), false));
+        assert_eq!(row, 1);
+        assert_eq!(col, 5); // 3 prefix + 2 chars into "world"
+    }
+
+    #[test]
+    fn docked_input_line_shows_live_typeahead_draft() {
+        let ta = TypeaheadQueue::new();
+        for ch in "check tests".chars() {
+            ta.feed_char(ch);
+        }
+        let st = DockState {
+            rows: 30,
+            cols: 100,
+            input_rows: 1,
+            reading_input: false,
+            busy: true,
+            status_text: "Loading model into GPU...".into(),
+            model_short: "Qwen4-35B-A3B".into(),
+            mode: "agent".into(),
+            ctx_pct: 12.0,
+            phase_started: Instant::now(),
+            spinner_idx: 0,
+            last_frame: String::new(),
+            last_render: Instant::now(),
+        };
+        let (inp, has_draft) = st.format_input_line(&ta);
+        assert!(has_draft);
+        assert!(inp.contains("check tests▌"));
+        assert!(inp.contains("Alt-M steer"));
+        let status = st.format_status_line(false, &ta);
+        assert!(status.contains("Loading Qwen4-35B-A3B into GPU..."));
     }
 }

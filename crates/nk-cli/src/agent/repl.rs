@@ -181,6 +181,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         .map(|n| format_ctx_short(n as usize))
         .unwrap_or_else(|| ctx_mode.to_string());
 
+    // Activate the pinned DECSTBM bottom dock (top border + always-visible input box + bottom border + status bar)
+    dock.start(typeahead.clone(), Arc::clone(&verbose));
+
     println!(
         "{}  {} · {} · ctx {} · effort {} · mode {} · session {}",
         theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Native Rust CLI"),
@@ -556,7 +559,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         {
             println!("{}", theme::err_msg(&e));
         }
+        dock.set_idle();
     }
+    dock.stop();
     Ok(())
 }
 
@@ -631,16 +636,18 @@ async fn run_agent_turn(
         let printed_any = std::cell::Cell::new(false);
         let ended_with_newline = std::cell::Cell::new(true);
         let status_on_line = std::cell::Cell::new(false);
+        let streaming_started = std::cell::Cell::new(false);
         let loading_started: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
         let v_flag = Arc::clone(verbose);
         let is_tty = dock.is_tty();
+        let dock_active = dock.is_dock_active();
         let ta_ref = typeahead.clone();
         let model_label = short_model(model);
 
         // Immediately show live status the instant the user hits Enter (before first SSE chunk arrives).
         dock.set_status(&format!("Sending to {model_label}..."));
         dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, true);
-        if is_tty {
+        if is_tty && !dock_active {
             status_on_line.set(true);
         }
 
@@ -656,8 +663,8 @@ async fn run_agent_turn(
                 Some(effort),
                 &cancel,
                 |st| {
-                    // Never clobber an unfinished line of assistant text when a status phase begins!
-                    if printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
+                    // Never clobber an unfinished line of assistant text when a non-dock status phase begins!
+                    if !dock_active && printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
                         println!();
                         ended_with_newline.set(true);
                     }
@@ -688,13 +695,13 @@ async fn run_agent_turn(
                     let mut d = dock_cell.borrow_mut();
                     d.set_status(st);
                     d.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, is_phase_change);
-                    if is_tty {
+                    if is_tty && !dock_active {
                         status_on_line.set(true);
                     }
                 },
                 || {
                     // Keep the animated spinner + elapsed timer ticking live during long GPU loads / prefills!
-                    if status_on_line.get() {
+                    if status_on_line.get() || dock_active {
                         dock_cell
                             .borrow_mut()
                             .render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, false);
@@ -721,6 +728,12 @@ async fn run_agent_turn(
                             DockTerminal::clear_status_line_if_tty(is_tty);
                             status_on_line.set(false);
                         }
+                        if dock_active && !streaming_started.get() {
+                            streaming_started.set(true);
+                            let mut d = dock_cell.borrow_mut();
+                            d.set_status("Generating response...");
+                            d.render_status_line(v_now, &ta_ref, true);
+                        }
                         if !printed_any.get() {
                             print!("{} ", theme::paint(GREEN, "nk ›"));
                             printed_any.set(true);
@@ -729,14 +742,16 @@ async fn run_agent_turn(
                         let _ = io::stdout().flush();
                         ended_with_newline.set(rendered.ends_with('\n'));
                     } else if !v_now && colorizer.is_in_think() && is_tty && colorizer.think_chunks() % 4 == 1 {
-                        if printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
+                        if !dock_active && printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
                             println!();
                             ended_with_newline.set(true);
                         }
                         let mut d = dock_cell.borrow_mut();
                         d.set_status(&format!("thinking ({} tok)...", colorizer.think_chunks()));
                         d.render_status_line(false, &ta_ref, false);
-                        status_on_line.set(true);
+                        if !dock_active {
+                            status_on_line.set(true);
+                        }
                     }
                 },
             )
@@ -746,7 +761,7 @@ async fn run_agent_turn(
             stop_flag.store(true, Ordering::Relaxed);
             let _ = handle.join();
         }
-        // CRITICAL: Only erase the current line if a status bar is actually sitting on it!
+        // CRITICAL: Only erase the current line if a non-dock status bar is actually sitting on it!
         // Never run `\r\x1b[2K` on top of streamed assistant text!
         if status_on_line.get() {
             dock.clear_status_line();
@@ -774,6 +789,11 @@ async fn run_agent_turn(
             }
             if p.max_seq_len >= 512 {
                 known_max_ctx = p.max_seq_len;
+            }
+            if let Some(used) = last_prompt_tokens
+                && known_max_ctx > 0
+            {
+                dock.set_ctx_pct((used as f32 / known_max_ctx as f32) * 100.0);
             }
             println!(
                 "{}",
