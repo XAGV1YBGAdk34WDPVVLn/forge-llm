@@ -257,6 +257,22 @@ class TestCliTerminal(unittest.TestCase):
             self.assertGreaterEqual(idx_resp, 0, f"Assistant line missing (sb={sb_enabled}): {rendered}")
             self.assertGreater(idx_tool, idx_resp, f"Tool line overwrote response (sb={sb_enabled}): {rendered}")
 
+    def test_theme_colorizer_and_tool_categories(self) -> None:
+        from nk_cli import theme
+
+        col = theme.StreamColorizer(enabled=True)
+        out = col.feed("# Title\nUse `foo()` now:\n```py\nx = 1\n```\ndone") + col.reset_seq()
+        self.assertIn("Title", out)
+        self.assertIn("`foo()`", out)
+        self.assertIn("x = 1", out)
+        self.assertIn("done", out)
+        # Ensure tool category styles are distinct
+        self.assertEqual(theme.tool_style("edit_file")[1], "✎")
+        self.assertEqual(theme.tool_style("run_command")[1], "⚡")
+        self.assertEqual(theme.tool_style("read_file")[1], "▸")
+        self.assertIn("edit_file", theme.format_compact_tool("edit_file", {"path": "a.py"}, "OK"))
+        self.assertIn("Error: boom", theme.format_compact_tool("run_command", {"command": "false"}, "Error: boom"))
+
 
 if __name__ == "__main__":
     unittest.main()

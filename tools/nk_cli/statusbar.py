@@ -349,21 +349,29 @@ class StatusBar:
             q_cnt = self._typeahead.queued_count() if self._typeahead is not None else 0
             has_draft = bool(self._typeahead.peek_draft()) if self._typeahead is not None else False
 
-        # Top border (H-3) and bottom border (H-1) framing the input row
-        rule = f"{C_DIM}{'─' * max(1, cols - 1)}{C_RESET}"
+        # Top border and bottom border framing the input area (color-coded by dock state)
+        border_color = C_YELLOW if q_cnt else (C_CYAN if reading else C_DIM)
+        rule = f"{border_color}{'─' * max(1, cols - 1)}{C_RESET}"
         if q_cnt:
             label = f" queued ({q_cnt}) "
             rem = max(0, cols - 1 - len(label) - 2)
-            top_border = f"{C_DIM}──{C_YELLOW}{label}{C_DIM}{'─' * rem}{C_RESET}"
+            top_border = f"{C_YELLOW}──{C_BOLD}{label}{C_RESET}{C_YELLOW}{'─' * rem}{C_RESET}"
         else:
             top_border = rule
 
-        # Status bar row (H)
-        color = C_CYAN if has_tasks else C_DIM
-        if has_tasks and "subagent" in status_plain.lower():
-            color = C_MAGENTA
-        elif not has_tasks and q_cnt:
+        # Status bar row (H): color-coded by active task type (subagent=magenta, tool=yellow, llm=cyan, ready=green)
+        low = status_plain.lower()
+        if has_tasks:
+            if "subagent" in low or "sub:" in low:
+                color = C_MAGENTA
+            elif "tool:" in low or "read:" in low or "mcp:" in low:
+                color = C_YELLOW
+            else:
+                color = C_CYAN
+        elif q_cnt:
             color = C_YELLOW
+        else:
+            color = C_GREEN
         status_bar = f"\x1b[7m{color}{status_plain.ljust(max(1, cols - 1))}{C_RESET}"
 
         # Input row (H-2) — only paint when NOT currently inside readline `input()`!

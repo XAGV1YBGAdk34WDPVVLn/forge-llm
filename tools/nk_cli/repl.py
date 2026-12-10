@@ -64,6 +64,12 @@ from .mcp_client import McpManager
 from .skills import AgentRegistry, SkillRegistry
 from .statusbar import StatusBar
 from .subagent import run_parallel_subagents, run_subagent
+from .theme import (
+    format_compact_tool as _format_compact_tool,
+    format_perf_line as _format_perf_line,
+    format_tool_call_header as _format_tool_call_header,
+    format_tool_result_preview as _format_tool_result_preview,
+)
 from .terminal import TurnCancelled, TypeaheadQueue, read_multiline_input
 
 CODE_TOOL_OVERHEAD_TOKENS = estimate_tokens(json.dumps(AGENT_TOOLS, separators=(",", ":"))) + 160
@@ -295,33 +301,6 @@ def _handle_agent_cmd(
         print(summary)
     except TurnCancelled:
         pass
-
-
-def _format_compact_tool(tname: str, targs: dict, result: str) -> str:
-    """Crisp 1-line tool activity summary for non-verbose (compact) mode."""
-    target = (
-        targs.get("path")
-        or targs.get("command")
-        or targs.get("pattern")
-        or targs.get("url")
-        or targs.get("query")
-        or targs.get("name")
-        or targs.get("role")
-        or ""
-    )
-    target_s = str(target).strip().splitlines()[0][:64] if target else ""
-    arg_s = f"({target_s})" if target_s else ""
-    first = result.splitlines()[0].strip() if result else ""
-    failed = first.startswith(("Error:", "Tool error", "Denied")) or (
-        first.startswith("Exit code:") and not first.startswith("Exit code: 0")
-    )
-    icon = f"{C_RED}✗{C_RESET}" if failed else f"{C_GREEN}✓{C_RESET}"
-    note = ""
-    if tname == "run_command" and first.startswith("Exit code:"):
-        note = f" {C_DIM}[{first}]{C_RESET}"
-    elif failed:
-        note = f" {C_RED}{first[:80]}{C_RESET}"
-    return f"  {icon} {C_DIM}{tname}{arg_s}{C_RESET}{note}"
 
 
 def run_repl(
@@ -963,12 +942,7 @@ def run_repl(
                 if usage.get("total_tokens"):
                     ctx.last_prompt_tokens = int(usage["total_tokens"])
                 if perf:
-                    cached = perf.get("cached_prompt_tokens", 0)
-                    cache_tag = f" | cached: {cached} tok" if cached else ""
-                    print(
-                        f"{C_DIM}[prefill: {perf.get('prefill_tok_s', 0):.1f} tok/s{cache_tag} | "
-                        f"decode: {perf.get('decode_tok_s', 0):.1f} tok/s | ctx: {ctx.usage_pct(sys_prompt, tool_overhead=tool_overhead):.0f}%]{C_RESET}"
-                    )
+                    print(_format_perf_line(perf, ctx.usage_pct(sys_prompt, tool_overhead=tool_overhead)))
 
                 if not tool_calls:
                     ctx.append("assistant", text)
@@ -984,7 +958,7 @@ def run_repl(
                     except json.JSONDecodeError:
                         targs = {}
                     if verbose_state[0]:
-                        print(f"{C_MAGENTA}⚙ Tool: {tname}({json.dumps(targs)[:120]}){C_RESET}")
+                        print(_format_tool_call_header(tname, targs if isinstance(targs, dict) else {}))
                     tpath = targs.get("path") if isinstance(targs, dict) else None
                     if tname in ("edit_file", "write_file", "create_document") and tpath:
                         seen_reads = {r for r in seen_reads if r[0] != str(tpath)}
@@ -1015,7 +989,7 @@ def run_repl(
                         finally:
                             statusbar.finish_task("tool")
                     if verbose_state[0]:
-                        print(f"{C_DIM}↳ {result[:240]}{'…' if len(result) > 240 else ''}{C_RESET}")
+                        print(_format_tool_result_preview(result))
                     else:
                         print(_format_compact_tool(tname, targs if isinstance(targs, dict) else {}, result))
                     ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)

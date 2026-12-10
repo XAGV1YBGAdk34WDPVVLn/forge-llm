@@ -22,6 +22,7 @@ from .config import (
     SERVER_URL,
 )
 from .terminal import EscCancelMonitor, TurnCancelled, TypeaheadQueue
+from .theme import C_ITALIC, StreamColorizer
 
 
 def container_running() -> bool:
@@ -316,6 +317,7 @@ def stream_chat_completion(
     status_shown = False
     ended_with_newline = True
     statusbar_active = bool(statusbar is not None and getattr(statusbar, "enabled", False))
+    colorizer = StreamColorizer()
 
     def _is_verbose() -> bool:
         return bool(verbose_getter()) if verbose_getter is not None else verbose
@@ -451,7 +453,9 @@ def stream_chat_completion(
                                         status_shown = False
                                     if statusbar is not None:
                                         statusbar.update_task("llm", f"streaming {model.split('/')[-1][:18]}")
-                                    sys.stdout.write(visible)
+                                    if not printed_any:
+                                        sys.stdout.write(f"{C_GREEN}nk ›{C_RESET} ")
+                                    sys.stdout.write(colorizer.feed(visible))
                                     sys.stdout.flush()
                                     printed_any = True
                                     ended_with_newline = visible.endswith("\n")
@@ -463,10 +467,12 @@ def stream_chat_completion(
                                     status_shown = False
                                 if statusbar is not None:
                                     statusbar.update_task("llm", f"streaming {model.split('/')[-1][:18]}")
+                                if not printed_any:
+                                    sys.stdout.write(f"{C_GREEN}nk ›{C_RESET} ")
                                 if "<think>" in piece or "[THINK]" in piece:
                                     in_think = True
-                                    sys.stdout.write(f"{C_DIM}")
-                                sys.stdout.write(piece)
+                                    sys.stdout.write(f"{C_DIM}{C_ITALIC}")
+                                sys.stdout.write(piece if in_think else colorizer.feed(piece))
                                 printed_any = True
                                 ended_with_newline = piece.endswith("\n")
                                 if "</think>" in piece or "[/THINK]" in piece:
@@ -505,10 +511,15 @@ def stream_chat_completion(
                 if status_shown:
                     sys.stdout.write("\r\x1b[2K")
                     status_shown = False
-                sys.stdout.write(rem)
+                if not printed_any:
+                    sys.stdout.write(f"{C_GREEN}nk ›{C_RESET} ")
+                sys.stdout.write(colorizer.feed(rem))
                 sys.stdout.flush()
                 printed_any = True
                 ended_with_newline = rem.endswith("\n")
+        rst = colorizer.reset_seq()
+        if rst:
+            sys.stdout.write(rst)
         if status_shown:
             sys.stdout.write("\r\x1b[2K")
         if in_think:
