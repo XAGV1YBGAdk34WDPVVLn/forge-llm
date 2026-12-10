@@ -902,7 +902,6 @@ dependencies = [
  "nk-gguf",
  "nk-hub",
  "nk-model",
- "nk-safetensors",
  "nk-server",
  "nk-tokenizer",
  "reqwest",
