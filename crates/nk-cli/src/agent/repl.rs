@@ -1,0 +1,722 @@
+//! Interactive native Rust coding-agent REPL loop & slash commands.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use super::checkpoints::TurnCheckpointer;
+use super::client::NkClient;
+use super::config::{self, format_ctx_short, parse_ctx_value};
+use super::dock::DockTerminal;
+use super::mcp::McpManager;
+use super::session::{self, SessionStore};
+use super::theme::{self, BOLD, CYAN, DIM, GRAY, GREEN, StreamColorizer, YELLOW};
+use super::tools;
+use super::AgentArgs;
+
+const DEFAULT_SYSTEM_PROMPT: &str = "You are NulKast, a concise, accurate local coding assistant. \
+Use the available workspace tools to inspect files before editing them. Make clean, minimal changes.";
+
+fn short_model(name: &str) -> String {
+    let tail = name.rsplit('/').next().unwrap_or(name);
+    let tail = tail.strip_prefix("ollama:").unwrap_or(tail);
+    if tail.len() > 26 {
+        format!("{}…", &tail[..25])
+    } else {
+        tail.to_string()
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut cfg = config::load_config();
+    let client = NkClient::new(args.url.clone());
+
+    // Resolve model: CLI flag > saved default > first installed model on :8205
+    let installed = client.list_models().await.unwrap_or_default();
+    let mut model = args
+        .model
+        .clone()
+        .or_else(|| cfg.default_model.clone())
+        .or_else(|| installed.first().cloned())
+        .unwrap_or_else(|| "qwen4-35b-a3b:q4_k_m".to_string());
+
+    // Apply CLI --ctx or saved ctx setting to live server if configured
+    if let Some(ref ctx_str) = args.ctx.clone().or_else(|| cfg.ctx.clone())
+        && let Ok(parsed) = parse_ctx_value(ctx_str)
+    {
+        let _ = client
+            .post_json("/api/config/ctx", &serde_json::json!({"max_ctx": parsed}))
+            .await;
+    }
+
+    let mut mode = args.mode.clone();
+    let mut auto_yes = args.yes;
+    let verbose = Arc::new(AtomicBool::new(
+        args.verbose || cfg.verbose.unwrap_or(false),
+    ));
+    let system_prompt = args
+        .system
+        .clone()
+        .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
+
+    let store = SessionStore::open_default().ok();
+    let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
+        "role": "system",
+        "content": system_prompt
+    })];
+    let mut session_id = String::new();
+
+    if let Some(ref st) = store {
+        if let Some(ref rid) = args.resume {
+            if let Ok(loaded) = st.load_messages(rid)
+                && !loaded.is_empty()
+            {
+                messages = loaded;
+                session_id = rid.clone();
+            }
+        } else if args.continue_last
+            && let Some(last) = st.latest_session_id(Some(&workspace))
+            && let Ok(loaded) = st.load_messages(&last)
+            && !loaded.is_empty()
+        {
+            messages = loaded;
+            session_id = last;
+        }
+        if session_id.is_empty() {
+            session_id = st.create_session(&model, &workspace).unwrap_or_default();
+            if !session_id.is_empty() {
+                let _ = st.append_message(&session_id, &messages[0]);
+            }
+        }
+    }
+
+    let mut ckpt = TurnCheckpointer::new(workspace.clone());
+    let mut mcp = McpManager::load_default();
+    let mut pending_images: Vec<String> = Vec::new();
+    let mut dock = DockTerminal::new(short_model(&model), mode.clone());
+
+    // Single-shot `-p` execution
+    if let Some(prompt) = args.prompt.clone() {
+        run_agent_turn(
+            &client,
+            &model,
+            &mode,
+            auto_yes,
+            &verbose,
+            &workspace,
+            &store,
+            &session_id,
+            &mut messages,
+            &mut ckpt,
+            &mut mcp,
+            &mut dock,
+            &prompt,
+            &mut pending_images,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Print sleek header banner
+    let diag = client.get_json("/api/diagnostics").await.ok();
+    let backend_s = diag
+        .as_ref()
+        .and_then(|d| d.pointer("/backend/name").and_then(|v| v.as_str()))
+        .unwrap_or("offline");
+    let ctx_mode = diag
+        .as_ref()
+        .and_then(|d| d.get("ctx_mode").and_then(|v| v.as_str()))
+        .unwrap_or("auto");
+    let ctx_num = diag
+        .as_ref()
+        .and_then(|d| d.pointer("/loaded_model/max_seq_len").and_then(|v| v.as_u64()))
+        .map(|n| format_ctx_short(n as usize))
+        .unwrap_or_else(|| ctx_mode.to_string());
+
+    println!(
+        "{}  {} · {} · ctx {} · mode {} · session {}",
+        theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Native Rust CLI"),
+        theme::paint(GREEN, &short_model(&model)),
+        theme::paint(YELLOW, backend_s),
+        theme::paint(CYAN, &ctx_num),
+        theme::paint(GREEN, &mode),
+        theme::paint(GRAY, &session_id)
+    );
+    println!(
+        "{}",
+        theme::paint(
+            &format!("{DIM}{GRAY}"),
+            "Type /help for commands · Ctrl-O verbose · Esc cancel · Ctrl-D exit"
+        )
+    );
+
+    while let Some(input) = dock.read_prompt(&verbose).map_err(|e| e.to_string())? {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/') {
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let cmd = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("").trim();
+            match cmd {
+                "/exit" | "/quit" => break,
+                "/help" => print_help(),
+                "/clear" => {
+                    messages.truncate(1);
+                    println!("{}", theme::ok_msg("Cleared conversation context."));
+                }
+                "/mode" => {
+                    mode = if arg == "ask" || arg == "agent" {
+                        arg.to_string()
+                    } else if mode == "agent" {
+                        "ask".to_string()
+                    } else {
+                        "agent".to_string()
+                    };
+                    dock.set_meta(short_model(&model), mode.clone());
+                    println!("{}", theme::ok_msg(&format!("Mode -> {mode}")));
+                }
+                "/verbose" => {
+                    let next = !verbose.load(Ordering::Relaxed);
+                    verbose.store(next, Ordering::Relaxed);
+                    cfg.verbose = Some(next);
+                    let _ = config::save_config(&cfg);
+                    println!(
+                        "{}",
+                        theme::ok_msg(&format!("Output mode -> {}", if next { "verbose" } else { "compact" }))
+                    );
+                }
+                "/yes" => {
+                    auto_yes = !auto_yes;
+                    println!(
+                        "{}",
+                        theme::ok_msg(&format!("Auto-approve tools -> {}", if auto_yes { "ON" } else { "OFF" }))
+                    );
+                }
+                "/list" => match client.list_models().await {
+                    Ok(list) => {
+                        for m in list {
+                            let mark = if m == model { "*" } else { " " };
+                            println!("  {mark} {m}");
+                        }
+                    }
+                    Err(e) => println!("{}", theme::err_msg(&e)),
+                },
+                "/model" => {
+                    if arg.is_empty() {
+                        println!("Current model: {}", theme::paint(GREEN, &model));
+                    } else {
+                        model = arg.to_string();
+                        cfg.default_model = Some(model.clone());
+                        let _ = config::save_config(&cfg);
+                        dock.set_meta(short_model(&model), mode.clone());
+                        println!("{}", theme::ok_msg(&format!("Switched & saved default model -> {model}")));
+                    }
+                }
+                "/ctx" => {
+                    if arg.is_empty() {
+                        match client.get_json("/api/config/ctx").await {
+                            Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    } else {
+                        match parse_ctx_value(arg) {
+                            Ok(parsed) => {
+                                match client
+                                    .post_json("/api/config/ctx", &serde_json::json!({"max_ctx": parsed}))
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        cfg.ctx = Some(arg.to_string());
+                                        let _ = config::save_config(&cfg);
+                                        println!("{}", theme::ok_msg(&format!("Context limit -> {arg}")));
+                                    }
+                                    Err(e) => println!("{}", theme::err_msg(&e)),
+                                }
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
+                }
+                "/pull" => {
+                    if arg.is_empty() {
+                        println!("{}", theme::warn_msg("Usage: /pull <ollama:name|hf:org/repo:file.gguf>"));
+                    } else {
+                        match client.post_json("/api/pull", &serde_json::json!({"name": arg})).await {
+                            Ok(v) => println!("{}", theme::ok_msg(&format!("Pull queued: {v}"))),
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
+                }
+                "/rm" => {
+                    if arg.is_empty() {
+                        println!("{}", theme::warn_msg("Usage: /rm <model>"));
+                    } else {
+                        match client.delete_json("/api/delete", &serde_json::json!({"name": arg})).await {
+                            Ok(_) => println!("{}", theme::ok_msg(&format!("Removed {arg}"))),
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
+                }
+                "/diff" => match ckpt.diff() {
+                    Ok(d) if d.trim().is_empty() => println!("{}", theme::ok_msg("No uncommitted changes.")),
+                    Ok(d) => print!("{}", theme::colorize_diff(&d)),
+                    Err(e) => println!("{}", theme::err_msg(&e)),
+                },
+                "/undo" => match ckpt.undo() {
+                    Ok(msg) => println!("{}", theme::ok_msg(&msg)),
+                    Err(e) => println!("{}", theme::err_msg(&e)),
+                },
+                "/shake" => {
+                    let n = session::shake_messages(&mut messages, 4);
+                    println!("{}", theme::ok_msg(&format!("Shook {n} bulky tool output(s).")));
+                }
+                "/compact" => {
+                    let n = session::compact_messages(&mut messages, 4);
+                    println!("{}", theme::ok_msg(&format!("Compacted {n} earlier message(s).")));
+                }
+                "/sessions" => {
+                    if let Some(ref st) = store
+                        && let Ok(list) = st.list_sessions(12)
+                    {
+                        for s in list {
+                            println!("  {} · {} ({} msgs) · {}", theme::paint(CYAN, &s.id), s.model, s.msg_count, s.cwd);
+                        }
+                    }
+                }
+                "/continue" | "/resume" => {
+                    if let Some(ref st) = store {
+                        let target = if arg.is_empty() {
+                            st.latest_session_id(Some(&workspace))
+                        } else {
+                            Some(arg.to_string())
+                        };
+                        if let Some(tid) = target
+                            && let Ok(loaded) = st.load_messages(&tid)
+                            && !loaded.is_empty()
+                        {
+                            messages = loaded;
+                            session_id = tid.clone();
+                            println!("{}", theme::ok_msg(&format!("Resumed session {tid} ({} msgs)", messages.len())));
+                        } else {
+                            println!("{}", theme::warn_msg("No matching session found."));
+                        }
+                    }
+                }
+                "/history" => {
+                    if arg.is_empty() {
+                        println!("{}", theme::warn_msg("Usage: /history <fts5 query>"));
+                    } else if let Some(ref st) = store {
+                        match st.search_history(&session_id, arg, 8) {
+                            Ok(hits) if hits.is_empty() => println!("{}", theme::warn_msg("No matches.")),
+                            Ok(hits) => {
+                                for h in hits {
+                                    println!("  #{} [{}] {}", h.id, h.role, h.snippet.replace('\n', " "));
+                                }
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
+                }
+                "/turn" => {
+                    if let Ok(id) = arg.parse::<i64>()
+                        && let Some(ref st) = store
+                        && let Ok(Some((role, content))) = st.read_turn(id)
+                    {
+                        println!("[#{id} {role}]\n{content}");
+                    } else {
+                        println!("{}", theme::warn_msg("Usage: /turn <id>"));
+                    }
+                }
+                "/btw" => {
+                    if arg.is_empty() {
+                        println!("{}", theme::warn_msg("Usage: /btw <side question>"));
+                    } else {
+                        let mut side = vec![
+                            serde_json::json!({"role": "system", "content": "Answer concisely in 2-5 lines."}),
+                            serde_json::json!({"role": "user", "content": arg}),
+                        ];
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let mut col = StreamColorizer::new();
+                        let v_now = verbose.load(Ordering::Relaxed);
+                        let _ = client
+                            .stream_chat(&model, &side, None, 0.5, 512, &cancel, |_| {}, |t| {
+                                print!("{}", col.push(t, v_now));
+                                let _ = io::stdout().flush();
+                            })
+                            .await;
+                        print!("{}", col.flush(v_now));
+                        println!();
+                        side.clear();
+                    }
+                }
+                "/parallel" => {
+                    if arg.is_empty() {
+                        println!("{}", theme::warn_msg("Usage: /parallel task1 ; task2 ; task3"));
+                    } else {
+                        let tasks: Vec<String> = arg
+                            .split(';')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        println!("{}", theme::ok_msg(&format!("Dispatching {} parallel subagent(s)...", tasks.len())));
+                        let mut handles = Vec::new();
+                        for (i, task) in tasks.into_iter().enumerate() {
+                            let c = client.clone();
+                            let m = model.clone();
+                            handles.push(tokio::spawn(async move {
+                                let msgs = vec![
+                                    serde_json::json!({"role": "system", "content": "Concise subagent worker. Return only the key result."}),
+                                    serde_json::json!({"role": "user", "content": task.clone()}),
+                                ];
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                let res = c.stream_chat(&m, &msgs, None, 0.4, 512, &cancel, |_| {}, |_| {}).await;
+                                (i + 1, task, res.map(|r| r.content))
+                            }));
+                        }
+                        for h in handles {
+                            if let Ok((idx, task, res)) = h.await {
+                                match res {
+                                    Ok(txt) => println!("\n{} {}\n{}", theme::paint(CYAN, &format!("[subagent #{idx}]")), task, txt.trim()),
+                                    Err(e) => println!("{}", theme::err_msg(&format!("[subagent #{idx}] {e}"))),
+                                }
+                            }
+                        }
+                    }
+                }
+                "/mcp" => {
+                    if arg == "reload" {
+                        mcp = McpManager::load_default();
+                    }
+                    println!(
+                        "MCP servers: {:?} ({} tools)",
+                        mcp.server_names(),
+                        mcp.tool_schemas().len()
+                    );
+                }
+                "/image" => {
+                    if arg.is_empty() {
+                        println!("{}", theme::warn_msg("Usage: /image <path/to/img.png>"));
+                    } else {
+                        match std::fs::read(arg) {
+                            Ok(bytes) => {
+                                let mime = if arg.ends_with(".jpg") || arg.ends_with(".jpeg") {
+                                    "image/jpeg"
+                                } else if arg.ends_with(".bmp") {
+                                    "image/bmp"
+                                } else {
+                                    "image/png"
+                                };
+                                let uri = format!("data:{mime};base64,{}", base64_encode(&bytes));
+                                pending_images.push(uri);
+                                println!("{}", theme::ok_msg(&format!("Attached image {arg} ({} bytes) for next prompt.", bytes.len())));
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e.to_string())),
+                        }
+                    }
+                }
+                "/diag" => match client.get_json("/api/diagnostics").await {
+                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+                    Err(e) => println!("{}", theme::err_msg(&e)),
+                },
+                "/bench" => {
+                    let target = if arg.is_empty() { model.as_str() } else { arg };
+                    match client
+                        .post_json("/api/bench", &serde_json::json!({"model": target}))
+                        .await
+                    {
+                        Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+                        Err(e) => println!("{}", theme::err_msg(&e)),
+                    }
+                }
+                _ => println!("{}", theme::warn_msg(&format!("Unknown command `{cmd}`. Type /help."))),
+            }
+            continue;
+        }
+
+        if let Err(e) = run_agent_turn(
+            &client,
+            &model,
+            &mode,
+            auto_yes,
+            &verbose,
+            &workspace,
+            &store,
+            &session_id,
+            &mut messages,
+            &mut ckpt,
+            &mut mcp,
+            &mut dock,
+            trimmed,
+            &mut pending_images,
+        )
+        .await
+        {
+            println!("{}", theme::err_msg(&e));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_turn(
+    client: &NkClient,
+    model: &str,
+    mode: &str,
+    auto_yes: bool,
+    verbose: &Arc<AtomicBool>,
+    workspace: &std::path::Path,
+    store: &Option<SessionStore>,
+    session_id: &str,
+    messages: &mut Vec<serde_json::Value>,
+    ckpt: &mut TurnCheckpointer,
+    mcp: &mut McpManager,
+    dock: &mut DockTerminal,
+    user_text: &str,
+    pending_images: &mut Vec<String>,
+) -> Result<(), String> {
+    ckpt.snapshot_before_turn();
+
+    let user_msg = if pending_images.is_empty() {
+        serde_json::json!({"role": "user", "content": user_text})
+    } else {
+        let mut parts = vec![serde_json::json!({"type": "text", "text": user_text})];
+        for uri in pending_images.drain(..) {
+            parts.push(serde_json::json!({"type": "image_url", "image_url": {"url": uri}}));
+        }
+        serde_json::json!({"role": "user", "content": parts})
+    };
+    messages.push(user_msg.clone());
+    if let Some(st) = store
+        && !session_id.is_empty()
+    {
+        let _ = st.append_message(session_id, &user_msg);
+    }
+
+    let mut tool_defs = if mode == "agent" {
+        tools::builtin_tool_schemas()
+    } else {
+        Vec::new()
+    };
+    if mode == "agent" {
+        tool_defs.extend_from_slice(mcp.tool_schemas());
+    }
+
+    for _step in 0..16 {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hotkey_guard = dock.spawn_stream_hotkey_guard(Arc::clone(&cancel), Arc::clone(verbose));
+        let mut colorizer = StreamColorizer::new();
+        let mut printed_any = false;
+        let v_flag = Arc::clone(verbose);
+        let is_tty = dock.is_tty();
+
+        let res = client
+            .stream_chat(
+                model,
+                messages,
+                if tool_defs.is_empty() { None } else { Some(&tool_defs) },
+                0.4,
+                2048,
+                &cancel,
+                |st| {
+                    dock.set_status(st);
+                    dock.render_status_line(v_flag.load(Ordering::Relaxed));
+                },
+                |chunk| {
+                    if !printed_any {
+                        DockTerminal::clear_status_line_if_tty(is_tty);
+                        printed_any = true;
+                    }
+                    let rendered = colorizer.push(chunk, v_flag.load(Ordering::Relaxed));
+                    if !rendered.is_empty() {
+                        print!("{rendered}");
+                        let _ = io::stdout().flush();
+                    }
+                },
+            )
+            .await;
+
+        if let Some((stop_flag, handle)) = hotkey_guard {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+        }
+        dock.clear_status_line();
+
+        let tail = colorizer.flush(verbose.load(Ordering::Relaxed));
+        if !tail.is_empty() {
+            print!("{tail}");
+            let _ = io::stdout().flush();
+        }
+        if printed_any {
+            println!();
+        }
+
+        let turn = res?;
+        if let Some(p) = &turn.perf {
+            println!(
+                "{}",
+                theme::perf_footer(p.generated_tokens, p.decode_tok_s, p.prompt_tokens, p.max_seq_len)
+            );
+        }
+        if turn.cancelled {
+            println!("{}", theme::warn_msg("Generation cancelled (Esc)."));
+            break;
+        }
+
+        if turn.tool_calls.is_empty() {
+            let asst = serde_json::json!({"role": "assistant", "content": turn.content});
+            messages.push(asst.clone());
+            if let Some(st) = store
+                && !session_id.is_empty()
+            {
+                let _ = st.append_message(session_id, &asst);
+            }
+            break;
+        }
+
+        // Record assistant message with tool_calls
+        let tc_json: Vec<serde_json::Value> = turn
+            .tool_calls
+            .iter()
+            .map(|tc| {
+                serde_json::json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.arguments}
+                })
+            })
+            .collect();
+        let asst = serde_json::json!({
+            "role": "assistant",
+            "content": turn.content,
+            "tool_calls": tc_json
+        });
+        messages.push(asst.clone());
+        if let Some(st) = store
+            && !session_id.is_empty()
+        {
+            let _ = st.append_message(session_id, &asst);
+        }
+
+        // Execute each requested tool
+        for tc in &turn.tool_calls {
+            let parsed_args: serde_json::Value =
+                serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
+            let is_write = matches!(tc.name.as_str(), "edit_file" | "write_file" | "run_command");
+            if is_write && !auto_yes {
+                println!("{}", theme::tool_header(&tc.name, &tc.arguments));
+                print!("  Approve tool `{}`? [y/N] ", tc.name);
+                let _ = io::stdout().flush();
+                let mut ans = String::new();
+                let _ = io::stdin().read_line(&mut ans);
+                if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    let denied = serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": "User declined tool execution."
+                    });
+                    messages.push(denied);
+                    continue;
+                }
+            }
+
+            let tool_status = match tc.name.as_str() {
+                "run_command" => {
+                    let cmd = parsed_args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let short: String = cmd.chars().take(48).collect();
+                    format!("cmd: {short}")
+                }
+                "read_file" | "edit_file" | "write_file" | "list_dir" => {
+                    let p = parsed_args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                    format!("{}: {p}", tc.name)
+                }
+                "grep_search" => {
+                    let q = parsed_args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    format!("grep: {q}")
+                }
+                other => format!("tool: {other}"),
+            };
+            dock.set_status(&tool_status);
+            dock.render_status_line(verbose.load(Ordering::Relaxed));
+
+            let exec_res = if mcp.has_tool(&tc.name) {
+                mcp.call_tool(&tc.name, &parsed_args)
+                    .map(|out| ("mcp ok".to_string(), out))
+            } else {
+                tools::execute_tool(workspace, &tc.name, &parsed_args)
+            };
+            dock.clear_status_line();
+
+            let (summary, output) = match exec_res {
+                Ok((s, o)) => (s, o),
+                Err(e) => (format!("error: {e}"), format!("ERROR: {e}")),
+            };
+            if verbose.load(Ordering::Relaxed) {
+                println!("{}", theme::tool_header(&tc.name, &summary));
+                let preview: String = output.chars().take(600).collect();
+                println!("{}", theme::paint(GRAY, &preview));
+            } else {
+                println!("{}", theme::tool_compact(&tc.name, &summary));
+            }
+
+            let tool_msg = serde_json::json!({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "name": tc.name,
+                "content": output
+            });
+            messages.push(tool_msg.clone());
+            if let Some(st) = store
+                && !session_id.is_empty()
+            {
+                let _ = st.append_message(session_id, &tool_msg);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_help() {
+    println!(
+        "{}\n\
+         /model [name]      Switch & persist default model\n\
+         /list              List installed models\n\
+         /pull <spec>       Pull Ollama or HF model\n\
+         /rm <name>         Delete model\n\
+         /ctx [auto|32k]    Inspect or set context window\n\
+         /mode [agent|ask]  Toggle workspace tools\n\
+         /diff / /undo      Inspect or revert last turn's git changes\n\
+         /parallel a ; b    Run parallel subagents\n\
+         /mcp [reload]      Show/reload stdio MCP servers (~/.nk/mcp.json)\n\
+         /image <path>      Attach image to next prompt\n\
+         /shake / /compact  Mask old tool outputs / compact conversation\n\
+         /sessions          List recent SQLite sessions\n\
+         /continue / /resume [id]  Resume a session\n\
+         /history <q>       FTS5 search past turns (/turn <id> to read)\n\
+         /btw <question>    Side tangent without polluting context\n\
+         /verbose / /yes    Toggle verbose output / auto-approve\n\
+         /diag / /bench     Server diagnostics / speed benchmark\n\
+         /clear / /exit     Reset context / quit",
+        theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Native Rust CLI Commands:")
+    );
+}

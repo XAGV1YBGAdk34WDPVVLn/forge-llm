@@ -14,3 +14,4 @@ nk-core.workspace = true
 nk-gguf.workspace = true
 nk-tokenizer.workspace = true
 nk-backend.workspace = true
+serde_json.workspace = true

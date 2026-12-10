@@ -70,7 +70,7 @@ from .theme import (
     format_tool_call_header as _format_tool_call_header,
     format_tool_result_preview as _format_tool_result_preview,
 )
-from .terminal import TurnCancelled, TypeaheadQueue, read_multiline_input
+from .terminal import EscCancelMonitor, TurnCancelled, TypeaheadQueue, read_multiline_input
 
 CODE_TOOL_OVERHEAD_TOKENS = estimate_tokens(json.dumps(AGENT_TOOLS, separators=(",", ":"))) + 160
 
@@ -408,6 +408,10 @@ def run_repl(
         tools_exec.verbose = verbose_state[0]
         set_verbose(verbose_state[0])
         statusbar.set_verbose(verbose_state[0])
+        if verbose_state[0]:
+            for lbl, detail, el in statusbar.active_task_details():
+                if detail:
+                    print(f"\n{C_YELLOW}▸ [running {el:.1f}s] {lbl}{C_RESET}\n{C_DIM}  {detail}{C_RESET}")
 
     checkpointer = TurnCheckpointer(workspace)
     mcp_mgr = McpManager()
@@ -946,6 +950,12 @@ def run_repl(
 
                 if not tool_calls:
                     ctx.append("assistant", text)
+                    steers = typeahead.pop_steer_all()
+                    if steers:
+                        joined = "\n".join(steers)
+                        print(f"\n{C_MAGENTA}↳ [steering]{C_RESET} {joined}")
+                        ctx.append("user", f"[Live user guidance while working]: {joined}")
+                        continue
                     break
 
                 ctx.append("assistant", text, tool_calls=tool_calls)
@@ -957,13 +967,53 @@ def run_repl(
                         targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                     except json.JSONDecodeError:
                         targs = {}
+                    targs_d = targs if isinstance(targs, dict) else {}
                     if verbose_state[0]:
-                        print(_format_tool_call_header(tname, targs if isinstance(targs, dict) else {}))
-                    tpath = targs.get("path") if isinstance(targs, dict) else None
+                        print(_format_tool_call_header(tname, targs_d))
+                    tpath = targs_d.get("path")
                     if tname in ("edit_file", "write_file", "create_document") and tpath:
                         seen_reads = {r for r in seen_reads if r[0] != str(tpath)}
-                    if tname == "read_file" and isinstance(targs, dict) and tpath:
-                        rk = (str(tpath), int(targs.get("start_line", 1)), int(targs.get("end_line", 0)))
+
+                    # Build descriptive status bar label + full expandable detail (visible via ^O)
+                    if tname == "run_command":
+                        cmd_full = str(targs_d.get("command", "")).strip()
+                        cmd_short = (cmd_full[:44] + "…") if len(cmd_full) > 45 else cmd_full
+                        task_lbl, task_detail = f"cmd:{cmd_short}", cmd_full
+                    elif tname == "read_file" and tpath:
+                        task_lbl, task_detail = f"read:{tpath}", f"read_file({tpath}, L{targs_d.get('start_line', 1)}-{targs_d.get('end_line', 'end')})"
+                    elif tname in ("edit_file", "write_file") and tpath:
+                        verb = "edit" if tname == "edit_file" else "write"
+                        task_lbl, task_detail = f"{verb}:{tpath}", f"{tname}({tpath})"
+                    elif tname == "grep_search":
+                        pat = str(targs_d.get("pattern") or targs_d.get("query") or "")
+                        task_lbl, task_detail = f"grep:{pat[:28]}", f"grep_search(pattern={pat!r}, path={tpath or '.'})"
+                    elif tname == "list_dir":
+                        task_lbl, task_detail = f"ls:{tpath or '.'}", f"list_dir({tpath or '.'})"
+                    elif mcp_mgr.handles_tool(tname):
+                        task_lbl, task_detail = f"mcp:{tname}", f"{tname}({json.dumps(targs_d)[:200]})"
+                    else:
+                        task_lbl, task_detail = f"tool:{tname}", f"{tname}({json.dumps(targs_d)[:200]})"
+
+                    # Keep Esc/Alt-M/↑/^O hotkeys active during tool runs unless tool needs interactive approval
+                    needs_prompt = (tname == "run_command" and not tools_exec.auto_approve_shell) or (
+                        tname == "web_fetch" and not tools_exec.auto_approve_web
+                    )
+
+                    def _exec_with_monitor(fn_call):
+                        statusbar.start_task("tool", task_lbl, detail=task_detail)
+                        try:
+                            if needs_prompt:
+                                return fn_call()
+                            with EscCancelMonitor(
+                                typeahead=typeahead,
+                                on_toggle_verbose=_toggle_verbose_live,
+                            ):
+                                return fn_call()
+                        finally:
+                            statusbar.finish_task("tool")
+
+                    if tname == "read_file" and tpath:
+                        rk = (str(tpath), int(targs_d.get("start_line", 1)), int(targs_d.get("end_line", 0)))
                         if rk in seen_reads:
                             result = (
                                 f"Note: you already read {tpath} (start_line={rk[1]}) in this turn and the file has not changed. "
@@ -971,28 +1021,23 @@ def run_repl(
                             )
                         else:
                             seen_reads.add(rk)
-                            statusbar.start_task("tool", f"read:{tpath}")
-                            try:
-                                result = tools_exec.execute(tname, targs)
-                            finally:
-                                statusbar.finish_task("tool")
+                            result = _exec_with_monitor(lambda: tools_exec.execute(tname, targs_d))
                     elif mcp_mgr.handles_tool(tname):
-                        statusbar.start_task("tool", f"mcp:{tname}")
-                        try:
-                            result = mcp_mgr.execute(tname, targs if isinstance(targs, dict) else {})
-                        finally:
-                            statusbar.finish_task("tool")
+                        result = _exec_with_monitor(lambda: mcp_mgr.execute(tname, targs_d))
                     else:
-                        statusbar.start_task("tool", f"tool:{tname}")
-                        try:
-                            result = tools_exec.execute(tname, targs)
-                        finally:
-                            statusbar.finish_task("tool")
+                        result = _exec_with_monitor(lambda: tools_exec.execute(tname, targs_d))
                     if verbose_state[0]:
                         print(_format_tool_result_preview(result))
                     else:
-                        print(_format_compact_tool(tname, targs if isinstance(targs, dict) else {}, result))
+                        print(_format_compact_tool(tname, targs_d, result))
                     ctx.append("tool", result, tool_name=tname, tool_path=str(tpath) if tpath else None)
+
+                # Inject any Alt-M live steering messages right after the tool step so the model works them in!
+                steers = typeahead.pop_steer_all()
+                if steers:
+                    joined = "\n".join(steers)
+                    print(f"\n{C_MAGENTA}↳ [steering]{C_RESET} {joined}")
+                    ctx.append("user", f"[Live user guidance while working]: {joined}")
         except TurnCancelled:
             typeahead.clear_all()
         except KeyboardInterrupt:

@@ -913,6 +913,8 @@ pub struct SamplerConfig {
     pub cancel: Option<Arc<AtomicBool>>,
     /// Constrain token sampling with an incremental RFC 8259 JSON grammar (`response_format: json_object/json_schema`).
     pub json_mode: bool,
+    /// Optional structured grammar constraint (`Json`, `JsonSchema`, or `Gbnf`). Takes precedence over `json_mode`.
+    pub grammar: Option<grammar::GrammarConstraint>,
 }
 
 impl Default for SamplerConfig {
@@ -927,6 +929,7 @@ impl Default for SamplerConfig {
             stop: Vec::new(),
             cancel: None,
             json_mode: false,
+            grammar: None,
         }
     }
 }
@@ -1336,6 +1339,68 @@ impl TransformerModel {
         arena: &mut ScratchArena,
         logits_out: &mut [f32],
     ) -> Result<()> {
+        self.forward_hidden_at(None, token_id, kv_pos, rope_pos, record_importance, kv, arena, Some(logits_out))
+    }
+
+    /// Execute one forward step from an external dense embedding vector (e.g. CLIP/SigLIP visual token).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_embedding_at(
+        &self,
+        embed: &[f32],
+        kv_pos: usize,
+        rope_pos: usize,
+        record_importance: bool,
+        kv: &mut KvCache,
+        arena: &mut ScratchArena,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<()> {
+        if embed.len() != self.config.dim {
+            return Err(NkError::Bounds(format!(
+                "visual embedding dim {} != model dim {}",
+                embed.len(),
+                self.config.dim
+            )));
+        }
+        self.forward_hidden_at(Some(embed), 0, kv_pos, rope_pos, record_importance, kv, arena, logits_out)
+    }
+
+    /// Inject a flat `[n_visual_tokens, dim]` visual embedding sequence into the KV cache starting at `start_pos`.
+    /// Returns the next available KV/RoPE position.
+    pub fn inject_image_embeddings(
+        &self,
+        visual_embeds: &[f32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        arena: &mut ScratchArena,
+    ) -> Result<usize> {
+        let dim = self.config.dim;
+        if dim == 0 || !visual_embeds.len().is_multiple_of(dim) {
+            return Err(NkError::InvalidFormat(format!(
+                "visual_embeds length {} is not a multiple of model dim {}",
+                visual_embeds.len(),
+                dim
+            )));
+        }
+        let n_toks = visual_embeds.len() / dim;
+        for i in 0..n_toks {
+            let emb = &visual_embeds[i * dim..(i + 1) * dim];
+            self.forward_embedding_at(emb, start_pos + i, start_pos + i, false, kv, arena, None)?;
+        }
+        Ok(start_pos + n_toks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_hidden_at(
+        &self,
+        input_embed: Option<&[f32]>,
+        token_id: u32,
+        kv_pos: usize,
+        rope_pos: usize,
+        record_importance: bool,
+        kv: &mut KvCache,
+        arena: &mut ScratchArena,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<()> {
         if kv_pos >= kv.max_seq {
             return Err(NkError::Bounds(format!(
                 "position {kv_pos} exceeds max_seq {}",
@@ -1366,12 +1431,16 @@ impl TransformerModel {
         let ssm_ba = arena.alloc_f32(cfg.ssm_time_step_rank * 2);
         let ssm_out_buf = arena.alloc_f32(cfg.ssm_inner_size);
 
-        let embd = self.gguf.tensor_from_handle(&self.embd_handle);
-        self.backend.embed_lookup(&embd, token_id as usize, x)?;
-        if cfg.arch == ModelArch::Gemma {
-            let scale = (cfg.dim as f32).sqrt();
-            for val in x.iter_mut() {
-                *val *= scale;
+        if let Some(ext) = input_embed {
+            x.copy_from_slice(ext);
+        } else {
+            let embd = self.gguf.tensor_from_handle(&self.embd_handle);
+            self.backend.embed_lookup(&embd, token_id as usize, x)?;
+            if cfg.arch == ModelArch::Gemma {
+                let scale = (cfg.dim as f32).sqrt();
+                for val in x.iter_mut() {
+                    *val *= scale;
+                }
             }
         }
 
@@ -1610,9 +1679,11 @@ impl TransformerModel {
             }
         }
 
-        self.backend.rmsnorm(x, &self.output_norm, cfg.rms_eps, xb);
-        let out_weight = self.gguf.tensor_from_handle(&self.out_handle);
-        self.backend.matvec(&out_weight, xb, logits_out)?;
+        if let Some(out) = logits_out {
+            self.backend.rmsnorm(x, &self.output_norm, cfg.rms_eps, xb);
+            let out_weight = self.gguf.tensor_from_handle(&self.out_handle);
+            self.backend.matvec(&out_weight, xb, out)?;
+        }
         Ok(())
     }
 
@@ -2173,8 +2244,10 @@ impl TransformerModel {
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Relaxed))
         };
-        let mut json_grammar = if sampler_cfg.json_mode {
-            Some(grammar::JsonGrammarState::new())
+        let mut json_grammar = if let Some(ref c) = sampler_cfg.grammar {
+            grammar::GrammarState::try_from_constraint(c).ok()
+        } else if sampler_cfg.json_mode {
+            Some(grammar::GrammarState::Json(grammar::JsonGrammarState::new()))
         } else {
             None
         };
@@ -2409,12 +2482,15 @@ impl TransformerModel {
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Relaxed))
         };
-        let mut json_grammar = if sampler_cfg.json_mode {
-            Some(grammar::JsonGrammarState::new())
+        let mut json_grammar = if let Some(ref c) = sampler_cfg.grammar {
+            grammar::GrammarState::try_from_constraint(c).ok()
+        } else if sampler_cfg.json_mode {
+            Some(grammar::GrammarState::Json(grammar::JsonGrammarState::new()))
         } else {
             None
         };
-        let use_gpu_greedy = !sampler_cfg.json_mode
+        let has_grammar = sampler_cfg.json_mode || sampler_cfg.grammar.is_some();
+        let use_gpu_greedy = !has_grammar
             && sampler_cfg.temperature <= 1e-5
             && (sampler_cfg.repeat_penalty - 1.0).abs() <= 1e-4;
         let mut greedy_next_id = 0u32;

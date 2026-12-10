@@ -1,5 +1,6 @@
 //! Unified NulKast-LLM CLI binary (`nk`).
 
+mod agent;
 mod chat;
 
 use std::io::Write;
@@ -25,8 +26,11 @@ struct Cli {
     #[arg(long, env = "NULKAST_BACKEND", default_value = "auto")]
     backend: String,
 
+    #[command(flatten)]
+    agent: agent::AgentArgs,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 fn select_backend(requested: &str) -> Arc<dyn ComputeBackend> {
@@ -143,10 +147,18 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        if let Err(e) = agent::run_agent(cli.agent).await {
+            eprintln!("nk error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    };
+
     let hub = ModelHub::open(&cli.data_dir).expect("failed to open model hub");
     let backend: Arc<dyn ComputeBackend> = select_backend(&cli.backend);
 
-    match cli.command {
+    match command {
         Commands::Pull { model } => {
             println!("Pulling {model} ...");
             let t0 = std::time::Instant::now();

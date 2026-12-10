@@ -1,6 +1,8 @@
 //! Axum async server on :8205 implementing OpenAI /v1/* (with SSE streaming & tool_calls),
 //! Ollama /api/*, concurrent Pull Jobs, Discovery Catalog, and local zero-CDN Web UI.
 
+pub mod scheduler;
+
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -56,6 +58,7 @@ pub struct LoadedModel {
     pub name: String,
     pub model: Arc<TransformerModel>,
     pub cache: Arc<Mutex<ModelSessionCache>>,
+    pub vision: Option<Arc<nk_model::vision::VisionProjector>>,
 }
 
 #[derive(Debug)]
@@ -71,6 +74,8 @@ pub struct AppState {
     pub last_perf: Mutex<Option<LastPerf>>,
     /// Runtime context window override (`None` = auto-recommended per model & VRAM).
     pub max_ctx_override: Mutex<Option<usize>>,
+    /// Fair FIFO request scheduler with cooperative cancellation & live telemetry.
+    pub scheduler: Arc<scheduler::RequestScheduler>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -185,6 +190,8 @@ struct OpenAiChatReq {
     stop: Option<StopSeq>,
     #[serde(default)]
     response_format: Option<serde_json::Value>,
+    #[serde(default)]
+    grammar: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,11 +318,15 @@ fn get_or_load_model(
             .map_err(|e| e.to_string())?,
     );
     let cache = Arc::new(Mutex::new(ModelSessionCache::new(&model)));
+    let vision = nk_model::vision::VisionProjector::discover_for_model(&path)
+        .and_then(|vp| nk_model::vision::VisionProjector::load_path(&vp).ok())
+        .map(Arc::new);
     let mut guard = state.loaded.lock().map_err(|e| e.to_string())?;
     *guard = Some(LoadedModel {
         name: model_name.to_owned(),
         model: Arc::clone(&model),
         cache: Arc::clone(&cache),
+        vision,
     });
     Ok((model, cache))
 }
@@ -524,6 +535,7 @@ async fn diagnostics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "loaded_model": loaded_info,
             "ctx_mode": if state.max_ctx_override.lock().ok().and_then(|g| *g).is_some() { "manual" } else { "auto" },
             "max_ctx_override": state.max_ctx_override.lock().ok().and_then(|g| *g),
+            "scheduler": state.scheduler.snapshot(),
             "last_perf": last_perf
         })),
     )
@@ -925,11 +937,32 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
     let req_min_p = req.min_p;
     let seed = req.seed.unwrap_or(42);
     let stop = req.stop.map(StopSeq::into_vec).unwrap_or_default();
-    let json_mode = req
-        .response_format
-        .as_ref()
-        .and_then(|rf| rf.get("type").and_then(|t| t.as_str()))
-        .is_some_and(|t| matches!(t, "json_object" | "json_schema"));
+    let grammar_constraint: Option<nk_model::grammar::GrammarConstraint> = if let Some(ref g) = req.grammar {
+        if g.trim().is_empty() {
+            None
+        } else {
+            Some(nk_model::grammar::GrammarConstraint::Gbnf(g.clone()))
+        }
+    } else if let Some(ref rf) = req.response_format {
+        match rf.get("type").and_then(|t| t.as_str()) {
+            Some("json_schema") => {
+                if let Some(schema) = rf
+                    .get("json_schema")
+                    .and_then(|js| js.get("schema"))
+                    .or_else(|| rf.get("schema"))
+                {
+                    Some(nk_model::grammar::GrammarConstraint::JsonSchema(schema.clone()))
+                } else {
+                    Some(nk_model::grammar::GrammarConstraint::Json)
+                }
+            }
+            Some("json_object") => Some(nk_model::grammar::GrammarConstraint::Json),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let json_mode = grammar_constraint.is_some();
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let tools_owned = req.tools.clone();
     let allowed_tools = tool_names_from_defs(req.tools.as_deref());
@@ -996,6 +1029,7 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
                 stop,
                 cancel: Some(Arc::clone(&cancel)),
                 json_mode,
+                grammar: grammar_constraint.clone(),
                 ..Default::default()
             };
             let prefilled_think = prompt.ends_with("<think>");
@@ -1012,26 +1046,32 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             let cancel_pf = Arc::clone(&cancel);
             let cancel_tok = Arc::clone(&cancel);
             let model_name_pf = model_name.clone();
-            let cache_lock = match cache_arc.try_lock() {
-                Ok(guard) => Ok(guard),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    let q_evt = serde_json::json!({
-                        "id": "chatcmpl-nk",
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": null
-                        }],
-                        "nk_status": {"phase": "queued", "model": model_name}
-                    });
-                    let _ = tx.blocking_send(Ok(Event::default().data(q_evt.to_string())));
-                    cache_arc.lock()
+            if state_clone.scheduler.is_busy() {
+                let q_evt = serde_json::json!({
+                    "id": "chatcmpl-nk",
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": null
+                    }],
+                    "nk_status": {"phase": "queued", "model": model_name}
+                });
+                if tx.blocking_send(Ok(Event::default().data(q_evt.to_string()))).is_err() {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
                 }
-                Err(std::sync::TryLockError::Poisoned(p)) => Err(p),
+            }
+            let Some(_ticket) = state_clone.scheduler.acquire(&cancel) else {
+                return;
             };
+            if tx.is_closed() {
+                cancel.store(true, Ordering::Relaxed);
+                return;
+            }
+            let cache_lock = cache_arc.lock();
             let gen_res = match cache_lock {
                 Ok(mut cache) => model.generate_with_cache(
                     &prompt,
@@ -1299,9 +1339,14 @@ async fn openai_chat(State(state): State<Arc<AppState>>, Json(req): Json<OpenAiC
             seed,
             stop,
             json_mode,
+            grammar: grammar_constraint,
             ..Default::default()
         };
         let prefilled_think = prompt.ends_with("<think>");
+        let cancel_sync = AtomicBool::new(false);
+        let Some(_ticket) = state_clone.scheduler.acquire(&cancel_sync) else {
+            return Err("request cancelled while queued".into());
+        };
         let mut cache = cache_arc.lock().map_err(|e| e.to_string())?;
         let stats = model
             .generate_with_cache(&prompt, checkpoint.as_deref(), max_tokens, cfg, &mut cache, |_, _, _| {}, |_| {})
@@ -1564,13 +1609,16 @@ async fn set_ctx_config(
 }
 
 async fn get_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let sched = state.scheduler.snapshot();
     let guard = state.loaded.lock().unwrap();
     if let Some(ref lm) = *guard {
+        let has_vision = lm.vision.is_some();
         if let Ok(c) = lm.cache.try_lock() {
             return Json(serde_json::json!({
                 "loaded": true,
                 "busy": false,
                 "model": lm.name,
+                "has_vision": has_vision,
                 "cache_hits": c.cache_hits,
                 "prefix_pool_hits": c.prefix_pool_hits,
                 "prefix_slots": c.prefix_slot_count(),
@@ -1579,19 +1627,23 @@ async fn get_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoRespons
                 "kv_tokens_evicted": c.kv_tokens_evicted,
                 "cached_tokens": c.cached_tokens.len(),
                 "max_seq_len": lm.model.config.max_seq_len,
+                "scheduler": sched,
             }));
         }
         return Json(serde_json::json!({
             "loaded": true,
             "busy": true,
             "model": lm.name,
+            "has_vision": has_vision,
             "max_seq_len": lm.model.config.max_seq_len,
+            "scheduler": sched,
         }));
     }
     Json(serde_json::json!({
         "loaded": false,
         "busy": false,
         "model": serde_json::Value::Null,
+        "has_vision": false,
         "cache_hits": 0,
         "prefix_pool_hits": 0,
         "prefix_slots": 0,
@@ -1600,6 +1652,7 @@ async fn get_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoRespons
         "kv_tokens_evicted": 0,
         "cached_tokens": 0,
         "max_seq_len": 0,
+        "scheduler": sched,
     }))
 }
 
@@ -1624,6 +1677,7 @@ pub async fn serve(
         next_job_id: AtomicU64::new(1),
         last_perf: Mutex::new(None),
         max_ctx_override: Mutex::new(initial_ctx_override),
+        scheduler: scheduler::RequestScheduler::new(1),
     });
 
     let app = Router::new()

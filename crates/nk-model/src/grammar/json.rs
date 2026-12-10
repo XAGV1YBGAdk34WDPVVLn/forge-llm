@@ -1,7 +1,4 @@
 //! Zero-dependency incremental RFC 8259 JSON grammar state machine for constrained sampling.
-//!
-//! Used by `SamplerConfig::json_mode` and OpenAI `response_format: {"type": "json_object" | "json_schema"}`
-//! to guarantee 100% syntactically valid JSON outputs even on small 135M–3B local models.
 
 use nk_tokenizer::Tokenizer;
 
@@ -49,7 +46,6 @@ impl JsonGrammarState {
         }
     }
 
-    /// True when a complete root JSON value has been produced.
     #[inline]
     pub fn is_complete(&self) -> bool {
         self.lex == LexState::Done && self.stack.is_empty()
@@ -79,9 +75,7 @@ impl JsonGrammarState {
         }
     }
 
-    /// Attempt to advance the JSON state by one byte. Returns `false` if illegal.
     pub fn step_byte(&mut self, b: u8) -> bool {
-        // Handle active multi-byte lexical tokens first.
         match self.lex.clone() {
             LexState::InString { escape, unicode_rem } => {
                 if unicode_rem > 0 {
@@ -114,7 +108,7 @@ impl JsonGrammarState {
                     return true;
                 }
                 if b < 0x20 {
-                    return false; // Unescaped control chars are invalid in JSON strings.
+                    return false;
                 }
                 return true;
             }
@@ -148,7 +142,6 @@ impl JsonGrammarState {
                 if need_digit {
                     return false;
                 }
-                // Number terminated by delimiter/whitespace; finish value and re-process byte!
                 self.finish_value();
             }
             LexState::Done => {
@@ -157,7 +150,6 @@ impl JsonGrammarState {
             LexState::Ready => {}
         }
 
-        // Now in `LexState::Ready` (or just transitioned out of a number).
         if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
             return true;
         }
@@ -277,7 +269,6 @@ impl JsonGrammarState {
         }
     }
 
-    /// Test whether a token's UTF-8 text can legally advance this state without mutating `self`.
     pub fn can_advance(&self, text: &str) -> bool {
         let mut probe = self.clone();
         for b in text.bytes() {
@@ -288,7 +279,6 @@ impl JsonGrammarState {
         true
     }
 
-    /// Advance this state by `text` (returns `false` if any byte is illegal).
     pub fn feed_str(&mut self, text: &str) -> bool {
         for b in text.bytes() {
             if !self.step_byte(b) {
@@ -298,35 +288,8 @@ impl JsonGrammarState {
         true
     }
 
-    /// Mask all disallowed tokens to `-inf` in `logits` (keeping at least 1 legal token if any exist).
     pub fn mask_logits(&self, tokenizer: &Tokenizer, logits: &mut [f32]) {
-        let mut allowed_any = false;
-        let complete = self.is_complete();
-        // Keep a snapshot only if we ever need to avoid masking every token on tiny synthetic vocabs.
-        for (id, logit) in logits.iter_mut().enumerate() {
-            let tid = id as u32;
-            if tokenizer.is_stop_token(tid) {
-                if complete {
-                    allowed_any = true;
-                } else {
-                    *logit = f32::NEG_INFINITY;
-                }
-                continue;
-            }
-            if complete {
-                *logit = f32::NEG_INFINITY;
-                continue;
-            }
-            let piece = tokenizer.decode_token(tid);
-            if !piece.is_empty() && self.can_advance(&piece) {
-                allowed_any = true;
-            } else {
-                *logit = f32::NEG_INFINITY;
-            }
-        }
-        if !allowed_any && let Some(slot) = logits.get_mut(tokenizer.eos_id as usize) {
-            *slot = 0.0;
-        }
+        super::GrammarState::Json(self.clone()).mask_logits(tokenizer, logits);
     }
 }
 

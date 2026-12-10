@@ -1,0 +1,256 @@
+//! Async HTTP + SSE streaming client for the local NulKast-LLM server (`:8205`).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone)]
+pub struct ToolCallDelta {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StreamPerf {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub decode_tok_s: f64,
+    pub max_seq_len: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamTurnResult {
+    pub content: String,
+    pub tool_calls: Vec<ToolCallDelta>,
+    pub perf: Option<StreamPerf>,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NkClient {
+    base_url: String,
+    http: reqwest::Client,
+}
+
+impl NkClient {
+    pub fn new(base_url: String) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            http,
+        }
+    }
+
+    pub async fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self.http.get(&url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {} on {path}", resp.status()));
+        }
+        resp.json().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("HTTP {st} on {path}: {txt}"));
+        }
+        resp.json().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn delete_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .http
+            .delete(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {} on {path}", resp.status()));
+        }
+        resp.json().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<String>, String> {
+        let val = self.get_json("/v1/models").await?;
+        let mut names = Vec::new();
+        if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+            for m in arr {
+                if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+                    names.push(id.to_string());
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Stream an OpenAI `/v1/chat/completions` turn with SSE status, reasoning, content, and tool_calls.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_chat<FStatus, FText>(
+        &self,
+        model: &str,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        temperature: f32,
+        max_tokens: usize,
+        cancel: &Arc<AtomicBool>,
+        mut on_status: FStatus,
+        mut on_text: FText,
+    ) -> Result<StreamTurnResult, String>
+    where
+        FStatus: FnMut(&str),
+        FText: FnMut(&str),
+    {
+        let mut payload = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": true
+        });
+        if let Some(t) = tools
+            && !t.is_empty()
+        {
+            payload["tools"] = serde_json::Value::Array(t.to_vec());
+        }
+
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let mut resp = self
+            .http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("failed to connect to {}: {e}", self.base_url))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("server error {st}: {txt}"));
+        }
+
+        let mut buf = String::new();
+        let mut content = String::new();
+        let mut tc_map: Vec<ToolCallDelta> = Vec::new();
+        let mut perf: Option<StreamPerf> = None;
+        let mut cancelled = false;
+
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let Ok(evt) = serde_json::from_str::<serde_json::Value>(data) else {
+                    continue;
+                };
+                if let Some(st) = evt.get("nk_status") {
+                    let phase = st.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+                    match phase {
+                        "loading" => on_status("Loading model into GPU..."),
+                        "queued" => on_status("Queued behind active request..."),
+                        "prefill" => {
+                            let done = st.get("done").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let total = st.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let msg = format!("Prefill {done}/{total} tok");
+                            on_status(&msg);
+                        }
+                        "tool_call" => on_status("Forming tool call..."),
+                        _ => {}
+                    }
+                }
+                if let Some(p) = evt.get("nk_perf") {
+                    perf = Some(StreamPerf {
+                        prompt_tokens: p.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                        generated_tokens: p.get("generated_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                        decode_tok_s: p.get("decode_tok_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        max_seq_len: p.get("max_seq_len").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    });
+                }
+                if let Some(delta) = evt
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("delta"))
+                {
+                    if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str())
+                        && !rc.is_empty()
+                    {
+                        on_text(rc);
+                    }
+                    if let Some(c) = delta.get("content").and_then(|v| v.as_str())
+                        && !c.is_empty()
+                    {
+                        content.push_str(c);
+                        on_text(c);
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                        for tc in tcs {
+                            let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            while tc_map.len() <= idx {
+                                tc_map.push(ToolCallDelta {
+                                    id: format!("call_{}", tc_map.len()),
+                                    name: String::new(),
+                                    arguments: String::new(),
+                                });
+                            }
+                            if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                                && !id.is_empty()
+                            {
+                                tc_map[idx].id = id.to_string();
+                            }
+                            if let Some(f) = tc.get("function") {
+                                if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
+                                    tc_map[idx].name.push_str(n);
+                                }
+                                if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
+                                    tc_map[idx].arguments.push_str(a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(StreamTurnResult {
+            content,
+            tool_calls: tc_map.into_iter().filter(|t| !t.name.is_empty()).collect(),
+            perf,
+            cancelled,
+        })
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+pub struct HealthResp {
+    pub status: String,
+    pub backend: String,
+}

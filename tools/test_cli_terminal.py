@@ -273,6 +273,36 @@ class TestCliTerminal(unittest.TestCase):
         self.assertIn("edit_file", theme.format_compact_tool("edit_file", {"path": "a.py"}, "OK"))
         self.assertIn("Error: boom", theme.format_compact_tool("run_command", {"command": "false"}, "Error: boom"))
 
+    def test_typeahead_recall_steer_and_rich_statusbar(self) -> None:
+        from nk_cli.statusbar import StatusBar
+        from nk_cli.terminal import TypeaheadQueue
+
+        ta = TypeaheadQueue()
+        for ch in "first queued msg\n":
+            ta.feed_char(ch)
+        self.assertEqual(ta.queued_count(), 1)
+        # Recall last queued prompt back into editable draft
+        recalled = ta.recall_last_queued()
+        self.assertEqual(recalled, "first queued msg")
+        self.assertEqual(ta.queued_count(), 0)
+        self.assertEqual(ta.peek_draft(), "first queued msg")
+        # Edit draft and submit as live Alt-M steering
+        ta.feed_char("!")
+        steered = ta.submit_steer()
+        self.assertEqual(steered, "first queued msg!")
+        self.assertEqual(ta.steer_count(), 1)
+        self.assertEqual(ta.pop_steer_all(), ["first queued msg!"])
+
+        # Rich status bar command preview + expandable detail
+        sb = StatusBar(enabled=False, typeahead=ta)
+        sb.start_task("tool", "cmd:cargo test -p nk-model", detail="cargo test -p nk-model --nocapture")
+        line = sb.format_line(120)
+        self.assertIn("cmd:cargo test -p nk-model", line)
+        details = sb.active_task_details()
+        self.assertEqual(len(details), 1)
+        self.assertIn("--nocapture", details[0][1])
+        sb.finish_task("tool")
+
 
 if __name__ == "__main__":
     unittest.main()

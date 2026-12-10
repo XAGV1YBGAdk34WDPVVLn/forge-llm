@@ -40,6 +40,7 @@ class _ActiveTask:
     task_id: str
     label: str
     started_at: float
+    detail: str = ""
 
 
 class StatusBar:
@@ -271,10 +272,20 @@ class StatusBar:
             self._verbose = bool(verbose)
         self.refresh()
 
-    def start_task(self, task_id: str, label: str) -> None:
+    def start_task(self, task_id: str, label: str, detail: str = "") -> None:
         with self._lock:
-            self._tasks[task_id] = _ActiveTask(task_id=task_id, label=label, started_at=time.monotonic())
+            self._tasks[task_id] = _ActiveTask(
+                task_id=task_id, label=label, started_at=time.monotonic(), detail=detail
+            )
         self.refresh()
+
+    def active_task_details(self) -> list[tuple[str, str, float]]:
+        now = time.monotonic()
+        with self._lock:
+            return [
+                (t.label, t.detail, max(0.0, now - t.started_at))
+                for t in self._tasks.values()
+            ]
 
     def update_task(self, task_id: str, label: str) -> None:
         with self._lock:
@@ -299,11 +310,21 @@ class StatusBar:
         draft = ta.peek_draft() if ta is not None else ""
         if draft:
             prefix = " › "
-            avail = max(8, cols - 1 - len(prefix) - 1)
+            hint = " [Alt-M steer · Enter queue]"
+            avail = max(8, cols - 1 - len(prefix) - len(hint) - 1)
             shown = draft if len(draft) <= avail else ("…" + draft[-(avail - 1):])
-            return f"{prefix}{shown}▌"
+            return f"{prefix}{shown}▌{hint}"
         if has_tasks:
-            return _fit_plain(" › Type next message & press Enter to queue… (Esc to stop)", max(10, cols - 1))
+            q_cnt = ta.queued_count() if ta is not None else 0
+            if q_cnt:
+                return _fit_plain(
+                    " › ↑ recall queued to edit · Alt-M steer live · ^O expand · Esc stop",
+                    max(10, cols - 1),
+                )
+            return _fit_plain(
+                " › Type to queue (Enter) · Alt-M steer live · ^O expand · Esc stop",
+                max(10, cols - 1),
+            )
         return " › "
 
     def format_line(self, max_cols: int | None = None) -> str:
@@ -319,7 +340,9 @@ class StatusBar:
 
         now = time.monotonic()
         q_cnt = ta.queued_count() if ta is not None else 0
+        s_cnt = ta.steer_count() if ta is not None else 0
         q_tag = f" │ queued:{q_cnt}" if q_cnt else ""
+        s_tag = f" │ steer:{s_cnt}" if s_cnt else ""
         v_tag = "verbose" if self._verbose else "compact"
         if tasks:
             segs = []
@@ -328,9 +351,9 @@ class StatusBar:
                 el_s = f" {elapsed:.1f}s" if elapsed >= 0.5 else ""
                 segs.append(f"{t.label}{el_s}")
             extra = f" (+{len(tasks) - 3})" if len(tasks) > 3 else ""
-            raw = f" {spin} " + " │ ".join(segs) + extra + f" │ {v_tag} (^O)" + q_tag
+            raw = f" {spin} " + " │ ".join(segs) + extra + f" │ {v_tag} (^O)" + s_tag + q_tag
         else:
-            raw = f" ● ready │ {mode} · {model} · ctx:{ctx_pct:.0f}% · {v_tag}{q_tag} │ ^O verbose · Esc stops"
+            raw = f" ● ready │ {mode} · {model} · ctx:{ctx_pct:.0f}% · {v_tag}{s_tag}{q_tag} │ ^O verbose · Esc stops"
         return _fit_plain(raw, max(10, cols - 1))
 
     def refresh(self) -> None:
@@ -347,13 +370,18 @@ class StatusBar:
             bot_r = self.bottom_border_row
             st_r = self.status_row
             q_cnt = self._typeahead.queued_count() if self._typeahead is not None else 0
+            s_cnt = self._typeahead.steer_count() if self._typeahead is not None else 0
             has_draft = bool(self._typeahead.peek_draft()) if self._typeahead is not None else False
 
         # Top border and bottom border framing the input area (color-coded by dock state)
-        border_color = C_YELLOW if q_cnt else (C_CYAN if reading else C_DIM)
+        border_color = C_MAGENTA if s_cnt else (C_YELLOW if q_cnt else (C_CYAN if reading else C_DIM))
         rule = f"{border_color}{'─' * max(1, cols - 1)}{C_RESET}"
-        if q_cnt:
-            label = f" queued ({q_cnt}) "
+        if s_cnt:
+            label = f" steering ({s_cnt}) — will inject after step "
+            rem = max(0, cols - 1 - len(label) - 2)
+            top_border = f"{C_MAGENTA}──{C_BOLD}{label}{C_RESET}{C_MAGENTA}{'─' * rem}{C_RESET}"
+        elif q_cnt:
+            label = f" queued ({q_cnt}) · ↑ recall · Alt-M steer "
             rem = max(0, cols - 1 - len(label) - 2)
             top_border = f"{C_YELLOW}──{C_BOLD}{label}{C_RESET}{C_YELLOW}{'─' * rem}{C_RESET}"
         else:
@@ -364,7 +392,7 @@ class StatusBar:
         if has_tasks:
             if "subagent" in low or "sub:" in low:
                 color = C_MAGENTA
-            elif "tool:" in low or "read:" in low or "mcp:" in low:
+            elif any(k in low for k in ("tool:", "read:", "mcp:", "cmd:", "edit:", "write:", "grep:", "ls:")):
                 color = C_YELLOW
             else:
                 color = C_CYAN

@@ -35,6 +35,7 @@ class TypeaheadQueue:
         self._lock = threading.Lock()
         self._draft: list[str] = []
         self._queued: deque[str] = deque()
+        self._steer: deque[str] = deque()
         self._on_change = on_change
 
     def _notify(self) -> None:
@@ -79,9 +80,49 @@ class TypeaheadQueue:
         with self._lock:
             return len(self._queued)
 
+    def steer_count(self) -> int:
+        with self._lock:
+            return len(self._steer)
+
     def pop_queued(self) -> str | None:
         with self._lock:
             return self._queued.popleft() if self._queued else None
+
+    def recall_last_queued(self) -> str | None:
+        """Pop the most recently queued prompt back into the editable draft buffer."""
+        recalled: str | None = None
+        with self._lock:
+            if not self._draft and self._queued:
+                recalled = self._queued.pop()
+                self._draft = list(recalled)
+        if recalled is not None:
+            self._notify()
+        return recalled
+
+    def submit_steer(self) -> str | None:
+        """Send current draft (or oldest queued item) as a mid-turn steering message (Alt-M)."""
+        msg: str | None = None
+        with self._lock:
+            draft = "".join(self._draft).strip()
+            if draft:
+                self._draft.clear()
+                self._steer.append(draft)
+                msg = draft
+            elif self._queued:
+                msg = self._queued.popleft()
+                self._steer.append(msg)
+        if msg is not None:
+            self._notify()
+        return msg
+
+    def pop_steer_all(self) -> list[str]:
+        items: list[str] = []
+        with self._lock:
+            while self._steer:
+                items.append(self._steer.popleft())
+        if items:
+            self._notify()
+        return items
 
     def take_draft(self) -> str:
         with self._lock:
@@ -97,11 +138,14 @@ class TypeaheadQueue:
         with self._lock:
             self._draft.clear()
             self._queued.clear()
+            self._steer.clear()
 
     def status_suffix(self) -> str:
         """Compact status badge appended to live working indicators."""
         with self._lock:
             parts: list[str] = []
+            if self._steer:
+                parts.append(f"steer:{len(self._steer)}")
             if self._queued:
                 parts.append(f"queued:{len(self._queued)}")
             if self._draft:
@@ -211,10 +255,18 @@ class EscCancelMonitor:
                 except Exception:
                     more = []
                 if more:
+                    seq = b""
                     try:
-                        os.read(fd, 16)
+                        seq = os.read(fd, 16)
                     except OSError:
                         pass
+                    if self._typeahead is not None:
+                        # Alt-M (\x1bm / \x1bM): inject mid-turn steering command without aborting tool
+                        if seq in (b"m", b"M"):
+                            self._typeahead.submit_steer()
+                        # Up arrow (\x1b[A) or Alt-Up (\x1b[1;3A): recall last queued prompt to edit
+                        elif seq in (b"[A", b"OA", b"[1;3A"):
+                            self._typeahead.recall_last_queued()
                     continue
                 self.cancelled.set()
                 if self._on_cancel is not None:

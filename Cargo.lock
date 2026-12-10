@@ -905,6 +905,10 @@ dependencies = [
  "nk-safetensors",
  "nk-server",
  "nk-tokenizer",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -947,6 +951,7 @@ dependencies = [
  "nk-core",
  "nk-gguf",
  "nk-tokenizer",
+ "serde_json",
 ]
 
 [[package]]

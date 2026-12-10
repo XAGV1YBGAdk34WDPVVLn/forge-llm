@@ -1,0 +1,372 @@
+//! Pure-Rust expandable bottom-dock terminal & live status bar (zero external crates).
+//!
+//! Uses POSIX `isatty`/`tcgetattr`/`tcsetattr`/`ioctl(TIOCGWINSZ)` when attached to a TTY,
+//! and degrades cleanly to standard stdin line reading when piped or redirected.
+
+use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use super::theme::{self, CYAN, DIM, GRAY, GREEN, YELLOW};
+
+#[cfg(unix)]
+mod tty_ffi {
+    use std::mem::MaybeUninit;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Termios {
+        pub c_iflag: u32,
+        pub c_oflag: u32,
+        pub c_cflag: u32,
+        pub c_lflag: u32,
+        pub c_line: u8,
+        pub c_cc: [u8; 32],
+        pub c_ispeed: u32,
+        pub c_ospeed: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Winsize {
+        pub ws_row: u16,
+        pub ws_col: u16,
+        pub ws_xpixel: u16,
+        pub ws_ypixel: u16,
+    }
+
+    const TCSANOW: i32 = 0;
+    const TIOCGWINSZ: u64 = 0x5413;
+    const ICANON: u32 = 0x0002;
+    const ECHO: u32 = 0x0008;
+    const IXON: u32 = 0x0400;
+    const VMIN: usize = 6;
+    const VTIME: usize = 5;
+
+    unsafe extern "C" {
+        fn isatty(fd: i32) -> i32;
+        fn tcgetattr(fd: i32, termios: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, optional_actions: i32, termios: *const Termios) -> i32;
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+        fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    }
+
+    pub fn is_tty() -> bool {
+        // SAFETY: `isatty` is a standard POSIX syscall taking an integer fd (0 = stdin, 1 = stdout).
+        unsafe { isatty(0) == 1 && isatty(1) == 1 }
+    }
+
+    pub fn terminal_size() -> (usize, usize) {
+        let mut ws = MaybeUninit::<Winsize>::zeroed();
+        // SAFETY: `ioctl(1, TIOCGWINSZ, &mut ws)` writes a valid `Winsize` struct on Linux/x86_64.
+        let rc = unsafe { ioctl(1, TIOCGWINSZ, ws.as_mut_ptr()) };
+        if rc == 0 {
+            // SAFETY: `ioctl` returned 0, so `ws` is initialized.
+            let w = unsafe { ws.assume_init() };
+            if w.ws_col > 10 && w.ws_row > 5 {
+                return (w.ws_col as usize, w.ws_row as usize);
+            }
+        }
+        (100, 30)
+    }
+
+    pub struct RawModeGuard {
+        orig: Termios,
+    }
+
+    impl RawModeGuard {
+        pub fn enter() -> Option<Self> {
+            let mut orig = MaybeUninit::<Termios>::zeroed();
+            // SAFETY: `tcgetattr` populates `orig` for stdin fd 0.
+            if unsafe { tcgetattr(0, orig.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: `tcgetattr` succeeded, so `orig` is initialized.
+            let orig = unsafe { orig.assume_init() };
+            let mut raw = orig;
+            raw.c_lflag &= !(ICANON | ECHO);
+            raw.c_iflag &= !IXON;
+            raw.c_cc[VMIN] = 0;
+            raw.c_cc[VTIME] = 1; // 100ms poll timeout so cancel/Ctrl-O stay responsive
+            // SAFETY: `tcsetattr` applies the valid modified `Termios` struct to stdin fd 0.
+            if unsafe { tcsetattr(0, TCSANOW, &raw) } != 0 {
+                return None;
+            }
+            Some(Self { orig })
+        }
+    }
+
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the original `Termios` saved in `enter()` on stdin fd 0.
+            unsafe {
+                tcsetattr(0, TCSANOW, &self.orig);
+            }
+        }
+    }
+
+    pub fn read_byte_timeout() -> Option<u8> {
+        let mut b = 0u8;
+        // SAFETY: `read(0, &mut b, 1)` reads at most 1 byte into a valid 1-byte stack buffer.
+        let n = unsafe { read(0, (&mut b as *mut u8).cast::<std::ffi::c_void>(), 1) };
+        if n == 1 { Some(b) } else { None }
+    }
+}
+
+/// Soft-wrap `text` into visual lines of at most `width` chars (preserving explicit `\n`).
+#[allow(dead_code)]
+pub fn soft_wrap(text: &str, width: usize) -> Vec<String> {
+    let w = width.max(4);
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut count = 0usize;
+        for ch in para.chars() {
+            if count >= w {
+                lines.push(std::mem::take(&mut cur));
+                count = 0;
+            }
+            cur.push(ch);
+            count += 1;
+        }
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+#[derive(Debug)]
+pub struct DockTerminal {
+    is_tty: bool,
+    history: Vec<String>,
+    status_text: String,
+    model_short: String,
+    mode: String,
+}
+
+impl DockTerminal {
+    pub fn new(model_short: String, mode: String) -> Self {
+        #[cfg(unix)]
+        let is_tty = tty_ffi::is_tty();
+        #[cfg(not(unix))]
+        let is_tty = false;
+        Self {
+            is_tty,
+            history: Vec::new(),
+            status_text: "Ready".into(),
+            model_short,
+            mode,
+        }
+    }
+
+    pub fn set_meta(&mut self, model_short: String, mode: String) {
+        self.model_short = model_short;
+        self.mode = mode;
+    }
+
+    pub fn set_status(&mut self, status: &str) {
+        self.status_text = status.to_string();
+    }
+
+    pub fn render_status_line(&self, verbose: bool) {
+        if !self.is_tty {
+            return;
+        }
+        let v_tag = if verbose { "verbose" } else { "compact" };
+        let bar = format!(
+            "  {} · {} · {} · {}  {}",
+            theme::paint(CYAN, &self.model_short),
+            theme::paint(GREEN, &self.mode),
+            theme::paint(YELLOW, v_tag),
+            theme::paint(GRAY, &self.status_text),
+            theme::paint(&format!("{DIM}{GRAY}"), "(Ctrl-O verbose · Esc cancel)")
+        );
+        let mut out = io::stdout();
+        let _ = write!(out, "\r\x1b[2K{bar}\r");
+        let _ = out.flush();
+    }
+
+    pub fn is_tty(&self) -> bool {
+        self.is_tty
+    }
+
+    pub fn clear_status_line(&self) {
+        Self::clear_status_line_if_tty(self.is_tty);
+    }
+
+    pub fn clear_status_line_if_tty(is_tty: bool) {
+        if !is_tty {
+            return;
+        }
+        let mut out = io::stdout();
+        let _ = write!(out, "\r\x1b[2K");
+        let _ = out.flush();
+    }
+
+    /// Read a user prompt with an expandable bordered input box on TTY (or plain stdin when piped).
+    pub fn read_prompt(&mut self, verbose: &Arc<AtomicBool>) -> io::Result<Option<String>> {
+        if !self.is_tty {
+            let mut line = String::new();
+            let n = io::stdin().lock().read_line(&mut line)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()));
+        }
+
+        #[cfg(unix)]
+        {
+            let (cols, _) = tty_ffi::terminal_size();
+            let rule = "─".repeat(cols.saturating_sub(2).min(100));
+            let v_tag = if verbose.load(Ordering::Relaxed) { "verbose" } else { "compact" };
+            let mut out = io::stdout();
+            writeln!(out, "\n{}", theme::paint(&format!("{DIM}{GRAY}"), &rule))?;
+            write!(
+                out,
+                "{} ",
+                theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, v_tag))
+            )?;
+            out.flush()?;
+
+            let Some(_guard) = tty_ffi::RawModeGuard::enter() else {
+                let mut line = String::new();
+                let n = io::stdin().lock().read_line(&mut line)?;
+                return Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) });
+            };
+
+            let mut buf = String::new();
+            let mut hist_idx = self.history.len();
+            loop {
+                let Some(b) = tty_ffi::read_byte_timeout() else {
+                    continue;
+                };
+                match b {
+                    b'\r' | b'\n' => {
+                        writeln!(out)?;
+                        writeln!(out, "{}", theme::paint(&format!("{DIM}{GRAY}"), &rule))?;
+                        out.flush()?;
+                        if !buf.trim().is_empty() {
+                            self.history.push(buf.clone());
+                        }
+                        return Ok(Some(buf));
+                    }
+                    0x03 | 0x04 => {
+                        // Ctrl-C / Ctrl-D
+                        writeln!(out)?;
+                        out.flush()?;
+                        return Ok(None);
+                    }
+                    0x0F => {
+                        // Ctrl-O toggles verbose output mode live
+                        let next = !verbose.load(Ordering::Relaxed);
+                        verbose.store(next, Ordering::Relaxed);
+                        let tag = if next { "verbose" } else { "compact" };
+                        write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, tag)), buf)?;
+                        out.flush()?;
+                    }
+                    0x7f | 0x08 => {
+                        if buf.pop().is_some() {
+                            write!(out, "\x08 \x08")?;
+                            out.flush()?;
+                        }
+                    }
+                    0x1b => {
+                        // ANSI escape sequence (Up/Down arrow history)
+                        if let Some(b'[') = tty_ffi::read_byte_timeout()
+                            && let Some(code) = tty_ffi::read_byte_timeout()
+                        {
+                            if code == b'A' && hist_idx > 0 {
+                                hist_idx -= 1;
+                                buf = self.history[hist_idx].clone();
+                                write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, v_tag)), buf)?;
+                                out.flush()?;
+                            } else if code == b'B' {
+                                if hist_idx + 1 < self.history.len() {
+                                    hist_idx += 1;
+                                    buf = self.history[hist_idx].clone();
+                                } else {
+                                    hist_idx = self.history.len();
+                                    buf.clear();
+                                }
+                                write!(out, "\r\x1b[2K{} {}", theme::paint(CYAN, &format!("nk [{}|{}|{}] ›", self.model_short, self.mode, v_tag)), buf)?;
+                                out.flush()?;
+                            }
+                        }
+                    }
+                    c if c >= 0x20 => {
+                        buf.push(c as char);
+                        write!(out, "{}", c as char)?;
+                        out.flush()?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut line = String::new();
+            let n = io::stdin().lock().read_line(&mut line)?;
+            Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) })
+        }
+    }
+
+    /// Spawn a background key listener during streaming for `Esc` (cancel) and `Ctrl-O` (verbose toggle).
+    /// Returns a stop flag that must be set to `true` when streaming ends.
+    pub fn spawn_stream_hotkey_guard(
+        &self,
+        cancel: Arc<AtomicBool>,
+        verbose: Arc<AtomicBool>,
+    ) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
+        if !self.is_tty {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let Some(_guard) = tty_ffi::RawModeGuard::enter() else {
+                    return;
+                };
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if let Some(b) = tty_ffi::read_byte_timeout() {
+                        match b {
+                            0x1b | 0x03 => {
+                                cancel.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            0x0F => {
+                                let next = !verbose.load(Ordering::Relaxed);
+                                verbose.store(next, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            Some((stop, handle))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (cancel, verbose);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_wrap_breaks_long_lines_cleanly() {
+        let wrapped = soft_wrap("abcdefghij\nkl", 4);
+        assert_eq!(wrapped, vec!["abcd", "efgh", "ij", "kl"]);
+    }
+}
