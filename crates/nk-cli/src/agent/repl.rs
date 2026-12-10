@@ -628,14 +628,19 @@ async fn run_agent_turn(
             Arc::clone(&active_detail),
         );
         let mut colorizer = StreamColorizer::new();
-        let mut printed_any = false;
+        let printed_any = std::cell::Cell::new(false);
+        let ended_with_newline = std::cell::Cell::new(true);
+        let status_on_line = std::cell::Cell::new(false);
         let v_flag = Arc::clone(verbose);
         let is_tty = dock.is_tty();
         let ta_ref = typeahead.clone();
 
         // Immediately show live status the instant the user hits Enter (before first SSE chunk arrives).
         dock.set_status(&format!("Sending to {}...", short_model(model)));
-        dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref);
+        dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, true);
+        if is_tty {
+            status_on_line.set(true);
+        }
 
         let max_toks = config::effort_max_tokens(effort);
         let res = client
@@ -648,22 +653,43 @@ async fn run_agent_turn(
                 Some(effort),
                 &cancel,
                 |st| {
+                    // Never clobber an unfinished line of assistant text when a status phase begins!
+                    if printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
+                        println!();
+                        ended_with_newline.set(true);
+                    }
+                    let is_phase_change = st.starts_with("Loading")
+                        || st.starts_with("Queued")
+                        || st.starts_with("Sending")
+                        || st.ends_with("(1 tok)");
                     dock.set_status(st);
-                    dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref);
+                    dock.render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, is_phase_change);
+                    if is_tty {
+                        status_on_line.set(true);
+                    }
                 },
                 |chunk| {
                     let v_now = v_flag.load(Ordering::Relaxed);
                     let rendered = colorizer.push(chunk, v_now);
                     if !rendered.is_empty() {
-                        if !printed_any {
+                        if status_on_line.get() {
                             DockTerminal::clear_status_line_if_tty(is_tty);
-                            printed_any = true;
+                            status_on_line.set(false);
+                        }
+                        if !printed_any.get() {
+                            print!("{} ", theme::paint(GREEN, "nk ›"));
+                            printed_any.set(true);
                         }
                         print!("{rendered}");
                         let _ = io::stdout().flush();
+                        ended_with_newline.set(rendered.ends_with('\n'));
                     } else if !v_now && colorizer.is_in_think() && is_tty && colorizer.think_chunks() % 4 == 1 {
+                        if printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
+                            println!();
+                            ended_with_newline.set(true);
+                        }
                         let msg = format!(
-                            "  {} · {} · thinking ({} tok)...  (Ctrl-O show · Esc stop)",
+                            "  {} · {} · thinking ({} tok)...  (^O show · Esc stop)",
                             theme::paint(CYAN, &short_model(model)),
                             theme::paint(YELLOW, "compact"),
                             colorizer.think_chunks()
@@ -671,6 +697,7 @@ async fn run_agent_turn(
                         let mut out = io::stdout();
                         let _ = write!(out, "\r\x1b[2K{msg}\r");
                         let _ = out.flush();
+                        status_on_line.set(true);
                     }
                 },
             )
@@ -680,14 +707,24 @@ async fn run_agent_turn(
             stop_flag.store(true, Ordering::Relaxed);
             let _ = handle.join();
         }
-        dock.clear_status_line();
+        // CRITICAL: Only erase the current line if a status bar is actually sitting on it!
+        // Never run `\r\x1b[2K` on top of streamed assistant text!
+        if status_on_line.get() {
+            dock.clear_status_line();
+            status_on_line.set(false);
+        }
 
         let tail = colorizer.flush(verbose.load(Ordering::Relaxed));
         if !tail.is_empty() {
+            if !printed_any.get() {
+                print!("{} ", theme::paint(GREEN, "nk ›"));
+                printed_any.set(true);
+            }
             print!("{tail}");
             let _ = io::stdout().flush();
+            ended_with_newline.set(tail.ends_with('\n'));
         }
-        if printed_any {
+        if printed_any.get() && !ended_with_newline.get() {
             println!();
         }
 
@@ -804,7 +841,7 @@ async fn run_agent_turn(
                 *d = full_detail;
             }
             dock.set_status(&tool_status);
-            dock.render_status_line(verbose.load(Ordering::Relaxed), typeahead);
+            dock.render_status_line(verbose.load(Ordering::Relaxed), typeahead, true);
 
             let tool_cancel = Arc::new(AtomicBool::new(false));
             let tool_guard = dock.spawn_stream_hotkey_guard(

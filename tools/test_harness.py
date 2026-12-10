@@ -90,9 +90,81 @@ def test_layer4_native_rust_cli() -> str:
     return f"native Rust binary verified ({nk_bin})"
 
 
+class _VT100Screen:
+    """Minimal VT100 2D screen emulator verifying what is ACTUALLY visible after ANSI escapes (\r, \x1b[2K, \n)."""
+
+    def __init__(self, cols: int = 100) -> None:
+        self.cols = cols
+        self.lines: list[list[str]] = [[]]
+        self.row = 0
+        self.col = 0
+        self.saw_loading = False
+
+    def feed(self, text: str) -> None:
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "\x1b":
+                # CSI sequence `\x1b[...<final>`
+                if i + 1 < n and text[i + 1] == "[":
+                    j = i + 2
+                    while j < n and not ("@" <= text[j] <= "~"):
+                        j += 1
+                    if j < n:
+                        cmd = text[j]
+                        params = text[i + 2 : j]
+                        if cmd == "K":
+                            if params in ("2", ""):
+                                if params == "2":
+                                    self.lines[self.row] = []
+                                else:
+                                    self.lines[self.row] = self.lines[self.row][: self.col]
+                        i = j + 1
+                        continue
+                i += 1
+                continue
+            if ch == "\r":
+                cur_line = "".join(self.lines[self.row])
+                if "Loading model into GPU" in cur_line:
+                    self.saw_loading = True
+                self.col = 0
+                i += 1
+                continue
+            if ch == "\n":
+                cur_line = "".join(self.lines[self.row])
+                if "Loading model into GPU" in cur_line:
+                    self.saw_loading = True
+                self.row += 1
+                if self.row >= len(self.lines):
+                    self.lines.append([])
+                self.col = 0
+                i += 1
+                continue
+            if ch == "\x08":
+                self.col = max(0, self.col - 1)
+                i += 1
+                continue
+            buf = self.lines[self.row]
+            while len(buf) <= self.col:
+                buf.append(" ")
+            buf[self.col] = ch
+            self.col += 1
+            i += 1
+
+    def visible_text(self) -> str:
+        return "\n".join("".join(ln).rstrip() for ln in self.lines)
+
+
 def test_layer5_real_pty_interactive_rust_cli() -> str:
-    """Spawn the compiled native Rust `nk` binary inside a real POSIX PTY and drive interactive commands."""
+    """Spawn the compiled native Rust `nk` binary inside a real POSIX PTY and verify VT100 visible screen."""
     nk_bin = shutil.which("nk") or str(Path.home() / ".local/bin/nk")
+    # Unload resident model first so we genuinely test the cold-load `Loading model into GPU...` indicator!
+    try:
+        _http_json("/api/unload", body={}, timeout=5.0)
+    except Exception:
+        pass
+
     master_fd, slave_fd = pty.openpty()
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
     pid = os.fork()
@@ -127,7 +199,6 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
 
     try:
         drain(0.6)
-        # Exercise slash commands + raw Ctrl-O toggle + Ctrl-U clear + live prompt + /exit
         os.write(master_fd, b"/help\r")
         drain(0.25)
         os.write(master_fd, b"/list\r")
@@ -142,8 +213,8 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
         drain(0.25)
         os.write(master_fd, b"/effort medium\r")
         drain(0.25)
-        os.write(master_fd, b"Reply with the single word PONG\r")
-        drain(3.0)
+        os.write(master_fd, b"Say hello in one short sentence.\r")
+        drain(4.0)
         os.write(master_fd, b"/exit\r")
         drain(0.5)
 
@@ -162,13 +233,21 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
     finally:
         os.close(master_fd)
 
-    text = captured.decode("utf-8", errors="replace")
-    assert exit_code == 0, f"nk exited with {exit_code}; output tail: {text[-400:]}"
-    assert "NulKast-LLM Native Rust CLI" in text, f"missing banner in PTY output: {text[:300]}"
-    assert "NulKast-LLM Native Rust CLI Commands:" in text, "missing /help output"
-    assert "[1]" in text, "missing 1-based /list output"
-    assert "tok/s" in text, f"missing live perf footer in PTY output: {text[-400:]}"
-    return "real PTY interactive session (/help, /list, Ctrl-O, Ctrl-U, /mode, live stream, /exit) PASS"
+    raw_text = captured.decode("utf-8", errors="replace")
+    vt = _VT100Screen(cols=100)
+    vt.feed(raw_text)
+    visible = vt.visible_text()
+
+    assert exit_code == 0, f"nk exited with {exit_code}; visible tail:\n{visible[-500:]}"
+    assert "NulKast-LLM Native Rust CLI" in visible, f"missing banner on visible screen:\n{visible[:400]}"
+    assert "NulKast-LLM Native Rust CLI Commands:" in visible, "missing /help output on visible screen"
+    assert "[1]" in visible, "missing 1-based /list output on visible screen"
+    assert vt.saw_loading, f"cold-load 'Loading model into GPU' status was NEVER shown on screen! raw={raw_text[-600:]!r}"
+    # CRITICAL REGRESSION CHECK: assistant response MUST remain visible on the VT100 screen (never erased by \r\x1b[2K!)
+    nk_lines = [ln for ln in visible.splitlines() if ln.startswith("nk › ") and len(ln.strip()) > 6]
+    assert nk_lines, f"Assistant response DISAPPEARED from visible VT100 screen!\nVisible screen:\n{visible[-800:]}"
+    assert "tok/s" in visible, f"missing live perf footer on visible screen:\n{visible[-400:]}"
+    return f"VT100 screen verified (saw_loading=True, visible_reply={nk_lines[-1][:55]!r})"
 
 
 def main() -> int:

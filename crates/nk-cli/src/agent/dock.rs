@@ -212,13 +212,14 @@ impl DockTerminal {
         }
     }
 
-    /// Render the live status/task bar, throttled to <=10 Hz with dirty-frame dedup.
-    pub fn render_status_line(&mut self, verbose: bool, typeahead: &TypeaheadQueue) {
+    /// Render the live status/task bar. When `force == false`, throttles to <=10 Hz with dirty-frame dedup.
+    /// Phase transitions (`Loading`, `Queued`, `Sending`, tool start) MUST pass `force = true` so they are never dropped.
+    pub fn render_status_line(&mut self, verbose: bool, typeahead: &TypeaheadQueue, force: bool) {
         if !self.is_tty {
             return;
         }
         let now = Instant::now();
-        if now.duration_since(self.last_render) < Duration::from_millis(100) {
+        if !force && now.duration_since(self.last_render) < Duration::from_millis(100) {
             return;
         }
         #[cfg(unix)]
