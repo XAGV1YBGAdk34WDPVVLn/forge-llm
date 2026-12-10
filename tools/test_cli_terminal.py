@@ -373,6 +373,38 @@ class TestCliTerminal(unittest.TestCase):
         self.assertEqual(tf.feed("ink>hidden reasoning</think>Ready."), "Ready.")
         self.assertEqual(tf.flush(), "")
 
+    def test_statusbar_throttling_and_context_connection_reuse(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from nk_cli.statusbar import StatusBar
+        from nk_context import ContextManager
+
+        # 1. Unchanged label update_task must be a 0-refresh no-op, and rapid changes throttled
+        sb = StatusBar(enabled=False)
+        refreshes = [0]
+        sb.refresh = lambda: refreshes.__setitem__(0, refreshes[0] + 1)  # type: ignore[method-assign]
+        sb.start_task("llm", "streaming qwen4")
+        refreshes[0] = 0
+        for _ in range(500):
+            sb.update_task("llm", "streaming qwen4")
+        self.assertEqual(refreshes[0], 0, "unchanged label must not trigger redraws")
+        for i in range(100):
+            sb.update_task("llm", f"thinking ({i} tok)")
+        self.assertLessEqual(refreshes[0], 2, "rapid updates must be throttled")
+
+        # 2. ContextManager reuses a single SQLite connection & never gets pinned at 100%
+        with tempfile.TemporaryDirectory() as td:
+            ctx = ContextManager(Path(td), db_path=Path(td) / "s.db", context_window=2048)
+            c1 = ctx._conn()
+            for i in range(25):
+                ctx.append("user", f"turn {i}")
+            c2 = ctx._conn()
+            self.assertIs(c1, c2, "ContextManager must reuse single persistent SQLite connection")
+            ctx.last_prompt_tokens = 2048
+            res = ctx.enforce_budget("sys", tool_overhead=100)
+            self.assertLess(res["tokens_after"], 1500, "enforce_budget must clear stale 100% last_prompt_tokens")
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

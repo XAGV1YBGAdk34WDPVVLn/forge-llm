@@ -1051,6 +1051,7 @@ def run_repl(
         statusbar.stop()
 
     ctx.delete_if_empty(ctx.session_id)
+    ctx.close()
     try:
         readline.write_history_file(HISTORY_FILE)
     except Exception:

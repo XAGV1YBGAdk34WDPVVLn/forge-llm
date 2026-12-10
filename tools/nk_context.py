@@ -179,7 +179,7 @@ class ContextManager:
         self.reserve_tokens = (
             int(reserve_tokens)
             if reserve_tokens is not None
-            else min(2048, max(768, self.context_window // 8))
+            else min(3072, max(1024, self.context_window // 6))
         )
         self.keep_recent_msgs = keep_recent_msgs
         self.session_id: str = ""
@@ -196,6 +196,7 @@ class ContextManager:
         self.working_set: dict[str, dict] = {}
         self.dedup_saved_tokens: int = 0
         self._fts_enabled: bool = False
+        self._db: sqlite3.Connection | None = None
         self._init_db()
         self.new_session()
 
@@ -203,13 +204,24 @@ class ContextManager:
         """Dynamically align client compaction budget with the live NulKast-LLM server `max_seq`."""
         if max_seq >= 512:
             self.context_window = int(max_seq)
-            self.reserve_tokens = min(2048, max(768, self.context_window // 8))
+            self.reserve_tokens = min(3072, max(1024, self.context_window // 6))
 
     def _conn(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+        if self._db is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            self._db = conn
+        return self._db
+
+    def close(self) -> None:
+        if self._db is not None:
+            try:
+                self._db.close()
+            except Exception:
+                pass
+            self._db = None
 
     def _init_db(self) -> None:
         with self._conn() as conn:
@@ -838,7 +850,7 @@ class ContextManager:
         issues multiple large parallel tool calls in a single turn.
         """
         threshold = max(256, self.context_window - self.reserve_tokens)
-        target = max(256, int(threshold * 0.85))
+        target = max(256, int(threshold * 0.75))
         before = self.current_tokens(base_system, tool_overhead)
         if before < threshold:
             return {"action": "none", "tokens_before": before, "tokens_after": before}
@@ -847,9 +859,9 @@ class ContextManager:
         compacted = False
         trimmed = 0
 
-        # If shaking alone still leaves context near the ceiling (e.g. dozens of elided stubs),
-        # compact older turns right away so we don't sawtooth-thrash and bust KV cache every step.
-        compact_trigger = int(threshold * 0.72) if shook > 0 else threshold
+        # Compact aggressively down to ~55-60% of threshold so we get a long runway of 100% KV
+        # prefix cache hits instead of sawtooth-thrashing & busting the KV cache every 1-2 tool calls!
+        compact_trigger = int(threshold * 0.60) if shook > 0 else int(threshold * 0.80)
         if self.current_tokens(base_system, tool_overhead) >= compact_trigger and len(self.active_messages) > self.keep_recent_msgs:
             # Only compact older slice if it holds meaningful tokens (avoid net-positive handoff bloat)
             older_tok = estimate_messages_tokens(self.active_messages[:-self.keep_recent_msgs])
@@ -859,6 +871,14 @@ class ContextManager:
 
         if self.current_tokens(base_system, tool_overhead) >= threshold:
             trimmed, _ = self.trim_oversized_recent(base_system, target_tokens=target, tool_overhead=tool_overhead)
+
+        # Prevent stale `last_prompt_tokens` from pinning `usage_pct()` at 100% if estimated
+        # tokens are already well below threshold after shake/compact/trim.
+        est_after = estimate_messages_tokens(self.build_request_messages(base_system)) + max(0, int(tool_overhead))
+        if (shook > 0 or compacted or trimmed > 0) or (
+            self.last_prompt_tokens is not None and est_after < int(threshold * 0.70)
+        ):
+            self.last_prompt_tokens = None
 
         after = self.current_tokens(base_system, tool_overhead)
         action = "trim" if trimmed else ("compact" if compacted else ("shake" if shook else "none"))

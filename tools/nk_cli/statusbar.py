@@ -67,6 +67,8 @@ class StatusBar:
         self._cols: int = 80
         self._input_rows: int = 1
         self._tick: int = 0
+        self._last_refresh_ts: float = 0.0
+        self._last_frame: str = ""
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._prev_winch = None
@@ -172,6 +174,7 @@ class StatusBar:
 
     def _apply_scroll_region(self) -> None:
         with self._lock:
+            self._last_frame = ""
             try:
                 # Give dock_rows of breathing room, set DECSTBM to rows 1..(H-dock_rows),
                 # and explicitly park the transcript cursor INSIDE row H-dock_rows (never outside!).
@@ -193,6 +196,7 @@ class StatusBar:
             old_transcript_bottom = self.transcript_bottom_row
             old_div = self.divider_row
             self._input_rows = target
+            self._last_frame = ""
             new_transcript_bottom = self.transcript_bottom_row
             new_div = self.divider_row
             bot_r = self.bottom_border_row
@@ -222,6 +226,8 @@ class StatusBar:
         if not self._active:
             return
         self._reading_input = True
+        with self._lock:
+            self._last_frame = ""
         self.refresh()
         with self._lock:
             try:
@@ -239,6 +245,7 @@ class StatusBar:
             return
         self._reading_input = False
         with self._lock:
+            self._last_frame = ""
             try:
                 parts = [
                     f"\x1b[{r};1H\x1b[2K" for r in range(self.divider_row, self.bottom_border_row)
@@ -288,13 +295,23 @@ class StatusBar:
             ]
 
     def update_task(self, task_id: str, label: str) -> None:
+        now = time.monotonic()
+        should_refresh = False
         with self._lock:
             t = self._tasks.get(task_id)
             if t is not None:
+                if t.label == label:
+                    return
                 t.label = label
             else:
-                self._tasks[task_id] = _ActiveTask(task_id=task_id, label=label, started_at=time.monotonic())
-        self.refresh()
+                self._tasks[task_id] = _ActiveTask(task_id=task_id, label=label, started_at=now)
+            # Throttle rapid per-token updates (e.g. thinking/prefill counters) to <=10 Hz;
+            # `_loop()` also ticks at ~7 Hz so the UI stays crisp without flooding ConPTY/stdout.
+            if (now - self._last_refresh_ts) >= 0.10:
+                self._last_refresh_ts = now
+                should_refresh = True
+        if should_refresh:
+            self.refresh()
 
     def finish_task(self, task_id: str) -> None:
         with self._lock:
@@ -408,18 +425,23 @@ class StatusBar:
             inp_color = C_GREEN if has_draft else C_DIM
             inp_seq = f"\x1b[{inp_r};1H\x1b[2K{inp_color}{input_plain}{C_RESET}"
 
+        frame = (
+            f"\x1b7"
+            f"\x1b[{div_r};1H\x1b[2K{top_border}"
+            f"{inp_seq}"
+            f"\x1b[{bot_r};1H\x1b[2K{rule}"
+            f"\x1b[{st_r};1H\x1b[2K{status_bar}"
+            f"\x1b8"
+        )
         with self._lock:
             if not self._active:
                 return
+            if frame == self._last_frame:
+                return
+            self._last_frame = frame
+            self._last_refresh_ts = time.monotonic()
             try:
-                sys.stdout.write(
-                    f"\x1b7"
-                    f"\x1b[{div_r};1H\x1b[2K{top_border}"
-                    f"{inp_seq}"
-                    f"\x1b[{bot_r};1H\x1b[2K{rule}"
-                    f"\x1b[{st_r};1H\x1b[2K{status_bar}"
-                    f"\x1b8"
-                )
+                sys.stdout.write(frame)
                 sys.stdout.flush()
             except Exception:
                 pass
