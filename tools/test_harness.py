@@ -1093,6 +1093,7 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
         con.close()
         def script_resume_id(mf, wait_for, drain_ms, buf):
             assert wait_for(f"Resumed session {real_sid}".encode()), f"-r {real_sid} missing resume banner: {buf.decode('utf-8','replace')[:400]}"
+            assert wait_for(b"ready"), f"-r {real_sid} never reached raw-mode ready dock before Ctrl-D"
             os.write(mf, b"\x04")  # Ctrl-D clean exit on empty prompt!
         rc_r, _ = run_pty(["-m", "mock:alpha-7b", "--mode", "ask", "-r", real_sid], script_resume_id)
         assert rc_r == 0, f"-r + Ctrl-D exit failed rc={rc_r}"
