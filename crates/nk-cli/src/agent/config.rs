@@ -26,7 +26,7 @@ pub struct AgentConfig {
     pub verbose: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_ctx_compat")]
     pub ctx: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "effort")]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub max_steps: Option<usize>,

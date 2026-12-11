@@ -374,6 +374,7 @@ struct DockState {
     status_text: String,
     model_short: String,
     mode: String,
+    effort: String,
     ctx_pct: f32,
     phase_started: Instant,
     spinner_idx: usize,
@@ -507,8 +508,8 @@ impl DockState {
             }
         } else {
             format!(
-                " ● ready │ {} · {} · ctx:{:.0}% · {v_tag}{s_tag}{q_tag} │ ^O verbose · Esc stops",
-                self.mode, self.model_short, self.ctx_pct
+                " ● ready │ {} · {} · eff:{} · ctx:{:.0}% · {v_tag}{s_tag}{q_tag} │ ^O verbose · Esc stops",
+                self.mode, self.model_short, self.effort, self.ctx_pct
             )
         };
         fit_plain(&raw, max_c)
@@ -641,7 +642,7 @@ impl std::fmt::Debug for DockTerminal {
 }
 
 impl DockTerminal {
-    pub fn new(model_short: String, mode: String) -> Self {
+    pub fn new(model_short: String, mode: String, effort: String) -> Self {
         #[cfg(unix)]
         let (is_tty, (cols, rows)) = if tty_ffi::is_tty() {
             (true, tty_ffi::terminal_size())
@@ -664,6 +665,7 @@ impl DockTerminal {
                 status_text: "Ready".into(),
                 model_short,
                 mode,
+                effort,
                 ctx_pct: 0.0,
                 phase_started: now,
                 spinner_idx: 0,
@@ -829,6 +831,13 @@ impl DockTerminal {
         if let Ok(mut st) = self.state.lock() {
             st.model_short = model_short;
             st.mode = mode;
+        }
+        self.refresh_force();
+    }
+
+    pub fn set_effort(&mut self, effort: String) {
+        if let Ok(mut st) = self.state.lock() {
+            st.effort = effort;
         }
         self.refresh_force();
     }
@@ -1493,6 +1502,7 @@ mod tests {
             status_text: "Loading model into GPU...".into(),
             model_short: "Qwen4-35B-A3B".into(),
             mode: "agent".into(),
+            effort: "xhigh".into(),
             ctx_pct: 12.0,
             phase_started: Instant::now(),
             spinner_idx: 0,

@@ -164,7 +164,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let mut ckpt = TurnCheckpointer::new(workspace.clone());
     let mut mcp = McpManager::load_default();
     let mut pending_images: Vec<String> = Vec::new();
-    let mut dock = DockTerminal::new(short_model(&model), mode.clone());
+    let mut dock = DockTerminal::new(short_model(&model), mode.clone(), effort.clone());
     let typeahead = TypeaheadQueue::new();
     let active_cmd = ActiveCommandHandle::new();
 
@@ -346,6 +346,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                 effort = norm;
                                 cfg.reasoning_effort = Some(effort.clone());
                                 let _ = config::save_config(&cfg);
+                                dock.set_effort(effort.clone());
                                 println!(
                                     "{}",
                                     theme::ok_msg(&format!(

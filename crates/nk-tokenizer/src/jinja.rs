@@ -249,7 +249,7 @@ fn resolve_jinja_thinking(req_effort: Option<&str>) -> (bool, Option<String>) {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "none" | "0" => return (false, Some("off".to_owned())),
             "low" | "l" => return (true, Some("low".to_owned())),
-            "medium" | "med" | "m" => return (true, None),
+            "medium" | "med" | "m" => return (true, Some("low".to_owned())),
             "high" | "h" => return (true, Some("high".to_owned())),
             "xhigh" | "xh" | "max" | "extra" => return (true, Some("xhigh".to_owned())),
             _ => {}
@@ -636,7 +636,7 @@ mod tests {
         assert!(p_low.ends_with("<think>"));
 
         let p_med = tok.try_render_jinja_with_effort(&turns, None, Some("medium")).expect("medium");
-        assert!(p_med.contains("Reasoning effort is set to high."));
+        assert!(p_med.contains("Reasoning effort is set to low."));
 
         let p_xhigh = tok.try_render_jinja_with_effort(&turns, None, Some("xhigh")).expect("xhigh");
         assert!(p_xhigh.contains("Reasoning effort is set to xhigh."));
