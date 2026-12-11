@@ -29,6 +29,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER_URL = os.environ.get("NULKAST_URL", "http://127.0.0.1:8205")
+NK_BIN_OVERRIDE: str | None = os.environ.get("NULKAST_BIN")
+
+
+def _resolve_nk_bin() -> str:
+    if NK_BIN_OVERRIDE:
+        return NK_BIN_OVERRIDE
+    found = shutil.which("nk")
+    if found:
+        return found
+    return str(Path.home() / ".local/bin/nk")
 
 
 def run_step(name: str, fn) -> tuple[bool, str, float]:
@@ -57,7 +67,14 @@ def test_layer1_arch_qa() -> str:
         raise AssertionError(res.stdout + res.stderr)
     data = json.loads(res.stdout)
     assert data["status"] == "PASS", data
-    return "arch DAG, SAFETY, zero-CDN PASS"
+    res_ptx = subprocess.run(
+        ["python3", str(ROOT / "tools/verify_ptx_and_shaders.py"), "--ptx-only"],
+        capture_output=True,
+        text=True,
+    )
+    if res_ptx.returncode != 0:
+        raise AssertionError(res_ptx.stdout + res_ptx.stderr)
+    return "arch DAG, SAFETY, zero-CDN, CUDA PTX symbols PASS"
 
 
 def test_layer2_rust_workspace() -> str:
@@ -77,13 +94,15 @@ def test_layer3_live_api() -> str:
     assert "scheduler" in cs, cs
     ctx = _http_json("/api/config/ctx", timeout=5.0)
     assert "ctx_mode" in ctx, ctx
-    return f"backend={h.get('backend')} scheduler_done={cs['scheduler'].get('total_completed', 0)}"
+    scan = _http_json("/api/scan", timeout=10.0)
+    assert "searched_roots" in scan and "found" in scan, scan
+    return f"backend={h.get('backend')} scheduler_done={cs['scheduler'].get('total_completed', 0)} scan_roots={len(scan['searched_roots'])}"
 
 
 def test_layer4_native_rust_cli() -> str:
-    nk_bin = shutil.which("nk") or str(Path.home() / ".local/bin/nk")
+    nk_bin = _resolve_nk_bin()
     assert Path(nk_bin).is_file() and not Path(nk_bin).is_symlink(), f"expected native binary at {nk_bin}"
-    for args in (["--version"], ["status"], ["diag"], ["recommend"], ["list"]):
+    for args in (["--version"], ["status"], ["diag"], ["recommend"], ["list"], ["scan", "--dry-run"]):
         r = subprocess.run([nk_bin, *args], capture_output=True, text=True, timeout=15)
         if r.returncode != 0:
             raise AssertionError(f"nk {args} failed: {r.stderr or r.stdout}")
@@ -207,7 +226,8 @@ class _VT100Screen:
 
 def test_layer5_real_pty_interactive_rust_cli() -> str:
     """Spawn the compiled native Rust `nk` binary inside a real POSIX PTY and verify VT100 visible screen."""
-    nk_bin = shutil.which("nk") or str(Path.home() / ".local/bin/nk")
+    nk_bin = _resolve_nk_bin()
+    assert Path(nk_bin).is_file() and os.access(nk_bin, os.X_OK), f"missing {nk_bin}"
     # Unload resident model first so we genuinely test the cold-load `Loading model into GPU...` indicator!
     try:
         _http_json("/api/unload", body={}, timeout=5.0)
@@ -685,7 +705,7 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    nk_bin = os.path.expanduser("~/.local/bin/nk")
+    nk_bin = _resolve_nk_bin()
     assert os.path.isfile(nk_bin) and os.access(nk_bin, os.X_OK), f"missing {nk_bin}"
 
     state: dict[str, object] = {
@@ -1146,20 +1166,190 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
         shutil.rmtree(tmp_ws, ignore_errors=True)
 
 
+def test_layer_ci_ephemeral_server() -> str:
+    """Self-contained CI E2E test against a real ephemeral `nk serve --backend cpu`.
+
+    Runs cleanly on GitHub Actions (zero GPU, zero external downloads) using
+    `fixtures/tiny_llama_f32.gguf` placed inside a synthetic external `llama.cpp`
+    cache directory: verifies `/api/health`, `/api/scan`, zero-copy linking,
+    idempotent re-scan, `/v1/models`, `/api/tags`, real CPU inference (non-stream
+    + SSE stream), host CLI subcommands, and safe `DELETE /api/delete` unlink
+    (external GGUF file preserved on disk).
+    """
+    import socket
+    import tempfile
+
+    nk_bin = _resolve_nk_bin()
+    assert Path(nk_bin).is_file() and os.access(nk_bin, os.X_OK), f"missing executable nk binary: {nk_bin}"
+    fixture_gguf = ROOT / "fixtures/tiny_llama_f32.gguf"
+    assert fixture_gguf.is_file(), f"missing fixture {fixture_gguf}"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="nk_ci_srv_"))
+    data_dir = tmp_root / "data"
+    ext_llama = tmp_root / "llama.cpp"
+    data_dir.mkdir(parents=True)
+    ext_llama.mkdir(parents=True)
+
+    ext_gguf = ext_llama / "tiny_llama_f32.gguf"
+    shutil.copy2(fixture_gguf, ext_gguf)
+    shutil.copy2(fixture_gguf, ext_llama / "mmproj-tiny-f16.gguf")
+    (ext_llama / "tiny_llama_f32.etag").write_text('"ci-etag"', encoding="utf-8")
+
+    srv_env = os.environ.copy()
+    srv_env["HOME"] = str(tmp_root / "home")
+    srv_env["LLAMA_CACHE"] = str(ext_llama)
+    srv_env.pop("NULKAST_EXTERNAL_DIRS", None)
+    srv_proc = subprocess.Popen(
+        [
+            nk_bin,
+            "--backend", "cpu",
+            "--data-dir", str(data_dir),
+            "serve",
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--web-dir", str(ROOT / "web"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=srv_env,
+    )
+
+    def req_json(method: str, path: str, body: dict | None = None, timeout: float = 15.0) -> dict:
+        payload = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            f"{base_url}{path}",
+            data=payload,
+            method=method,
+            headers={"Content-Type": "application/json"} if payload is not None else {},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+
+    try:
+        ready = False
+        for _ in range(60):
+            if srv_proc.poll() is not None:
+                out, err = srv_proc.communicate(timeout=2)
+                raise AssertionError(
+                    f"ephemeral nk serve exited early rc={srv_proc.returncode}: {err.decode('utf-8','replace')}"
+                )
+            try:
+                h = req_json("GET", "/api/health", timeout=1.0)
+                if h.get("status") == "ok":
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.15)
+        assert ready, f"ephemeral nk serve did not become healthy on {base_url}"
+
+        with urllib.request.urlopen(f"{base_url}/", timeout=5.0) as r:
+            html = r.read().decode("utf-8", "replace")
+            assert "Scan Local / llama.cpp Caches" in html
+
+        dry = req_json("GET", "/api/scan")
+        assert any(m["name"] == "llamacpp:tiny_llama_f32" for m in dry["found"]), dry
+        assert not any("mmproj" in m["name"] for m in dry["found"]), dry
+
+        reg1 = req_json("POST", "/api/scan", {"paths": [str(ext_llama)], "register": True})
+        assert reg1["newly_registered"] == 1, reg1
+        reg2 = req_json("POST", "/api/scan", {"paths": [str(ext_llama)], "register": True})
+        assert reg2["newly_registered"] == 0 and reg2["already_registered"] >= 1, reg2
+
+        tags = req_json("GET", "/api/tags")
+        linked = [m for m in tags["models"] if m["name"] == "llamacpp:tiny_llama_f32"]
+        assert len(linked) == 1 and linked[0].get("external") is True, tags
+
+        oai_models = req_json("GET", "/v1/models")
+        assert any(m["id"] == "llamacpp:tiny_llama_f32" for m in oai_models["data"]), oai_models
+
+        comp = req_json(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "llamacpp:tiny_llama_f32",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "stream": False,
+            },
+            timeout=30.0,
+        )
+        assert comp.get("choices") and "content" in comp["choices"][0]["message"], comp
+
+        sse_req = urllib.request.Request(
+            f"{base_url}/v1/chat/completions",
+            data=json.dumps({
+                "model": "llamacpp:tiny_llama_f32",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "stream": True,
+            }).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(sse_req, timeout=30.0) as r:
+            sse_text = r.read().decode("utf-8", "replace")
+            assert "data: [DONE]" in sse_text, sse_text
+
+        cli_env = srv_env.copy()
+        for sub in (
+            ["status"],
+            ["diag"],
+            ["recommend"],
+            ["--data-dir", "/nonexistent_nk_dir", "list"],
+            ["--data-dir", "/nonexistent_nk_dir", "scan", "--dry-run"],
+        ):
+            rc = subprocess.run([nk_bin, "--url", base_url, *sub], capture_output=True, text=True, env=cli_env, timeout=15)
+            assert rc.returncode == 0, f"CLI {sub} failed: {rc.stdout}{rc.stderr}"
+
+        del_res = req_json("DELETE", "/api/delete", {"name": "llamacpp:tiny_llama_f32"})
+        assert del_res.get("freed_bytes") == 0, del_res
+        assert ext_gguf.is_file(), "DELETE /api/delete deleted external llama.cpp GGUF file!"
+
+        return "ephemeral nk serve + llama.cpp scan/link + CPU non-stream/SSE inference + safe unlink PASS"
+    finally:
+        srv_proc.terminate()
+        try:
+            srv_proc.wait(timeout=4.0)
+        except subprocess.TimeoutExpired:
+            srv_proc.kill()
+            srv_proc.wait(timeout=2.0)
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
 def main() -> int:
+    global NK_BIN_OVERRIDE
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-docker", action="store_true", help="Skip Docker clippy/cargo test layer")
+    ap.add_argument("--ci", action="store_true", help="Run GitHub Actions CI layers (no Docker or GPU required)")
+    ap.add_argument("--nk-bin", default=None, help="Path to compiled `nk` binary (overrides PATH/~/.local/bin/nk)")
     args = ap.parse_args()
 
-    steps = [("Layer 1: Arch & QA Gate", test_layer1_arch_qa)]
-    if not args.skip_docker:
-        steps.append(("Layer 2: Rust Clippy & Tests", test_layer2_rust_workspace))
-    steps.extend([
-        ("Layer 3: Live :8205 API Contract", test_layer3_live_api),
-        ("Layer 4: Native Rust `nk` CLI", test_layer4_native_rust_cli),
-        ("Layer 5: Real-PTY Interactive Rust `nk`", test_layer5_real_pty_interactive_rust_cli),
-        ("Layer 6: Exhaustive CLI Options & Slash Cmds", test_layer6_exhaustive_cli_options_and_commands),
-    ])
+    if args.nk_bin:
+        NK_BIN_OVERRIDE = str(Path(args.nk_bin).resolve())
+
+    if args.ci:
+        steps = [
+            ("Layer 1: Arch, QA & CUDA PTX Guard", test_layer1_arch_qa),
+            ("Layer CI-E2E: Ephemeral Server + Scanner + Inference", test_layer_ci_ephemeral_server),
+            ("Layer 6: Exhaustive CLI Options & Slash Cmds", test_layer6_exhaustive_cli_options_and_commands),
+        ]
+    else:
+        steps = [("Layer 1: Arch & QA Gate", test_layer1_arch_qa)]
+        if not args.skip_docker:
+            steps.append(("Layer 2: Rust Clippy & Tests", test_layer2_rust_workspace))
+        steps.extend([
+            ("Layer 3: Live :8205 API Contract", test_layer3_live_api),
+            ("Layer 4: Native Rust `nk` CLI", test_layer4_native_rust_cli),
+            ("Layer 5: Real-PTY Interactive Rust `nk`", test_layer5_real_pty_interactive_rust_cli),
+            ("Layer 6: Exhaustive CLI Options & Slash Cmds", test_layer6_exhaustive_cli_options_and_commands),
+        ])
 
     failed = 0
     for name, fn in steps:

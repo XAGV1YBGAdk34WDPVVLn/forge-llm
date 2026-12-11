@@ -1,0 +1,75 @@
+name: NulKast-LLM CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  arch-qa-ptx:
+    name: Arch DAG, QA, Setup & CUDA PTX Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Architecture DAG, SAFETY comments & zero-CDN gate
+        run: python3 tools/nk_dev.py qa
+      - name: CUDA PTX Ampere-universal target & symbol parity guard
+        run: python3 tools/verify_ptx_and_shaders.py --ptx-only
+      - name: Shell syntax check (setup.sh)
+        run: bash -n setup.sh
+      - name: Verify deterministic GGUF & quant vector fixture generator
+        run: python3 tools/gguf_fixture_gen.py --out-dir /tmp/nk_fixtures_ci
+
+  rust-clippy-and-tests:
+    name: Workspace Clippy & 12-Crate Unit/Parity Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (-D warnings across all 12 crates)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Full workspace unit & CPU SIMD/quantization parity tests
+        run: cargo test --workspace
+
+  ci-e2e-harness:
+    name: Ephemeral Server, Scanner & Exhaustive CLI/PTY Matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build nk binary
+        run: cargo build --bin nk
+      - name: Run CI E2E + Layer 6 Exhaustive CLI/PTY Harness
+        run: python3 tools/test_harness.py --ci --nk-bin target/debug/nk
+
+  vulkan-spirv-and-llvmpipe:
+    name: Vulkan SPIR-V 1.2 Shaders & Software Vulkan Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Vulkan shader toolchain & Mesa llvmpipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
+      - name: Compile & validate all 31 Vulkan SPIR-V 1.2 compute shaders
+        run: python3 tools/verify_ptx_and_shaders.py --vulkan-only --require-tools
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run nk-backend-vulkan tests on Mesa llvmpipe
+        env:
+          NULKAST_VULKAN_ALLOW_SW: "1"
+        run: cargo test -p nk-backend-vulkan -- --nocapture

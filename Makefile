@@ -1,4 +1,4 @@
-.PHONY: setup setup-check summary qa arch fixtures test test-all test-gpu clippy fmt build build-release build-native build-gpu perf-report
+.PHONY: setup setup-check summary qa arch fixtures test test-ci test-local test-local-full test-all test-gpu clippy fmt build build-release build-native build-gpu perf-report
 
 setup:
 	@./setup.sh
@@ -22,7 +22,17 @@ test:
 	@docker compose run --rm nk-dev cargo test --workspace
 
 test-all:
-	@python3 tools/test_harness.py --with-bench
+	@python3 tools/test_harness.py
+
+test-ci:
+	@python3 tools/verify_ptx_and_shaders.py
+	@python3 tools/test_harness.py --ci
+
+test-local:
+	@python3 tools/local_gpu_regression.py
+
+test-local-full:
+	@python3 tools/local_gpu_regression.py --with-qwen4
 
 test-gpu:
 	@docker compose --profile gpu run --rm nk-dev-gpu cargo test --workspace --features cuda,vulkan
