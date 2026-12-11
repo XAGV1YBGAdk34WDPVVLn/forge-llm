@@ -360,7 +360,7 @@ impl NkClient {
         model: &str,
         messages: &[serde_json::Value],
         tools: Option<&[serde_json::Value]>,
-        temperature: f32,
+        temperature: Option<f32>,
         max_tokens: usize,
         reasoning_effort: Option<&str>,
         cancel: &Arc<AtomicBool>,
@@ -376,9 +376,13 @@ impl NkClient {
         let mut payload = serde_json::json!({
             "model": model,
             "messages": messages,
-            "temperature": temperature,
             "stream": true
         });
+        if self.provider.should_send_temperature()
+            && let Some(temp) = temperature
+        {
+            payload["temperature"] = serde_json::json!(temp);
+        }
         if self.provider.should_use_max_completion_tokens() {
             payload["max_completion_tokens"] = serde_json::json!(max_tokens);
         } else {

@@ -139,9 +139,9 @@ nk -y -c
 nk -v
 nk --compact
 
-# Launch REPL directly with a specific installed model or custom context window
+# Launch REPL directly with a specific installed model, context window, or sampling temperature
 nk -m <#|model_name>
-nk -y -m 1 --ctx 32k
+nk -y -m 1 --ctx 32k --temp 0.2
 nk -p "Summarize src/main.rs"   # Single-shot non-interactive prompt
 
 # Direct local inference with optional lossless speculative decoding (native Rust binary)
@@ -214,7 +214,8 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 | `/btw <question>` | Ask an isolated side-question without polluting main conversation history |
 | `/sessions`, `/continue`, `/resume [#\|id]` | List, continue last, or pick a persisted SQLite WAL session (`~/.nk_sessions.db`) |
 | `/new`, `/export [path]` | Start a fresh session (retains recent workspace brief + cross-session FTS5 recall) or export Markdown |
-| `/tokens <N>`, `/temp <T>`, `/steps <N>` | Tune `max_tokens` (default `4096`), `temperature` (default `0.6`), and max tool steps (default `30`) |
+| `/temp [0.0..2.0 \| default]` | Show, set, or reset sampling temperature (`0.0`=greedy, `0.2`=coding, `0.6`=thinking; default `0.4`, saved per provider) |
+| `/max-steps [N \| unlimited]` | Set max agent tool steps per turn (default `100`) |
 | `/system <prompt \| clear>` | Set a custom system prompt or reset to default (`clear`/`off`/`none`) |
 | `/yes`, `/yolo` | Toggle auto-approve for all shell & web tool calls mid-session (CLI flag: `nk -y`) |
 | `/verbose [on\|off]` | Toggle verbose reasoning/diffs/tool output vs. compact 1-line tool activity + final summary (saved in `~/.nk/config.json`; CLI: `nk -v` / `--compact`) |
@@ -272,6 +273,7 @@ nk provider add azure \
   -Q api-version=2024-10-21 \
   --chat-path /chat/completions \
   --use-max-completion-tokens \
+  --no-temperature \
   --model gpt-4o \
   --default-model gpt-4o
 ```
@@ -285,6 +287,7 @@ You (or an AI agent discovering your gateway) can also write `~/.nk/config.json`
   "providers": {
     "corp": {
       "kind": "openai-compat",
+      "label": "Acme Corporate Gateway",
       "base_url": "https://llm-gw.corp.internal/v1",
       "api_key_env": "CORP_LLM_TOKEN",
       "auth_cmd": null,
@@ -298,22 +301,27 @@ You (or an AI agent discovering your gateway) can also write `~/.nk/config.json`
       "default_model": "claude-sonnet-4",
       "models": ["claude-sonnet-4", "gpt-4.1", "gemini-2.5-pro"],
       "send_reasoning_effort": false,
-      "use_max_completion_tokens": false
+      "use_max_completion_tokens": false,
+      "temperature": 0.2,
+      "send_temperature": true
     }
   }
 }
 ```
 *(All optional fields may be omitted. `nk` also automatically honors `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `HTTPS_PROXY`, and `NO_PROXY`.)*
 
-### 5. Switching Between Local GPU & Corporate Gateways
+### 5. Listing & Switching Between Local GPU & Corporate Gateways
+`nk list` and `/list` display all local and configured gateway models together in a single continuously-numbered list (`[1]..[N]`), automatically grouped by category (`Local (NulKast-LLM)`, `AWS Gateway (...)`, `Azure OpenAI (...)`, `Corporate Gateway (...)`, or a custom `--label` / `"label"`):
 ```bash
+nk list                             # Categorized [1..N] list across Local + AWS/Azure/Corporate gateways
 nk provider list                    # Show configured providers & model counts
 nk provider discover corp           # Re-query /v1/models and update config.json
 nk provider use corp                # Set default provider (`nk provider use local` switches back)
+nk -m 9                             # Launch directly by unified # from `nk list`
 nk --provider corp                  # Launch nk against `corp`
 nk -m corp/claude-sonnet-4          # Shorthand: auto-selects provider `corp` + model
 ```
-Inside an interactive `nk` session, use `/provider`, `/provider corp`, `/provider local`, `/provider discover`, or `/model corp/claude-sonnet-4`.
+Inside an interactive `nk` session, run `/list` to see all categories and switch to any local or corporate model directly with `/model <# | provider/model>` (or `/provider corp`, `/provider local`, `/provider discover`).
 
 ---
 

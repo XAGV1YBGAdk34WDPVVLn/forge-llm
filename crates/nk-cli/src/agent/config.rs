@@ -12,11 +12,15 @@ fn default_provider_kind() -> String {
 
 /// Configuration for a local NulKast-LLM server or remote/corporate OpenAI-compatible gateway
 /// (LiteLLM, Kong AI Gateway, Azure OpenAI/APIM, Portkey, internal proxies, etc.).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderConfig {
     /// `"nulkast"` (local :8205 engine) or `"openai-compat"` (corporate/remote OpenAI-compatible gateway).
     #[serde(default = "default_provider_kind", alias = "type")]
     pub kind: String,
+    /// Optional friendly category label for `/list` and `nk list` (e.g. `"Acme Corp AI"`, `"AWS Bedrock"`).
+    /// Auto-detected from name & URL (`AWS Gateway`, `Azure OpenAI`, `Corporate Gateway`, etc.) if omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Base URL, e.g. `"https://llm-gw.corp.internal/v1"` or `"http://127.0.0.1:8205"`.
     pub base_url: String,
     /// Optional environment variable holding the API key / Bearer token (recommended over raw key).
@@ -68,6 +72,12 @@ pub struct ProviderConfig {
     /// Send `max_completion_tokens` instead of `max_tokens` (required by newer OpenAI/Azure o-series gateways).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_max_completion_tokens: Option<bool>,
+    /// Optional default sampling temperature (`0.0..=2.0`) for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Whether to include `temperature` in chat payloads (defaults to `true`; set `false` for o-series/strict reasoning gateways).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_temperature: Option<bool>,
 }
 
 impl Default for ProviderConfig {
@@ -80,6 +90,7 @@ impl ProviderConfig {
     pub fn local_nulkast(base_url: &str) -> Self {
         Self {
             kind: "nulkast".to_string(),
+            label: None,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key_env: None,
             api_key: None,
@@ -97,12 +108,46 @@ impl ProviderConfig {
             send_reasoning_effort: Some(true),
             include_usage: Some(false),
             use_max_completion_tokens: Some(false),
+            temperature: None,
+            send_temperature: Some(true),
         }
     }
 
     pub fn is_local_nulkast(&self) -> bool {
         let k = self.kind.trim().to_ascii_lowercase();
         k == "nulkast" || k == "local"
+    }
+
+    /// Friendly category heading for categorized `/list` and `nk list` output.
+    pub fn category_label(&self, name: &str) -> String {
+        if let Some(ref custom) = self.label
+            && !custom.trim().is_empty()
+        {
+            return custom.trim().to_string();
+        }
+        if self.is_local_nulkast() {
+            return "Local (NulKast-LLM)".to_string();
+        }
+        let hay = format!(
+            "{} {}",
+            name.to_ascii_lowercase(),
+            self.base_url.to_ascii_lowercase()
+        );
+        if hay.contains("amazonaws.com") || hay.contains("bedrock") || hay.contains("aws") {
+            format!("AWS Gateway ({name})")
+        } else if hay.contains("openai.azure.com") || hay.contains("azure") || hay.contains("apim") {
+            format!("Azure OpenAI ({name})")
+        } else if hay.contains("googleapis.com") || hay.contains("vertex") || hay.contains("gemini") {
+            format!("Google / Vertex ({name})")
+        } else if hay.contains("anthropic.com") {
+            format!("Anthropic ({name})")
+        } else if hay.contains("openai.com") {
+            format!("OpenAI ({name})")
+        } else if hay.contains("openrouter") {
+            format!("OpenRouter ({name})")
+        } else {
+            format!("Corporate Gateway ({name})")
+        }
     }
 
     pub fn should_send_reasoning_effort(&self) -> bool {
@@ -117,6 +162,10 @@ impl ProviderConfig {
 
     pub fn should_use_max_completion_tokens(&self) -> bool {
         self.use_max_completion_tokens.unwrap_or(false)
+    }
+
+    pub fn should_send_temperature(&self) -> bool {
+        self.send_temperature.unwrap_or(true)
     }
 
     /// Build full endpoint URL without double-appending `/v1`, plus any configured `query_params`.
@@ -210,6 +259,8 @@ pub struct AgentConfig {
     pub ctx: Option<String>,
     #[serde(default, alias = "effort")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
     #[serde(default)]
     pub max_steps: Option<usize>,
 }
@@ -273,6 +324,24 @@ impl AgentConfig {
 }
 
 pub const DEFAULT_MAX_STEPS: usize = 100;
+pub const DEFAULT_TEMPERATURE: f32 = 0.4;
+
+/// Parse sampling temperature (`0.0`..=`2.0`, or `"default"` / `"reset"` / `"auto"` -> `Ok(None)`).
+pub fn parse_temperature(raw: &str) -> Result<Option<f32>, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || matches!(s.as_str(), "default" | "reset" | "auto") {
+        return Ok(None);
+    }
+    let val: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid temperature `{raw}` (expected 0.0..=2.0 or `default`)"))?;
+    if !val.is_finite() || !(0.0..=2.0).contains(&val) {
+        return Err(format!(
+            "temperature `{val}` out of range (expected 0.0..=2.0)"
+        ));
+    }
+    Ok(Some(val))
+}
 
 /// Normalize reasoning effort level (`off` | `low` | `medium` | `high` | `xhigh`; default `xhigh`).
 pub fn normalize_effort(raw: &str) -> Result<String, String> {
@@ -430,5 +499,30 @@ mod tests {
 
         assert_eq!(cfg.split_provider_model("corp/gpt-4.1"), Some(("corp", "gpt-4.1")));
         assert_eq!(cfg.split_provider_model("hf:unsloth/Qwen4-35B-A3B-GGUF:file.gguf"), None);
+
+        assert_eq!(parse_temperature("0").unwrap(), Some(0.0));
+        assert_eq!(parse_temperature("0.6").unwrap(), Some(0.6));
+        assert_eq!(parse_temperature("2.0").unwrap(), Some(2.0));
+        assert_eq!(parse_temperature("default").unwrap(), None);
+        assert!(parse_temperature("-0.1").is_err());
+        assert!(parse_temperature("2.5").is_err());
+        assert!(parse_temperature("hot").is_err());
+
+        assert_eq!(
+            ProviderConfig::local_nulkast("http://127.0.0.1:8205").category_label("local"),
+            "Local (NulKast-LLM)"
+        );
+        let aws = ProviderConfig {
+            kind: "openai-compat".into(),
+            base_url: "https://bedrock-gateway.us-east-1.amazonaws.com/v1".into(),
+            ..ProviderConfig::local_nulkast("https://bedrock-gateway.us-east-1.amazonaws.com/v1")
+        };
+        assert_eq!(aws.category_label("prod"), "AWS Gateway (prod)");
+        let corp_gw = ProviderConfig {
+            kind: "openai-compat".into(),
+            base_url: "https://llm.internal.acme.com/v1".into(),
+            ..ProviderConfig::local_nulkast("https://llm.internal.acme.com/v1")
+        };
+        assert_eq!(corp_gw.category_label("corp"), "Corporate Gateway (corp)");
     }
 }

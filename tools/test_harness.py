@@ -995,9 +995,9 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
             assert r.returncode == 0, f"`nk {' '.join(sub)}` failed rc={r.returncode} stderr={r.stderr} stdout={r.stdout}"
             assert expect.lower() in (r.stdout + r.stderr).lower(), f"`nk {' '.join(sub)}` missing {expect!r}: {r.stdout}"
 
-        # ── B. ALL Top-Level CLI Flags (`-m #2`, `--ctx`, `--effort`, `--system`, `-v`, `-p`, `--mode`) ──
+        # ── B. ALL Top-Level CLI Flags (`-m #2`, `--ctx`, `--effort`, `--temp`, `--system`, `-v`, `-p`, `--mode`) ──
         r1 = run_cli([
-            "-m", "2", "--mode", "ask", "--ctx", "32k", "--effort", "low",
+            "-m", "2", "--mode", "ask", "--ctx", "32k", "--effort", "low", "--temp", "0.15",
             "--system", "CUSTOM_SYS_99", "-v", "-p", "VERBOSE_THINK check",
         ])
         assert r1.returncode == 0, f"single-shot flags failed: {r1.stderr}"
@@ -1005,6 +1005,7 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
         req_last = state["chat_reqs"][-1]
         assert req_last["model"] == "mock:beta-35b", f"-m 2 failed: {req_last['model']}"
         assert req_last["reasoning_effort"] == "low", f"--effort low failed: {req_last}"
+        assert abs(float(req_last.get("temperature", -1.0)) - 0.15) < 1e-4, f"--temp 0.15 failed: {req_last}"
         assert req_last["messages"][0]["content"] == "CUSTOM_SYS_99", f"--system failed: {req_last['messages'][0]}"
         assert "tools" not in req_last, f"--mode ask must not send tools: {req_last}"
         assert any(p.get("max_ctx") == 32768 for p in state["ctx_posts"]), f"--ctx 32k not posted: {state['ctx_posts']}"
@@ -1035,6 +1036,10 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
                 (b"/effort medium\r", b"Reasoning effort -> medium"),
                 (b"/think off\r", b"Reasoning effort -> off"),
                 (b"/effort bogus\r", b"invalid effort"),
+                (b"/temp\r", b"Temperature:"),
+                (b"/temp 0.65\r", b"Temperature -> 0.65"),
+                (b"/temp default\r", b"Temperature reset to default"),
+                (b"/temp 5.0\r", b"out of range"),
                 (b"/verbose\r", b"Output mode -> verbose"),
                 (b"/verbose\r", b"Output mode -> compact"),
                 (b"/yes\r", b"Auto-approve tools -> OFF"),
@@ -1401,11 +1406,16 @@ def test_layer_corporate_gateway_providers() -> str:
                 return
             clen = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(clen).decode())
-            # Strict corporate gateway: reject unexpected reasoning_effort or missing max_completion_tokens
+            # Strict corporate gateway: reject unexpected reasoning_effort, temperature, or missing max_completion_tokens
             if "reasoning_effort" in payload:
                 self.send_response(400)
                 self.end_headers()
                 self.wfile.write(b'{"error":"unsupported field: reasoning_effort"}')
+                return
+            if "temperature" in payload:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error":"unsupported field: temperature (o-series gateway)"}')
                 return
             if "max_completion_tokens" not in payload or "max_tokens" in payload:
                 self.send_response(400)
@@ -1455,6 +1465,7 @@ def test_layer_corporate_gateway_providers() -> str:
             "-Q", "api-version=2026-01-01",
             "--ctx", "200k",
             "--use-max-completion-tokens",
+            "--no-temperature",
             "--discover",
         ])
         assert r_add.returncode == 0, f"provider add failed: {r_add.stdout}{r_add.stderr}"
@@ -1467,6 +1478,31 @@ def test_layer_corporate_gateway_providers() -> str:
         r_list = run_nk(["provider", "list"])
         assert r_list.returncode == 0 and "corp" in r_list.stdout and "(2 models)" in r_list.stdout, r_list.stdout
 
+        # Also add an AWS Gateway provider and verify unified categorized `nk list` + numeric `-m <N>`!
+        r_aws = run_nk([
+            "provider", "add", "aws-bedrock",
+            "--url", f"http://127.0.0.1:{port}/v1",
+            "--auth-cmd", auth_cmd,
+            "-H", "x-corp-tenant=acme-eng",
+            "-Q", "api-version=2026-01-01",
+            "--use-max-completion-tokens",
+            "--no-temperature",
+            "--model", "anthropic.claude-sonnet-4",
+        ])
+        assert r_aws.returncode == 0, f"aws provider add failed: {r_aws.stdout}{r_aws.stderr}"
+
+        # Point --url at a dead local port so we also verify `nk list` works cleanly when local :8205 is offline!
+        r_unified = run_nk(["--url", "http://127.0.0.1:1", "--data-dir", "/nonexistent_nk_dir", "list"])
+        assert r_unified.returncode == 0, f"categorized nk list failed: {r_unified.stdout}{r_unified.stderr}"
+        assert "AWS Gateway (aws-bedrock)" in r_unified.stdout, r_unified.stdout
+        assert "Corporate Gateway (corp)" in r_unified.stdout, r_unified.stdout
+        assert "aws-bedrock/anthropic.claude-sonnet-4" in r_unified.stdout, r_unified.stdout
+        assert "corp/corp-gpt-5" in r_unified.stdout, r_unified.stdout
+
+        # Single-shot via unified numeric index `-m 1` (aws-bedrock/anthropic.claude-sonnet-4)!
+        r_num = run_nk(["--url", "http://127.0.0.1:1", "-m", "1", "--mode", "ask", "-p", "ping-num"])
+        assert r_num.returncode == 0 and "CORP_OK:anthropic.claude-sonnet-4" in r_num.stdout, f"{r_num.stdout}{r_num.stderr}"
+
         # Single-shot via explicit --provider
         r_chat1 = run_nk(["--provider", "corp", "-m", "corp-gpt-5", "--mode", "ask", "-p", "ping"])
         assert r_chat1.returncode == 0 and "CORP_OK:corp-gpt-5" in r_chat1.stdout, f"{r_chat1.stdout}{r_chat1.stderr}"
@@ -1474,12 +1510,13 @@ def test_layer_corporate_gateway_providers() -> str:
         # Single-shot via provider/model shorthand
         r_chat2 = run_nk(["-m", "corp/corp-claude-sonnet", "--mode", "ask", "-p", "ping2"])
         assert r_chat2.returncode == 0 and "CORP_OK:corp-claude-sonnet" in r_chat2.stdout, f"{r_chat2.stdout}{r_chat2.stderr}"
-        assert len(seen_reqs) == 2 and seen_reqs[0].get("stream_options", {}).get("include_usage") is True
+        assert len(seen_reqs) == 3 and seen_reqs[0].get("stream_options", {}).get("include_usage") is True
 
         # Switch default provider -> corp -> local -> rm
         assert run_nk(["provider", "use", "corp"]).returncode == 0
         assert run_nk(["provider", "use", "local"]).returncode == 0
         assert run_nk(["provider", "rm", "corp"]).returncode == 0
+        assert run_nk(["provider", "rm", "aws-bedrock"]).returncode == 0
 
         return "corp gateway add/discover/auth_cmd/headers/query/strict-schema/provider-shorthand/rm PASS"
     finally:

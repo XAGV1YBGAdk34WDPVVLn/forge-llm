@@ -66,15 +66,25 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut cfg = config::load_config();
 
-    // Support `-m provider/model` shorthand (e.g. `nk -m corp/gpt-4.1`) when `provider` is configured.
+    // Support `-m provider/model` shorthand (e.g. `nk -m corp/gpt-4.1`) AND unified numeric `-m <N>`
+    // matching the exact `[1]..[N]` numbering from `nk list` / `/list`!
     let mut requested_provider = args.provider.clone();
     let mut requested_model = args.model.clone();
     if requested_provider.is_none()
         && let Some(ref raw_m) = args.model
-        && let Some((prov, bare_m)) = cfg.split_provider_model(raw_m)
     {
-        requested_provider = Some(prov.to_string());
-        requested_model = Some(bare_m.to_string());
+        if let Some((prov, bare_m)) = cfg.split_provider_model(raw_m) {
+            requested_provider = Some(prov.to_string());
+            requested_model = Some(bare_m.to_string());
+        } else if let Ok(idx) = raw_m.trim().parse::<usize>()
+            && idx >= 1
+        {
+            let all = super::commands::collect_all_models(&cfg, &args.url).await;
+            if let Some(entry) = all.get(idx - 1) {
+                requested_provider = Some(entry.provider.clone());
+                requested_model = Some(entry.model.clone());
+            }
+        }
     }
     let url_override = args.url != "http://127.0.0.1:8205" || std::env::var("NULKAST_URL").is_ok();
     let (mut active_provider, mut provider_cfg) =
@@ -140,6 +150,13 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         .max_steps
         .or(cfg.max_steps)
         .unwrap_or(config::DEFAULT_MAX_STEPS);
+    let mut temperature: f32 = match args.temp.as_deref() {
+        Some(raw) => config::parse_temperature(raw)?.unwrap_or(config::DEFAULT_TEMPERATURE),
+        None => provider_cfg
+            .temperature
+            .or(cfg.temperature)
+            .unwrap_or(config::DEFAULT_TEMPERATURE),
+    };
     let mut auto_yes = args.yes;
     let verbose = Arc::new(AtomicBool::new(
         args.verbose || cfg.verbose.unwrap_or(false),
@@ -239,6 +256,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &typeahead,
             &active_cmd,
             &effort,
+            temperature,
             max_steps,
             &prompt,
             &mut pending_images,
@@ -447,15 +465,15 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         }
                     }
                 }
-                "/list" => match client.list_models().await {
-                    Ok(list) => {
-                        for (i, m) in list.iter().enumerate() {
-                            let mark = if *m == model { "*" } else { " " };
-                            println!("  {mark} [{}] {m}", i + 1);
-                        }
-                    }
-                    Err(e) => println!("{}", theme::err_msg(&e)),
-                },
+                "/list" => {
+                    cfg = config::load_config();
+                    let entries = super::commands::collect_all_models(&cfg, &args.url).await;
+                    super::commands::print_categorized_models(
+                        &entries,
+                        Some(&active_provider),
+                        Some(&model),
+                    );
+                }
                 "/provider" => {
                     cfg = config::load_config();
                     if arg.is_empty() {
@@ -517,6 +535,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                     if !client.is_local_nulkast() {
                                         known_max_ctx = provider_cfg.context_window.unwrap_or(128_000);
                                     }
+                                    if let Some(t) = provider_cfg.temperature {
+                                        temperature = t;
+                                    }
                                     dock.set_meta(short_model(&model), mode.clone());
                                     println!(
                                         "{}",
@@ -542,7 +563,31 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     } else {
                         cfg = config::load_config();
                         let mut target_arg = arg.to_string();
-                        if let Some((prov, bare)) = cfg.split_provider_model(arg)
+                        if let Ok(idx) = arg.trim().parse::<usize>()
+                            && idx >= 1
+                        {
+                            let all = super::commands::collect_all_models(&cfg, &args.url).await;
+                            if let Some(entry) = all.get(idx - 1) {
+                                if entry.provider != active_provider
+                                    && let Ok((new_name, new_cfg)) =
+                                        cfg.resolve_provider(Some(&entry.provider), &args.url, false)
+                                    && let Ok(new_client) =
+                                        NkClient::from_provider(new_name.clone(), new_cfg.clone())
+                                {
+                                    active_provider = new_name;
+                                    provider_cfg = new_cfg;
+                                    client = new_client;
+                                    cfg.default_provider = Some(active_provider.clone());
+                                    if !client.is_local_nulkast() {
+                                        known_max_ctx = provider_cfg.context_window.unwrap_or(128_000);
+                                    }
+                                    if let Some(t) = provider_cfg.temperature {
+                                        temperature = t;
+                                    }
+                                }
+                                target_arg = entry.model.clone();
+                            }
+                        } else if let Some((prov, bare)) = cfg.split_provider_model(arg)
                             && let Ok((new_name, new_cfg)) = cfg.resolve_provider(Some(prov), &args.url, false)
                             && let Ok(new_client) = NkClient::from_provider(new_name.clone(), new_cfg.clone())
                         {
@@ -552,6 +597,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             cfg.default_provider = Some(active_provider.clone());
                             if !client.is_local_nulkast() {
                                 known_max_ctx = provider_cfg.context_window.unwrap_or(128_000);
+                            }
+                            if let Some(t) = provider_cfg.temperature {
+                                temperature = t;
                             }
                             target_arg = bare.to_string();
                         }
@@ -786,7 +834,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         let v_now = verbose.load(Ordering::Relaxed);
                         let mut printed_btw = false;
                         match client
-                            .stream_chat(&model, &side, None, 0.5, 512, Some("low"), &cancel, |_| {}, || {}, |t| {
+                            .stream_chat(&model, &side, None, Some(0.5), 512, Some("low"), &cancel, |_| {}, || {}, |t| {
                                 let r = col.push(t, v_now);
                                 if !r.is_empty() {
                                     printed_btw = true;
@@ -835,7 +883,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                     serde_json::json!({"role": "user", "content": task.clone()}),
                                 ];
                                 let cancel = Arc::new(AtomicBool::new(false));
-                                let res = c.stream_chat(&m, &msgs, None, 0.4, 512, Some("low"), &cancel, |_| {}, || {}, |_| {}).await;
+                                let res = c.stream_chat(&m, &msgs, None, Some(0.4), 512, Some("low"), &cancel, |_| {}, || {}, |_| {}).await;
                                 (i + 1, task, res.map(|r| r.content))
                             }));
                         }
@@ -891,6 +939,57 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         }
                     }
                 }
+                "/temp" | "/temperature" => {
+                    if arg.is_empty() {
+                        let suppressed = if !provider_cfg.should_send_temperature() {
+                            " (omitted by provider `send_temperature: false`)"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "  {} {:.2}{suppressed}  {}",
+                            theme::paint(&format!("{BOLD}{CYAN}"), "Temperature:"),
+                            temperature,
+                            theme::paint(GRAY, "(0.0=greedy · 0.2=coding · 0.6=thinking · `/temp default`)")
+                        );
+                    } else {
+                        match config::parse_temperature(arg) {
+                            Ok(Some(v)) => {
+                                temperature = v;
+                                if client.is_local_nulkast() {
+                                    cfg.temperature = Some(v);
+                                } else {
+                                    provider_cfg.temperature = Some(v);
+                                    if let Some(entry) = cfg.providers.get_mut(&active_provider) {
+                                        entry.temperature = Some(v);
+                                    }
+                                }
+                                let _ = config::save_config(&cfg);
+                                println!("{}", theme::ok_msg(&format!("Temperature -> {v:.2}")));
+                            }
+                            Ok(None) => {
+                                temperature = config::DEFAULT_TEMPERATURE;
+                                if client.is_local_nulkast() {
+                                    cfg.temperature = None;
+                                } else {
+                                    provider_cfg.temperature = None;
+                                    if let Some(entry) = cfg.providers.get_mut(&active_provider) {
+                                        entry.temperature = None;
+                                    }
+                                }
+                                let _ = config::save_config(&cfg);
+                                println!(
+                                    "{}",
+                                    theme::ok_msg(&format!(
+                                        "Temperature reset to default ({:.2})",
+                                        config::DEFAULT_TEMPERATURE
+                                    ))
+                                );
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
+                }
                 "/diag" => {
                     if client.is_local_nulkast() {
                         if let Err(e) = super::commands::cmd_diag(client.base_url()).await {
@@ -940,6 +1039,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &typeahead,
             &active_cmd,
             &effort,
+            temperature,
             max_steps,
             trimmed,
             &mut pending_images,
@@ -999,6 +1099,7 @@ async fn run_agent_turn(
     typeahead: &TypeaheadQueue,
     active_cmd: &ActiveCommandHandle,
     effort: &str,
+    temperature: f32,
     max_steps: usize,
     user_text: &str,
     pending_images: &mut Vec<String>,
@@ -1098,7 +1199,7 @@ async fn run_agent_turn(
                 model,
                 messages,
                 if tool_defs.is_empty() { None } else { Some(tool_defs) },
-                0.4,
+                Some(temperature),
                 max_toks,
                 Some(active_effort),
                 &cancel,
@@ -1652,7 +1753,7 @@ fn print_help() {
         )
     };
     println!(
-        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         hdr("Models & Engine"),
         row("/model [#|name|prov/m]", "Switch & save default model"),
         row("/provider [name|discover]", "List, switch, or discover gateway providers"),
@@ -1661,6 +1762,7 @@ fn print_help() {
         row("/rm <# | name>", "Delete an installed model"),
         row("/ctx [auto|16k|32k|64k]", "Show or set context window"),
         row("/effort [off..xhigh]", "Set reasoning effort (alias: /think)"),
+        row("/temp [0.0..2.0|default]", "Show or set sampling temperature"),
         hdr("Context & Sessions"),
         row("/shake | /compact", "Mask old tools | summarize earlier turns"),
         row("/sessions", "List recent SQLite sessions"),

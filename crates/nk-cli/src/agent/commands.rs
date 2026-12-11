@@ -10,7 +10,7 @@ use clap::{Args, Subcommand};
 use nk_hub::{ModelHub, ScanReport};
 
 use super::client::NkClient;
-use super::config::{self, ProviderConfig, format_ctx_short, parse_ctx_value};
+use super::config::{self, ProviderConfig, format_ctx_short, parse_ctx_value, parse_temperature};
 use super::theme::{self, BOLD, CYAN, GRAY, GREEN, WHITE, YELLOW};
 
 pub async fn cmd_status(url: &str) -> Result<(), String> {
@@ -135,29 +135,157 @@ pub async fn cmd_recommend(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn cmd_list_remote(url: &str) -> Result<(), String> {
-    let client = NkClient::new(url.to_string());
-    let tags = client.get_json("/api/tags").await?;
-    let models = tags
-        .get("models")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if models.is_empty() {
-        println!("{}", theme::warn_msg("No models installed yet. Run `nk pull <spec>` or `nk recommend`."));
-        return Ok(());
+#[derive(Debug, Clone)]
+pub struct CatalogEntry {
+    pub provider: String,
+    pub category: String,
+    pub base_url: String,
+    pub model: String,
+    pub size_bytes: Option<u64>,
+    pub external: bool,
+}
+
+/// Collect ALL available models across local NulKast-LLM (`:8205`) AND every configured
+/// corporate / AWS / Azure / remote provider in `~/.nk/config.json`, grouped cleanly by provider.
+pub async fn collect_all_models(cfg: &config::AgentConfig, local_url: &str) -> Vec<CatalogEntry> {
+    let mut entries = Vec::new();
+
+    // 1. Local NulKast-LLM server (:8205) — prefer /api/tags for sizes + [linked] badges, fallback /v1/models.
+    let local_client = NkClient::new(local_url.to_string());
+    let local_cat = "Local (NulKast-LLM)".to_string();
+    let mut got_local = false;
+    if let Ok(tags) = local_client.get_json("/api/tags").await
+        && let Some(models) = tags.get("models").and_then(|v| v.as_array())
+    {
+        got_local = true;
+        for m in models {
+            let Some(name) = m
+                .get("name")
+                .or_else(|| m.get("model"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            entries.push(CatalogEntry {
+                provider: "local".to_string(),
+                category: local_cat.clone(),
+                base_url: local_url.to_string(),
+                model: name.to_string(),
+                size_bytes: m.get("size").and_then(|v| v.as_u64()),
+                external: m.get("external").and_then(|v| v.as_bool()).unwrap_or(false),
+            });
+        }
     }
-    println!("{:<4} {:<68} {:>9}", "#", "MODEL", "SIZE");
-    for (i, m) in models.iter().enumerate() {
-        let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-        let sz = m.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
-        let ext_tag = if m.get("external").and_then(|v| v.as_bool()).unwrap_or(false) {
-            " [linked]"
+    if !got_local && let Ok(list) = local_client.list_models().await {
+        for name in list {
+            entries.push(CatalogEntry {
+                provider: "local".to_string(),
+                category: local_cat.clone(),
+                base_url: local_url.to_string(),
+                model: name,
+                size_bytes: None,
+                external: false,
+            });
+        }
+    }
+
+    // 2. Configured remote/corporate/AWS/Azure gateway providers from ~/.nk/config.json.
+    for (pname, pcfg) in &cfg.providers {
+        let cat = pcfg.category_label(pname);
+        let models = if !pcfg.models.is_empty() {
+            pcfg.models.clone()
+        } else if let Ok(c) = NkClient::from_provider(pname.clone(), pcfg.clone()) {
+            c.list_models().await.unwrap_or_default()
         } else {
-            ""
+            Vec::new()
         };
-        println!("{:<4} {:<68} {:>6.2} GB{ext_tag}", i + 1, name, sz);
+        for m in models {
+            entries.push(CatalogEntry {
+                provider: pname.clone(),
+                category: cat.clone(),
+                base_url: pcfg.base_url.clone(),
+                model: m,
+                size_bytes: None,
+                external: false,
+            });
+        }
     }
+
+    entries
+}
+
+/// Print unified, continuously-numbered `[1]..[N]` models grouped by provider category.
+pub fn print_categorized_models(
+    entries: &[CatalogEntry],
+    active_provider: Option<&str>,
+    active_model: Option<&str>,
+) {
+    if entries.is_empty() {
+        println!(
+            "{}",
+            theme::warn_msg(
+                "No models found. Run `nk pull <spec>`, `nk scan`, or `nk provider add <name> --url ... --discover`."
+            )
+        );
+        return;
+    }
+
+    let mut last_provider: Option<&str> = None;
+    for (i, e) in entries.iter().enumerate() {
+        if last_provider != Some(e.provider.as_str()) {
+            if last_provider.is_some() {
+                println!();
+            }
+            println!(
+                "{} {}",
+                theme::paint(&format!("{BOLD}{CYAN}"), &e.category),
+                theme::paint(GRAY, &format!("· {}", e.base_url))
+            );
+            last_provider = Some(e.provider.as_str());
+        }
+        let is_active = active_provider == Some(e.provider.as_str())
+            && active_model == Some(e.model.as_str());
+        let mark = if is_active {
+            theme::paint(GREEN, "*")
+        } else {
+            " ".to_string()
+        };
+        let display_name = if e.provider == "local" {
+            e.model.clone()
+        } else {
+            format!("{}/{}", e.provider, e.model)
+        };
+        let suffix = match (e.size_bytes, e.external) {
+            (Some(sz), true) => format!(
+                "  {:>6.2} GB {}",
+                sz as f64 / (1024.0 * 1024.0 * 1024.0),
+                theme::paint(CYAN, "[linked]")
+            ),
+            (Some(sz), false) => format!("  {:>6.2} GB", sz as f64 / (1024.0 * 1024.0 * 1024.0)),
+            (None, _) => String::new(),
+        };
+        println!("  {mark} [{:>2}] {display_name}{suffix}", i + 1);
+    }
+}
+
+pub async fn cmd_list_remote(url: &str) -> Result<(), String> {
+    let cfg = config::load_config();
+    let entries = collect_all_models(&cfg, url).await;
+    if entries.is_empty() && cfg.providers.is_empty() {
+        // Preserve clear error when :8205 is unreachable and no remote providers are configured.
+        let client = NkClient::new(url.to_string());
+        let _ = client.get_json("/api/tags").await?;
+    }
+    let def_prov = cfg.default_provider.as_deref().or(Some("local"));
+    let def_model = if def_prov == Some("local") {
+        cfg.default_model.as_deref()
+    } else {
+        def_prov
+            .and_then(|p| cfg.providers.get(p))
+            .and_then(|pc| pc.default_model.as_deref())
+    };
+    print_categorized_models(&entries, def_prov, def_model);
     Ok(())
 }
 
@@ -407,6 +535,9 @@ pub struct ProviderAddArgs {
     /// Provider kind: `openai-compat` (default) or `nulkast`
     #[arg(long = "type", default_value = "openai-compat")]
     pub kind: String,
+    /// Optional friendly category label for `/list` & `nk list` (e.g. `AWS Bedrock`, `Acme Corp Gateway`)
+    #[arg(long)]
+    pub label: Option<String>,
     /// Env var holding API key / Bearer token (recommended over --api-key)
     #[arg(long)]
     pub api_key_env: Option<String>,
@@ -452,6 +583,12 @@ pub struct ProviderAddArgs {
     /// Send `reasoning_effort` in chat payloads (off by default for strict gateways)
     #[arg(long, default_value_t = false)]
     pub send_reasoning_effort: bool,
+    /// Optional default sampling temperature (`0.0`..=`2.0`) for this provider
+    #[arg(long = "temp", alias = "temperature")]
+    pub temp: Option<String>,
+    /// Omit `temperature` from chat payloads (required by OpenAI/Azure o-series & strict reasoning gateways)
+    #[arg(long, default_value_t = false)]
+    pub no_temperature: bool,
     /// Set this provider as the default in ~/.nk/config.json
     #[arg(long, default_value_t = false)]
     pub set_default: bool,
@@ -543,6 +680,7 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                 name,
                 url,
                 kind,
+                label,
                 api_key_env,
                 api_key,
                 auth_cmd,
@@ -558,6 +696,8 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                 models,
                 use_max_completion_tokens,
                 send_reasoning_effort,
+                temp,
+                no_temperature,
                 set_default,
                 discover,
             } = *boxed;
@@ -574,8 +714,13 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                 Some(raw) => parse_ctx_value(raw)?,
                 None => None,
             };
+            let prov_temp = match temp.as_deref() {
+                Some(raw) => parse_temperature(raw)?,
+                None => None,
+            };
             let pcfg = ProviderConfig {
                 kind: kind.trim().to_string(),
+                label,
                 base_url: url.trim().trim_end_matches('/').to_string(),
                 api_key_env,
                 api_key,
@@ -593,6 +738,8 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                 send_reasoning_effort: if send_reasoning_effort { Some(true) } else { None },
                 include_usage: None,
                 use_max_completion_tokens: if use_max_completion_tokens { Some(true) } else { None },
+                temperature: prov_temp,
+                send_temperature: if no_temperature { Some(false) } else { None },
             };
             let mut cfg = config::load_config();
             cfg.providers.insert(clean_name.to_string(), pcfg);

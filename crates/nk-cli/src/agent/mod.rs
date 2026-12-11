@@ -61,6 +61,10 @@ pub struct AgentArgs {
     #[arg(long)]
     pub effort: Option<String>,
 
+    /// Sampling temperature (`0.0`..=`2.0`, or `default`; default: `0.4`)
+    #[arg(long = "temp", alias = "temperature")]
+    pub temp: Option<String>,
+
     /// Max agent tool-call steps per turn (default: 100; 0 = unlimited)
     #[arg(long)]
     pub max_steps: Option<usize>,
