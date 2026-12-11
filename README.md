@@ -1,5 +1,7 @@
 # NulKast-LLM
 
+[![NulKast-LLM CI](https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-llm/actions/workflows/ci.yml/badge.svg)](https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-llm/actions/workflows/ci.yml)
+
 > **⚠️ VIBE-CODED EXPERIMENTAL PROJECT — USE AT YOUR OWN RISK ⚠️**
 >
 > **NulKast-LLM is an experimental, AI-assisted ("vibe-coded") project.**
@@ -17,24 +19,25 @@ A **from-scratch, modular Rust local LLM inference engine, model hub, OpenAI/Oll
   - **GGML quantized math** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) and 64-byte-aligned zero-allocation `ScratchArena` (`nk-core`).
   - **NkStream GPU-Resident CUDA Backend (`nk-backend-cuda`):**
     - Dynamically loads `libcuda.so.1` at runtime (zero link-time CUDA SDK bloat) with embedded `compute_80` PTX + automatic PTX version fallback (compatible from Ampere RTX 30xx / RTX A3000+ through Ada, Hopper, and Blackwell `sm_120+`).
-    - **CUDA Graphs + Tensor Core Prefill + `dp4a` Decode:** CUDA Graph decode capture, WMMA FP16 Tensor Core prefill GEMM, FlashAttention-2 Tensor Core, `cp.async` Split-K GEMM, `dp4a` `Q4_K`/`Q6_K` decode, and Split-K FlashDecoding for long contexts.
+    - **CUDA Graphs + Tensor Core Prefill + `dp4a` Decode:** CUDA Graph decode capture, WMMA FP16 Tensor Core prefill GEMM (including zero-spill native `Q5_0` decode & FP16-TC prefill for non-256-multiple dims), FlashAttention-2 Tensor Core, `cp.async` Split-K GEMM, `dp4a` `Q4_K`/`Q6_K`/`Q8_0` decode, mixed-quant `IQ4_XS`/`Q5_K`/`Q6_K` MoE, and Split-K FlashDecoding for long contexts.
     - **Hadamard-Rotated `Q8_0` KV Cache + Tiled FlashAttention:** Orthogonal Walsh-Hadamard rotation spreads activation outliers before `int8` KV quantization (**4× smaller KV VRAM** vs F32, **2× smaller** than FP16, faster long-context reads).
     - **Engine-Level Streaming KV Compaction (Attention-Sink + SnapKV Heavy-Hitter):** Automatically compacts full-attention KV caches in VRAM (`kv_score_attn_q8` + `kv_compact_gather_q8`) whenever prompts or long generations exceed `max_seq` (preserving attention sinks, top-K heavy hitters, and the recent sliding window while keeping Qwen3.5's O(1) DeltaNet SSM states intact — zero overhead during normal decoding).
     - **Auto VRAM Budget + Dual-Stream Async Ping-Pong Layer Streaming:** Automatically queries `cuMemGetInfo_v2`, pins Tier-0 layers in VRAM, and streams any overflow layers from pinned host RAM (`cuMemAllocHost_v2`) over a non-blocking `copy_stream` into a 2-slot VRAM ping-pong ring overlapped with `compute_stream` (zero manual `-ngl` guesswork).
   - **Portable Vulkan 1.2 SPIR-V GPU Backend (`nk-backend-vulkan`):**
-    - Zero extra Cargo dependencies — dynamically loads `libvulkan.so.1` via `dlopen`, queries exact hardware `subgroupSize` (`vkGetPhysicalDeviceProperties2`), and embeds 30 validated SPIR-V 1.2 compute shaders (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, zero-barrier subgroup FlashAttention `attn_gqa_q8`, `kv_append_q8`, `kv_compact`, `rmsnorm`, `qk_norm`, `rope`, `deltanet_step`, `argmax`, plus full `Qwen4-35B-A3B` Hyper-Connections, PLE/Engram, Sparse `Q4_K` MoE, and QSA sparse attention).
+    - Zero extra Cargo dependencies — dynamically loads `libvulkan.so.1` via `dlopen`, queries exact hardware `subgroupSize` (`vkGetPhysicalDeviceProperties2`), and embeds 31 validated SPIR-V 1.2 compute shaders (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, zero-barrier subgroup FlashAttention `attn_gqa_q8`, `kv_append_q8`, `kv_compact`, `rmsnorm`, `qk_norm`, `rope`, `deltanet_step`, `argmax`, plus full `Qwen4-35B-A3B` Hyper-Connections, PLE/Engram, Sparse `Q4_K` MoE, and QSA sparse attention).
     - Vectorized `8×4` register-blocked `shared vec4` tiled GEMM (`BM=64 × BN=32 × BK=32`) for prefill, barrier-free `gpu_matvec_dual_raw`, 64 MiB chunked zero-copy Hybrid Tier-0/Tier-1 streaming, persistently-mapped zero-submit `decode_staging`, and subgroup-size-agnostic decode GEMV (`subgroupSize = 8/16/32/64`). Verified token-for-token parity across `SmolLM2-135M`, `Qwen2.5-0.5B`, `Qwen3.5-9B` (Full & Hybrid), `Devstral-Small-2-24B` (Full & Hybrid), and `Qwen4-35B-A3B` (Hybrid GPU+CPU MoE), beating `llama.cpp` Vulkan on prefill (`+52%` to `+150%`) and decode (`+4%` to `+12%`).
     - Automatic backend selection (`auto`) chooses `CUDA → hardware Vulkan GPU → CPU` (skipping software `llvmpipe` unless explicitly forced with `--backend vulkan` or `NULKAST_VULKAN_ALLOW_SW=1`).
   - **Supported Architectures (`nk-model`):** Llama 2/3, Mistral / **Mistral 3 (`Devstral-Small-2-24B`)**, Qwen2/2.5, Qwen3 (QK-Norm), **Qwen3.5 (`qwen35` Hybrid Gated DeltaNet SSM + Gated Attention)**, **Qwen4 / Qwen3.5-35B-A3B Hybrid GPU + AVX-VNNI MoE** (with Split-K sparse QSA CUDA graphs & `turn_checkpoint` KV reuse), Gemma, and Phi-3.
   - **BPE & SentencePiece Tokenizer (`nk-tokenizer`):** Native `minijinja` Jinja2 GGUF `chat_template` renderer with ChatML, Llama 3, and fallback dialects, plus preserved `<think>` and `<tool_call>` tags.
-- **Universal Model Hub (`nk-hub`):**
-  - Pull models directly from **Ollama OCI Registry** (`ollama:smollm2:135m`) or **Hugging Face Hub** (`hf:org/repo[:file.gguf]`) with resumable downloads, concurrent pull jobs, live Model Explorer sync, SHA-256 content-addressed blobs, and a SQLite WAL catalog.
+- **Universal Model Hub & External Cache Scanner (`nk-hub`):**
+  - Pull models directly from **Ollama OCI Registry** (`ollama:smollm2:135m`) or **Hugging Face Hub** (`hf:org/repo[:file.gguf]`, incl. multi-shard GGUFs) with resumable downloads, concurrent pull jobs, live Model Explorer sync, SHA-256 content-addressed blobs, and a SQLite WAL catalog.
+  - **Zero-Copy External Cache Scanner (`nk scan` / `POST /api/scan`):** Automatically locates and links existing GGUF models downloaded by **`llama.cpp`** (`$LLAMA_CACHE`, `~/.cache/llama.cpp`, Windows `%LOCALAPPDATA%\llama.cpp`), **Hugging Face Hub**, **Ollama**, **LM Studio**, and custom `$NULKAST_EXTERNAL_DIRS` — mounted read-only (`:ro`) by `./setup.sh` with strict unlink safety (`nk rm` / `DELETE /api/delete` unregisters only and **never deletes external cache files**).
 - **Drop-In Server & Zero-CDN Web UI (`nk-server`, port `8205`):**
   - **OpenAI API** (`/v1/models`, `/v1/chat/completions` with SSE `stream: true` + `tools`/`tool_calls` + live prefill progress).
   - **Ollama API** (`/api/tags`, `/api/show`, `/api/pull`, `/api/delete`, `/api/chat`, `/api/generate`).
-  - **Local Web UI** (`http://localhost:8205`): 100% local Vanilla ES modules — Model Explorer, Concurrent Pull Jobs, Chat Playground, and Installed Model Manager.
+  - **Local Web UI** (`http://localhost:8205`): 100% local Vanilla ES modules — Model Explorer, Concurrent Pull Jobs, Chat Playground, Engine & Arena, and Installed Model Manager (with 1-click **Scan Local / llama.cpp Caches** & safe **Unlink**).
 - **Interactive Local Coding Agent CLI (`nk`):**
-  - Modular CLI architecture (`tools/nk_cli/`: `config`, `terminal`, `client`, `diagnostics`, `skills`, `subagent`, `repl`) with persistent default model (`~/.nk/config.json`), lazy-loaded `SKILL.md` skills (`~/.nk/skills/`, `.nk/skills/`), and isolated subagents (`research`, `worker`, and custom `.nk/agents/*.md`) that return compact summaries to keep main context lean.
+  - Pure native Rust CLI architecture (`crates/nk-cli/src/agent/`: `config`, `dock`, `client`, `commands`, `tools`, `session`, `checkpoints`, `repl`) with persistent default model (`~/.nk/config.json`), lazy-loaded `SKILL.md` skills (`~/.nk/skills/`, `.nk/skills/`), and isolated subagents (`research`, `worker`, and custom `.nk/agents/*.md`) that return compact summaries to keep main context lean.
   - Sandboxed workspace tools (`list_dir`, `read_file`, `write_file`, `edit_file` with diffs & `/undo`, `grep_search`, `run_command` with `[y/n/always]` approval or `-y`/`--yolo` auto-approve + automatic Python `jq` fallback when host `jq` is missing, `web_fetch` with `json_path` & HTML stripping, `create_document`, `load_skill`, `spawn_agent`) plus lossless recall tools (`search_history`, `read_turn`).
   - Interactive UX: instant `Esc` / `Ctrl-C` turn cancellation (returns cleanly to prompt), proper readline line-wrapping + multi-line input (`\` continuation and `"""..."""` blocks), VRAM-fit badges (`[100% GPU]`, `[Hybrid GPU+RAM]`, `[CPU]`), and one-command `nk doctor` GPU/bottleneck diagnostics.
   - Two-tier lossless-feel compaction: dynamic server context-window sync, **Prefix-Pinned** layout (never invalidates VRAM system+tools prefix cache), live `WorkingSet` file-read deduplication, salience-aware `/shake`, structured 7-section `/compact [--llm]` (with automatic Error→Fix & Constraint capture), Aider-style `/map`, `/btw` side tangents, and SQLite WAL + **FTS5** session recall (`/history`, `/turn`, `/sessions`, `/resume`, `/export`).
@@ -153,10 +156,13 @@ nk doctor [model|#]
 nk pull ollama:smollm2:135m
 nk pull hf:Qwen/Qwen2.5-Coder-3B-Instruct-GGUF
 
-# List installed models, inspect GGUF metadata, or remove a model (unloads VRAM immediately)
+# List installed models, scan external llama.cpp/HF/Ollama/LM Studio caches, inspect GGUF metadata, or remove/unlink
 nk list
+nk scan                     # Auto-locate & zero-copy link external GGUF caches (llama.cpp, HF, Ollama, LM Studio)
+nk scan --dry-run           # Preview discovered models without modifying catalog.db
+nk scan --path /custom/dir  # Scan an additional custom GGUF directory
 nk info <model>
-nk rm <#|model_name>        # alias: nk delete
+nk rm <#|model_name>        # Unloads VRAM; deletes managed blobs, safely unlinks external caches without deleting files
 
 # Server & hardware utilities
 nk diag                     # Active backend, NkStream VRAM tiering, and prefix cache stats
@@ -280,6 +286,7 @@ curl http://localhost:8205/api/chat \
 | `/v1/chat/completions` | `POST` | OpenAI chat completions (SSE streaming, `tools`/`tool_calls`, `response_format` `json_object`/`json_schema`, GBNF `grammar`, `image_url`, `nk_status`, `nk_perf`) |
 | `/api/tags`, `/api/show`, `/api/pull`, `/api/delete`, `/api/chat`, `/api/generate` | Various | Ollama-compatible endpoints |
 | `/api/discover`, `/api/discover/sync` | `GET` / `POST` | Model Explorer catalog & live HF/Ollama sync |
+| `/api/scan` | `GET` / `POST` | Scan external GGUF caches (`llama.cpp`, HF, Ollama, LM Studio, custom paths); `GET` dry-run, `POST` zero-copy link |
 | `/api/jobs`, `/api/jobs/pull`, `/api/jobs/clear` | `GET` / `POST` / `DELETE` | Concurrent background model pull manager |
 
 ---
@@ -300,6 +307,8 @@ curl http://localhost:8205/api/chat \
 | `NULKAST_PORT` | `8205` | HTTP server port |
 | `NULKAST_HOST` | `0.0.0.0` | HTTP bind address |
 | `NULKAST_DATA_DIR` | `/data/models` | Content-addressed model blobs + SQLite WAL catalog path |
+| `LLAMA_CACHE` | *(auto: `~/.cache/llama.cpp`)* | External `llama.cpp` cache path auto-mounted read-only by `./setup.sh` and scanned by `nk scan` |
+| `NULKAST_EXTERNAL_DIRS` | *(auto-detected)* | Colon-separated extra host/container GGUF directories mounted `:ro` into `/data/external` and scanned by `nk scan` |
 | `HF_TOKEN` | *(unset)* | Optional Hugging Face token for gated/private GGUF repositories |
 
 ---
@@ -317,25 +326,39 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full dependency graph a
 | `nk-backend` | `ComputeBackend` & optional `GpuBackend` hardware abstraction traits |
 | `nk-backend-cpu` | AVX2+FMA+F16C SIMD kernels + 4-wide batched GEMM + Rayon pool |
 | `nk-backend-cuda` | Runtime `libcuda.so.1` driver loader + PTX kernels + VRAM weight cache |
-| `nk-backend-vulkan` | Zero-bloat dynamic `libvulkan.so.1` + 30 embedded SPIR-V 1.2 compute shaders (`GpuBackend`, incl. `qwen4exp`) |
+| `nk-backend-vulkan` | Zero-bloat dynamic `libvulkan.so.1` + 31 embedded SPIR-V 1.2 compute shaders (`GpuBackend`, incl. `qwen4exp`) |
 | `nk-model` | Transformer + Qwen3.5 Hybrid DeltaNet SSM runtime, GPU-resident loop, prefix cache, O(N) Sampler |
-| `nk-hub` | Ollama OCI + Hugging Face async downloader & SQLite WAL catalog |
-| `nk-server` | Axum HTTP/SSE server (`:8205`) serving OpenAI, Ollama, Discovery, Jobs, and Web UI |
-| `nk-cli` | Unified `nk` Rust binary (`pull`, `list`, `rm`, `info`, `run`, `serve`) |
+| `nk-hub` | Ollama OCI + Hugging Face async downloader, external GGUF cache scanner (`llama.cpp`/HF/Ollama/LM Studio), & SQLite WAL catalog |
+| `nk-server` | Axum HTTP/SSE server (`:8205`) serving OpenAI, Ollama, Discovery, Scan, Jobs, and Web UI |
+| `nk-cli` | Unified native Rust `nk` binary (`pull`, `list`, `scan`, `rm`, `info`, `run`, `serve`, interactive coding agent REPL) |
 
 ---
 
-## Testing & Development (Docker-First)
+## Testing & Regression Harness (GitHub CI + Local Hardware)
 
-All Rust builds, tests, and linters run inside Docker via `Makefile`:
+NulKast-LLM splits automated verification cleanly between **GitHub Actions CI** (runs on every push & PR with zero GPU cost) and a **Local Hardware-Only Regression Suite** (runs CUDA `sm_120`, `nvcc`/`ptxas`, and large real-model throughput floors that GitHub runners cannot execute).
+
+### Tier 1: GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))
+Runs automatically in 4 parallel jobs on `ubuntu-latest`:
+1. **Arch DAG, QA, Setup & CUDA PTX Guard** — `tools/nk_dev.py qa` (crate DAG, forbidden deps, `SAFETY:` comments, zero-CDN), `bash -n setup.sh`, deterministic fixture generation, and `tools/verify_ptx_and_shaders.py --ptx-only` (verifies `.target sm_80` + 100% symbol match across `nk_kernels.cu`, `nk_kernels.ptx`, and Rust `get_fn()` hooks).
+2. **Workspace Clippy & 12-Crate Unit/Parity Tests** — `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace`.
+3. **Ephemeral Server, Scanner & Exhaustive CLI/PTY Matrix** — `python3 tools/test_harness.py --ci`: spawns an ephemeral CPU `nk serve`, verifies external `llama.cpp` scan/link, idempotency, real non-stream + SSE inference, safe unlink (external `.gguf` preserved), and Layer 6 (8/8 subcommands, 12/12 flags, 30/30 slash commands, 6/6 workspace tools, approval prompts, hotkeys, and `POLLHUP` anti-zombie exit).
+4. **Vulkan SPIR-V 1.2 Shaders & Software Vulkan Parity** — compiles & `spirv-val` validates all 31 `.comp` + `.spv` shaders and runs `NULKAST_VULKAN_ALLOW_SW=1 cargo test -p nk-backend-vulkan` on Mesa `llvmpipe`.
+
+### Tier 2: Local Development & GPU Regression Suite (Docker-First)
+All local Rust builds, linters, and GPU regression checks run via `Makefile`:
 
 ```bash
-make summary      # Compact workspace crate & LOC overview
-make qa           # Pre-flight architecture DAG, SAFETY comment, zero-CDN & fixture gate
-make test         # Rust unit + SIMD/batched-prefill/GPU parity tests inside Docker
-make clippy       # Strict Clippy check (`-D warnings`)
-make test-all     # Full 5-layer test & live benchmark harness (`tools/test_harness.py`)
-make perf-report  # View benchmark ledger history
+make summary          # Compact workspace crate & LOC overview
+make qa               # Pre-flight architecture DAG, SAFETY comment, zero-CDN & fixture gate
+make test             # Rust unit + SIMD/batched-prefill parity tests inside Docker
+make clippy           # Strict Clippy check (`-D warnings`)
+make test-ci          # Run the exact GitHub CI PTX/shader + ephemeral E2E + CLI/PTY harness locally
+make test-local       # Local hardware-only GPU suite (~37s): nvcc/ptxas 0-spill (sm_86+sm_120),
+                      #   live RTX 5080 CUDA parity, live :8205 E2E/PTY, fast GPU throughput guard
+make test-local-full  # Same + Qwen3.5-9B & Qwen4-35B-A3B Unsloth UD-Q4_K_M throughput regression floors
+make test-all         # Full 6-layer local test harness (`tools/test_harness.py`)
+make perf-report      # View SQLite WAL benchmark ledger history (`fixtures/perf_ledger.db`)
 ```
 
 ### Recompiling CUDA Kernels (`nk_kernels.cu` → `nk_kernels.ptx`)
