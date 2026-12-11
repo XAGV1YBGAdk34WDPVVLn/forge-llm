@@ -21,6 +21,10 @@ pub struct AgentArgs {
     #[arg(long, env = "NULKAST_URL", default_value = "http://127.0.0.1:8205")]
     pub url: String,
 
+    /// Named model provider from ~/.nk/config.json (e.g. `local`, `corp`, `azure`)
+    #[arg(long, env = "NULKAST_PROVIDER")]
+    pub provider: Option<String>,
+
     /// Model name (defaults to saved ~/.nk/config.json default_model or first installed model)
     #[arg(short = 'm', long)]
     pub model: Option<String>,

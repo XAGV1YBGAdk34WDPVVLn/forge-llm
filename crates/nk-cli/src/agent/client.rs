@@ -1,10 +1,18 @@
-//! Async HTTP + SSE streaming client for the local NulKast-LLM server (`:8205`).
+//! Async HTTP + SSE streaming client for local NulKast-LLM (`:8205`) and corporate/remote
+//! OpenAI-compatible model gateways (with Bearer/custom headers, `auth_cmd` SSO token refresh,
+//! internal Root CA PEM bundles, and strict-schema payload adaptation).
 
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
+
+use super::config::ProviderConfig;
 
 #[derive(Debug, Clone)]
 pub struct ToolCallDelta {
@@ -31,29 +39,234 @@ pub struct StreamTurnResult {
 }
 
 #[derive(Debug, Clone)]
+struct CachedAuth {
+    token: Option<String>,
+    extra_headers: BTreeMap<String, String>,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
 pub struct NkClient {
+    provider: ProviderConfig,
     base_url: String,
     http: reqwest::Client,
+    auth_cache: Arc<Mutex<Option<CachedAuth>>>,
 }
 
 impl NkClient {
     pub fn new(base_url: String) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
+        let provider = ProviderConfig::local_nulkast(&base_url);
+        Self::from_provider("local".to_string(), provider).unwrap_or_else(|_| Self {
+            provider: ProviderConfig::local_nulkast(&base_url),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            http: reqwest::Client::new(),
+            auth_cache: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn from_provider(_provider_name: String, provider: ProviderConfig) -> Result<Self, String> {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(4);
+
+        // Load corporate/internal Root CA PEM bundle when configured (or via SSL_CERT_FILE / REQUESTS_CA_BUNDLE).
+        let ca_path = provider
+            .ca_cert_path
+            .clone()
+            .or_else(|| std::env::var("SSL_CERT_FILE").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| std::env::var("REQUESTS_CA_BUNDLE").ok().filter(|s| !s.trim().is_empty()));
+        if let Some(ref pem_path) = ca_path {
+            let p = Path::new(pem_path);
+            if p.is_file() {
+                let bytes = std::fs::read(p)
+                    .map_err(|e| format!("failed to read CA bundle `{pem_path}`: {e}"))?;
+                let certs = reqwest::Certificate::from_pem_bundle(&bytes)
+                    .map_err(|e| format!("invalid PEM CA bundle `{pem_path}`: {e}"))?;
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            } else if provider.ca_cert_path.is_some() {
+                return Err(format!("configured ca_cert_path `{pem_path}` does not exist"));
+            }
+        }
+
+        let http = builder
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
+            .map_err(|e| format!("failed to initialize HTTP client: {e}"))?;
+        let base_url = provider.base_url.trim_end_matches('/').to_string();
+        Ok(Self {
+            provider,
+            base_url,
             http,
+            auth_cache: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn is_local_nulkast(&self) -> bool {
+        self.provider.is_local_nulkast()
+    }
+
+    fn invalidate_auth_cache(&self) {
+        if let Ok(mut g) = self.auth_cache.lock() {
+            *g = None;
         }
     }
 
+    fn resolve_auth_headers(&self, force_refresh: bool) -> Result<HeaderMap, String> {
+        let mut hmap = HeaderMap::new();
+        for (k, v) in &self.provider.headers {
+            let hn = HeaderName::from_bytes(k.trim().as_bytes())
+                .map_err(|e| format!("invalid header name `{k}`: {e}"))?;
+            let hv = HeaderValue::from_str(v.trim())
+                .map_err(|e| format!("invalid header value for `{k}`: {e}"))?;
+            hmap.insert(hn, hv);
+        }
+
+        let mut token: Option<String> = None;
+        if let Some(ref cmd_str) = self.provider.auth_cmd {
+            let cached = if !force_refresh {
+                self.auth_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|c| Instant::now() < c.expires_at)
+            } else {
+                None
+            };
+            let auth = if let Some(c) = cached {
+                c
+            } else {
+                let out = Command::new("sh")
+                    .arg("-c")
+                    .arg(cmd_str)
+                    .output()
+                    .map_err(|e| format!("failed to run auth_cmd `{cmd_str}`: {e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!(
+                        "auth_cmd `{cmd_str}` exited with {}: {}",
+                        out.status,
+                        stderr.trim()
+                    ));
+                }
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let mut parsed_tok: Option<String> = None;
+                let mut extra = BTreeMap::new();
+                let mut ttl_secs: u64 = 300;
+                if raw.starts_with('{')
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                {
+                    if let Some(t) = val
+                        .get("token")
+                        .or_else(|| val.get("access_token"))
+                        .or_else(|| val.get("api_key"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        parsed_tok = Some(t.to_string());
+                    }
+                    if let Some(obj) = val.get("headers").and_then(|v| v.as_object()) {
+                        for (hk, hv) in obj {
+                            if let Some(vs) = hv.as_str() {
+                                extra.insert(hk.clone(), vs.to_string());
+                            }
+                        }
+                    }
+                    if let Some(exp) = val.get("expires_in").and_then(|v| v.as_u64()) {
+                        ttl_secs = exp.saturating_sub(30).max(10);
+                    }
+                } else if !raw.is_empty() {
+                    parsed_tok = Some(raw);
+                }
+                let entry = CachedAuth {
+                    token: parsed_tok,
+                    extra_headers: extra,
+                    expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                };
+                if let Ok(mut g) = self.auth_cache.lock() {
+                    *g = Some(entry.clone());
+                }
+                entry
+            };
+            for (k, v) in auth.extra_headers {
+                let hn = HeaderName::from_bytes(k.trim().as_bytes())
+                    .map_err(|e| format!("invalid auth_cmd header `{k}`: {e}"))?;
+                let hv = HeaderValue::from_str(v.trim())
+                    .map_err(|e| format!("invalid auth_cmd header value for `{k}`: {e}"))?;
+                hmap.insert(hn, hv);
+            }
+            token = auth.token;
+        }
+
+        if token.is_none()
+            && let Some(ref env_var) = self.provider.api_key_env
+            && let Ok(val) = std::env::var(env_var)
+            && !val.trim().is_empty()
+        {
+            token = Some(val.trim().to_string());
+        }
+        if token.is_none()
+            && let Some(ref raw_key) = self.provider.api_key
+            && !raw_key.trim().is_empty()
+        {
+            token = Some(raw_key.trim().to_string());
+        }
+
+        if let Some(tok) = token {
+            let hdr_name_str = self
+                .provider
+                .auth_header
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Authorization");
+            let prefix = match self.provider.auth_prefix.as_deref() {
+                Some(p) => p,
+                None if hdr_name_str.eq_ignore_ascii_case("Authorization") => "Bearer ",
+                None => "",
+            };
+            let full_val = if !prefix.is_empty() && !tok.starts_with(prefix) {
+                format!("{prefix}{tok}")
+            } else {
+                tok
+            };
+            let hn = HeaderName::from_bytes(hdr_name_str.as_bytes())
+                .map_err(|e| format!("invalid auth_header `{hdr_name_str}`: {e}"))?;
+            let hv = HeaderValue::from_str(&full_val)
+                .map_err(|e| format!("invalid auth header value: {e}"))?;
+            hmap.insert(hn, hv);
+        }
+
+        Ok(hmap)
+    }
+
     pub async fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
-        let url = format!("{}{path}", self.base_url);
-        let resp = self.http.get(&url).send().await.map_err(|e| e.to_string())?;
+        let url = self.provider.endpoint_url(path, None);
+        let headers = self.resolve_auth_headers(false)?;
+        let mut resp = self
+            .http
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self.provider.auth_cmd.is_some() {
+            self.invalidate_auth_cache();
+            let headers2 = self.resolve_auth_headers(true)?;
+            resp = self
+                .http
+                .get(&url)
+                .headers(headers2)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         if !resp.status().is_success() {
             return Err(format!("HTTP {} on {path}", resp.status()));
         }
@@ -61,10 +274,12 @@ impl NkClient {
     }
 
     pub async fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let url = format!("{}{path}", self.base_url);
+        let url = self.provider.endpoint_url(path, None);
+        let headers = self.resolve_auth_headers(false)?;
         let resp = self
             .http
             .post(&url)
+            .headers(headers)
             .json(body)
             .send()
             .await
@@ -78,10 +293,12 @@ impl NkClient {
     }
 
     pub async fn delete_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let url = format!("{}{path}", self.base_url);
+        let url = self.provider.endpoint_url(path, None);
+        let headers = self.resolve_auth_headers(false)?;
         let resp = self
             .http
             .delete(&url)
+            .headers(headers)
             .json(body)
             .send()
             .await
@@ -93,14 +310,45 @@ impl NkClient {
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>, String> {
-        let val = self.get_json("/v1/models").await?;
-        let mut names = Vec::new();
-        if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
-            for m in arr {
-                if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
-                    names.push(id.to_string());
+        let url = self
+            .provider
+            .endpoint_url("/v1/models", self.provider.models_path.as_deref());
+        let headers = self.resolve_auth_headers(false)?;
+        let resp_res = self.http.get(&url).headers(headers).send().await;
+        let resp = match resp_res {
+            Ok(mut r) => {
+                if r.status() == reqwest::StatusCode::UNAUTHORIZED && self.provider.auth_cmd.is_some() {
+                    self.invalidate_auth_cache();
+                    let headers2 = self.resolve_auth_headers(true)?;
+                    r = self
+                        .http
+                        .get(&url)
+                        .headers(headers2)
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?;
                 }
+                r
             }
+            Err(e) => {
+                if !self.provider.models.is_empty() {
+                    return Ok(self.provider.models.clone());
+                }
+                return Err(e.to_string());
+            }
+        };
+
+        if !resp.status().is_success() {
+            if !self.provider.models.is_empty() {
+                return Ok(self.provider.models.clone());
+            }
+            return Err(format!("HTTP {} listing models at {url}", resp.status()));
+        }
+
+        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let mut names = extract_model_ids(&val);
+        if names.is_empty() && !self.provider.models.is_empty() {
+            names = self.provider.models.clone();
         }
         Ok(names)
     }
@@ -129,22 +377,33 @@ impl NkClient {
             "model": model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
             "stream": true
         });
+        if self.provider.should_use_max_completion_tokens() {
+            payload["max_completion_tokens"] = serde_json::json!(max_tokens);
+        } else {
+            payload["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if self.provider.should_include_usage() {
+            payload["stream_options"] = serde_json::json!({"include_usage": true});
+        }
         if let Some(t) = tools
             && !t.is_empty()
         {
             payload["tools"] = serde_json::Value::Array(t.to_vec());
         }
-        if let Some(eff) = reasoning_effort
+        if self.provider.should_send_reasoning_effort()
+            && let Some(eff) = reasoning_effort
             && !eff.is_empty()
         {
             payload["reasoning_effort"] = serde_json::Value::String(eff.to_string());
         }
 
-        let url = format!("{}/v1/chat/completions", self.base_url);
-        let send_fut = self.http.post(&url).json(&payload).send();
+        let url = self
+            .provider
+            .endpoint_url("/v1/chat/completions", self.provider.chat_path.as_deref());
+        let headers = self.resolve_auth_headers(false)?;
+        let send_fut = self.http.post(&url).headers(headers).json(&payload).send();
         tokio::pin!(send_fut);
         let mut resp = loop {
             if cancel.load(Ordering::Relaxed) {
@@ -165,6 +424,18 @@ impl NkClient {
                 }
             }
         };
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self.provider.auth_cmd.is_some() {
+            self.invalidate_auth_cache();
+            let headers2 = self.resolve_auth_headers(true)?;
+            resp = self
+                .http
+                .post(&url)
+                .headers(headers2)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("failed to connect to {}: {e}", self.base_url))?;
+        }
         if !resp.status().is_success() {
             let st = resp.status();
             let txt = resp.text().await.unwrap_or_default();
@@ -448,9 +719,12 @@ impl NkClient {
             } else {
                 "unexpectedly mid-response"
             };
-            return Err(format!(
-                "server closed SSE stream {stage} (run `docker logs --tail 30 nulkast-llm-ui` — possible GPU OOM, CUDA fault, or container restart)"
-            ));
+            let hint = if self.is_local_nulkast() {
+                "run `docker logs --tail 30 nulkast-llm-ui` — possible GPU OOM, CUDA fault, or container restart"
+            } else {
+                "check corporate gateway availability, token expiry, or model access permissions"
+            };
+            return Err(format!("server closed SSE stream {stage} ({hint})"));
         }
 
         Ok(StreamTurnResult {
@@ -461,6 +735,43 @@ impl NkClient {
             cancelled,
         })
     }
+}
+
+/// Extract model IDs from OpenAI (`{"data":[{"id":...}]}`), Ollama (`{"models":[{"name":...}]}`),
+/// or raw array (`[{"id":...}]`) gateway responses.
+fn extract_model_ids(val: &serde_json::Value) -> Vec<String> {
+    let mut names = Vec::new();
+    let push_entry = |m: &serde_json::Value, out: &mut Vec<String>| {
+        if let Some(id) = m
+            .get("id")
+            .or_else(|| m.get("name"))
+            .or_else(|| m.get("model"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if !out.iter().any(|x| x == id) {
+                out.push(id.to_string());
+            }
+        } else if let Some(s) = m.as_str().filter(|s| !s.is_empty())
+            && !out.iter().any(|x| x == s)
+        {
+            out.push(s.to_string());
+        }
+    };
+    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+        for m in arr {
+            push_entry(m, &mut names);
+        }
+    } else if let Some(arr) = val.get("models").and_then(|d| d.as_array()) {
+        for m in arr {
+            push_entry(m, &mut names);
+        }
+    } else if let Some(arr) = val.as_array() {
+        for m in arr {
+            push_entry(m, &mut names);
+        }
+    }
+    names
 }
 
 #[allow(dead_code)]

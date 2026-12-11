@@ -1,14 +1,16 @@
 //! Host-mode HTTP subcommands (`nk diag`, `nk recommend`, `nk doctor`, `nk status`,
 //! `nk pull`, `nk list`, `nk rm`, `nk opencode-config`) talking directly to `:8205`.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use clap::{Args, Subcommand};
 use nk_hub::{ModelHub, ScanReport};
 
 use super::client::NkClient;
-use super::config::format_ctx_short;
+use super::config::{self, ProviderConfig, format_ctx_short, parse_ctx_value};
 use super::theme::{self, BOLD, CYAN, GRAY, GREEN, WHITE, YELLOW};
 
 pub async fn cmd_status(url: &str) -> Result<(), String> {
@@ -393,4 +395,293 @@ pub fn cmd_opencode_config(url: &str) {
         }
     });
     println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ProviderAddArgs {
+    /// Short provider name (e.g. `corp`, `azure`, `litellm`)
+    pub name: String,
+    /// Gateway base URL (e.g. `https://llm-gw.corp.internal/v1`)
+    #[arg(long)]
+    pub url: String,
+    /// Provider kind: `openai-compat` (default) or `nulkast`
+    #[arg(long = "type", default_value = "openai-compat")]
+    pub kind: String,
+    /// Env var holding API key / Bearer token (recommended over --api-key)
+    #[arg(long)]
+    pub api_key_env: Option<String>,
+    /// Static API key (prefer --api-key-env or --auth-cmd for corporate secrets)
+    #[arg(long)]
+    pub api_key: Option<String>,
+    /// Shell command printing a token or JSON `{"token":"...","headers":{...},"expires_in":900}`
+    #[arg(long)]
+    pub auth_cmd: Option<String>,
+    /// Custom auth header name (default `Authorization`, e.g. `api-key` for Azure)
+    #[arg(long)]
+    pub auth_header: Option<String>,
+    /// Custom auth header prefix (default `Bearer ` for Authorization, empty otherwise)
+    #[arg(long)]
+    pub auth_prefix: Option<String>,
+    /// Extra static HTTP header(s) as `Key=Value` (repeatable)
+    #[arg(short = 'H', long = "header")]
+    pub headers: Vec<String>,
+    /// Extra URL query param(s) as `key=value` (repeatable, e.g. `api-version=2024-10-21`)
+    #[arg(short = 'Q', long = "query")]
+    pub query_params: Vec<String>,
+    /// Custom chat completions path override
+    #[arg(long)]
+    pub chat_path: Option<String>,
+    /// Custom models listing path override
+    #[arg(long)]
+    pub models_path: Option<String>,
+    /// Path to corporate/internal Root CA PEM bundle
+    #[arg(long)]
+    pub ca_cert: Option<String>,
+    /// Context window for this gateway (e.g. `128k`, `200k`)
+    #[arg(long)]
+    pub ctx: Option<String>,
+    /// Default model ID for this provider
+    #[arg(long)]
+    pub default_model: Option<String>,
+    /// Explicit model ID(s) to seed into config (repeatable)
+    #[arg(long = "model")]
+    pub models: Vec<String>,
+    /// Send `max_completion_tokens` instead of `max_tokens`
+    #[arg(long, default_value_t = false)]
+    pub use_max_completion_tokens: bool,
+    /// Send `reasoning_effort` in chat payloads (off by default for strict gateways)
+    #[arg(long, default_value_t = false)]
+    pub send_reasoning_effort: bool,
+    /// Set this provider as the default in ~/.nk/config.json
+    #[arg(long, default_value_t = false)]
+    pub set_default: bool,
+    /// Query `/v1/models` immediately after adding and save discovered models
+    #[arg(long, default_value_t = false)]
+    pub discover: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ProviderSubcommand {
+    /// List configured local and corporate/remote gateway providers
+    List,
+    /// Add or update a named OpenAI-compatible gateway provider in ~/.nk/config.json
+    Add(Box<ProviderAddArgs>),
+    /// Query a provider's `/v1/models` endpoint and save discovered models into ~/.nk/config.json
+    Discover {
+        /// Provider name (e.g. `corp`)
+        name: String,
+    },
+    /// Set the default provider in ~/.nk/config.json (`local` or any configured provider)
+    Use {
+        /// Provider name (use `local` to switch back to local :8205)
+        name: String,
+    },
+    /// Remove a configured provider from ~/.nk/config.json
+    Rm {
+        /// Provider name to remove
+        name: String,
+    },
+}
+
+fn parse_kv_pairs(raw: &[String], flag_name: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        let Some((k, v)) = item.split_once('=').or_else(|| item.split_once(':')) else {
+            return Err(format!("invalid {flag_name} `{item}` (expected `Key=Value`)"));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() {
+            return Err(format!("empty key in {flag_name} `{item}`"));
+        }
+        map.insert(key.to_string(), val.to_string());
+    }
+    Ok(map)
+}
+
+pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result<(), String> {
+    match action {
+        ProviderSubcommand::List => {
+            let cfg = config::load_config();
+            let active = cfg.default_provider.as_deref().unwrap_or("local");
+            println!("{}", theme::paint(&format!("{BOLD}{CYAN}"), "Configured Providers (~/.nk/config.json)"));
+            let local_mark = if active == "local" || active == "nulkast" { "*" } else { " " };
+            println!(
+                "  {local_mark} {:<16} {:<14} {:<42} auth=none",
+                theme::paint(GREEN, "local"),
+                "nulkast",
+                local_url
+            );
+            for (name, p) in &cfg.providers {
+                let mark = if active == name { "*" } else { " " };
+                let models_note = if p.models.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} models)", p.models.len())
+                };
+                println!(
+                    "  {mark} {:<16} {:<14} {:<42} auth={}{models_note}",
+                    theme::paint(CYAN, name),
+                    p.kind,
+                    p.base_url,
+                    p.auth_summary()
+                );
+            }
+            if cfg.providers.is_empty() {
+                println!(
+                    "\n  {}",
+                    theme::paint(
+                        GRAY,
+                        "Add a corporate gateway with: nk provider add corp --url https://gw.corp/v1 --api-key-env CORP_TOKEN --discover"
+                    )
+                );
+            }
+            Ok(())
+        }
+        ProviderSubcommand::Add(boxed) => {
+            let ProviderAddArgs {
+                name,
+                url,
+                kind,
+                api_key_env,
+                api_key,
+                auth_cmd,
+                auth_header,
+                auth_prefix,
+                headers,
+                query_params,
+                chat_path,
+                models_path,
+                ca_cert,
+                ctx,
+                default_model,
+                models,
+                use_max_completion_tokens,
+                send_reasoning_effort,
+                set_default,
+                discover,
+            } = *boxed;
+            let clean_name = name.trim();
+            if clean_name.is_empty() || clean_name.contains('/') || clean_name.contains(':') {
+                return Err(format!("invalid provider name `{name}` (avoid `/` and `:`)"));
+            }
+            if clean_name.eq_ignore_ascii_case("local") {
+                return Err("`local` is reserved for the local NulKast-LLM :8205 server".into());
+            }
+            let hdr_map = parse_kv_pairs(&headers, "--header")?;
+            let q_map = parse_kv_pairs(&query_params, "--query")?;
+            let ctx_tokens = match ctx.as_deref() {
+                Some(raw) => parse_ctx_value(raw)?,
+                None => None,
+            };
+            let pcfg = ProviderConfig {
+                kind: kind.trim().to_string(),
+                base_url: url.trim().trim_end_matches('/').to_string(),
+                api_key_env,
+                api_key,
+                auth_cmd,
+                auth_header,
+                auth_prefix,
+                headers: hdr_map,
+                query_params: q_map,
+                chat_path,
+                models_path,
+                ca_cert_path: ca_cert,
+                models,
+                default_model,
+                context_window: ctx_tokens,
+                send_reasoning_effort: if send_reasoning_effort { Some(true) } else { None },
+                include_usage: None,
+                use_max_completion_tokens: if use_max_completion_tokens { Some(true) } else { None },
+            };
+            let mut cfg = config::load_config();
+            cfg.providers.insert(clean_name.to_string(), pcfg);
+            if set_default {
+                cfg.default_provider = Some(clean_name.to_string());
+            }
+            config::save_config(&cfg).map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
+            println!(
+                "{}",
+                theme::ok_msg(&format!(
+                    "Saved provider `{clean_name}` -> {} ({})",
+                    url.trim(),
+                    if set_default { "default" } else { "configured" }
+                ))
+            );
+            if discover {
+                cmd_provider_discover(clean_name).await?;
+            }
+            Ok(())
+        }
+        ProviderSubcommand::Discover { name } => cmd_provider_discover(&name).await.map(|_| ()),
+        ProviderSubcommand::Use { name } => {
+            let clean = name.trim();
+            let mut cfg = config::load_config();
+            if clean.eq_ignore_ascii_case("local") || clean.eq_ignore_ascii_case("nulkast") {
+                cfg.default_provider = Some("local".to_string());
+                config::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+                println!("{}", theme::ok_msg("Default provider set to `local` (:8205)."));
+                return Ok(());
+            }
+            if !cfg.providers.contains_key(clean) {
+                return Err(format!("provider `{clean}` not found (run `nk provider list`)"));
+            }
+            cfg.default_provider = Some(clean.to_string());
+            config::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+            println!("{}", theme::ok_msg(&format!("Default provider set to `{clean}`.")));
+            Ok(())
+        }
+        ProviderSubcommand::Rm { name } => {
+            let clean = name.trim();
+            let mut cfg = config::load_config();
+            if cfg.providers.remove(clean).is_none() {
+                return Err(format!("provider `{clean}` not found in ~/.nk/config.json"));
+            }
+            if cfg.default_provider.as_deref() == Some(clean) {
+                cfg.default_provider = Some("local".to_string());
+            }
+            config::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+            println!("{}", theme::ok_msg(&format!("Removed provider `{clean}`.")));
+            Ok(())
+        }
+    }
+}
+
+pub async fn cmd_provider_discover(name: &str) -> Result<Vec<String>, String> {
+    let clean = name.trim();
+    let mut cfg = config::load_config();
+    let pcfg = cfg
+        .providers
+        .get(clean)
+        .cloned()
+        .ok_or_else(|| format!("provider `{clean}` not found in ~/.nk/config.json"))?;
+    let client = NkClient::from_provider(clean.to_string(), pcfg.clone())?;
+    let models = client.list_models().await?;
+    if models.is_empty() {
+        println!(
+            "{}",
+            theme::warn_msg(&format!(
+                "Provider `{clean}` responded, but returned 0 models. Add models manually in ~/.nk/config.json."
+            ))
+        );
+        return Ok(models);
+    }
+    if let Some(entry) = cfg.providers.get_mut(clean) {
+        entry.models = models.clone();
+        if entry.default_model.is_none() {
+            entry.default_model = models.first().cloned();
+        }
+    }
+    config::save_config(&cfg).map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
+    println!(
+        "{}",
+        theme::ok_msg(&format!(
+            "Discovered {} model(s) from `{clean}` and saved to ~/.nk/config.json:",
+            models.len()
+        ))
+    );
+    for (i, m) in models.iter().enumerate() {
+        println!("  [{}] {m}", i + 1);
+    }
+    Ok(models)
 }

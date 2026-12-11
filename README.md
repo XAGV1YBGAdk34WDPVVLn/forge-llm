@@ -164,6 +164,18 @@ nk scan --path /custom/dir  # Scan an additional custom GGUF directory
 nk info <model>
 nk rm <#|model_name>        # Unloads VRAM; deletes managed blobs, safely unlinks external caches without deleting files
 
+# Manage corporate / remote OpenAI-compatible model gateways (`~/.nk/config.json`)
+nk provider list
+nk provider add corp --url https://llm-gw.corp.internal/v1 \
+  --api-key-env CORP_LLM_TOKEN \
+  -H x-corp-tenant=eng \
+  --ca-cert /etc/ssl/certs/corp-root-ca.pem \
+  --ctx 128k --discover
+nk provider discover corp   # Re-query /v1/models and save discovered models into ~/.nk/config.json
+nk provider use corp        # Set default provider (`nk provider use local` switches back to :8205)
+nk --provider corp -m gpt-4.1
+nk -m corp/claude-sonnet-4  # Shorthand: auto-selects provider `corp` + model `claude-sonnet-4`
+
 # Server & hardware utilities
 nk diag                     # Active backend, NkStream VRAM tiering, and prefix cache stats
 nk recommend                # Model recommendations sized for your GPU VRAM (4–24GB+) & RAM
@@ -183,7 +195,8 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 | Command | Description |
 |---|---|
 | `/mode code \| ask` | Switch between tool-using coding/doc agent (`code`) and pure chat (`ask`) |
-| `/model <name \| #>` | Switch active model and save it as the persistent default in `~/.nk/config.json` |
+| `/model <name \| # \| prov/m>` | Switch active model (or `provider/model`) and save it as the persistent default in `~/.nk/config.json` |
+| `/provider [name \| discover]` | List configured gateways, live-switch provider (`local`, `corp`, ...), or auto-discover `/v1/models` into config |
 | `/list`, `/pull <spec>`, `/rm <#|name>` | List, pull (Ollama/HF, incl. multi-shard GGUFs), or delete installed models (immediately unloads VRAM) |
 | `/skills`, `/skill <name \| new>` | List, inspect, or scaffold lazy-loaded `SKILL.md` skills (`.nk/skills/` or `--global` `~/.nk/skills/`) |
 | `/agents`, `/agent <role> <task>` | List, scaffold (`/agent new`), or run isolated subagents (`research`, `worker`, or custom `.nk/agents/*.md`) |
@@ -299,6 +312,8 @@ curl http://localhost:8205/api/chat \
 | `NULKAST_MAX_CTX` | `auto` | Runtime context window (`auto` = safe hardware/VRAM recommendation per model, or explicit token cap e.g. `16384`, `32768`) |
 | `NULKAST_MMPROJ` | *(auto-discover)* | Optional path to a CLIP/SigLIP `mmproj*.gguf` vision projector (auto-discovered next to the model if omitted) |
 | `NULKAST_URL` | `http://127.0.0.1:8205` | Server URL used by the `nk` CLI |
+| `NULKAST_PROVIDER` | *(saved default or `local`)* | Active named provider from `~/.nk/config.json` (e.g. `local`, `corp`, `azure`) |
+| `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` | *(system)* | Optional PEM CA bundle automatically trusted by `nk` for corporate TLS inspection / internal PKI |
 | `NULKAST_KV_COMPACT_KEEP_PCT` | `75` | Target KV slots retained (%) during engine-level SnapKV/Attention-Sink compaction (`50`–`90`) |
 | `NULKAST_KV_SINKS` | `16` | Number of initial attention-sink tokens always preserved during KV compaction |
 | `NULKAST_GPU_LAYERS` | *(auto)* | Optional override for Tier-0 static VRAM layers (overflow layers automatically stream via Tier-1 Async Ping-Pong) |

@@ -65,26 +65,47 @@ fn base64_encode(bytes: &[u8]) -> String {
 pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut cfg = config::load_config();
-    let client = NkClient::new(args.url.clone());
 
-    // Fetch installed models and live diagnostics IN PARALLEL (cuts startup HTTP RTT in half!)
-    let (models_res, diag_res) = tokio::join!(
-        client.list_models(),
-        client.get_json("/api/diagnostics")
-    );
-    let installed = models_res.unwrap_or_default();
-    let mut diag = diag_res.ok();
-    let mut model = args
-        .model
-        .clone()
+    // Support `-m provider/model` shorthand (e.g. `nk -m corp/gpt-4.1`) when `provider` is configured.
+    let mut requested_provider = args.provider.clone();
+    let mut requested_model = args.model.clone();
+    if requested_provider.is_none()
+        && let Some(ref raw_m) = args.model
+        && let Some((prov, bare_m)) = cfg.split_provider_model(raw_m)
+    {
+        requested_provider = Some(prov.to_string());
+        requested_model = Some(bare_m.to_string());
+    }
+    let url_override = args.url != "http://127.0.0.1:8205" || std::env::var("NULKAST_URL").is_ok();
+    let (mut active_provider, mut provider_cfg) =
+        cfg.resolve_provider(requested_provider.as_deref(), &args.url, url_override)?;
+    let mut client = NkClient::from_provider(active_provider.clone(), provider_cfg.clone())?;
+
+    // Fetch models (and live diagnostics ONLY for local NulKast-LLM servers) in parallel.
+    let (installed, mut diag) = if client.is_local_nulkast() {
+        let (models_res, diag_res) = tokio::join!(
+            client.list_models(),
+            client.get_json("/api/diagnostics")
+        );
+        (models_res.unwrap_or_default(), diag_res.ok())
+    } else {
+        (client.list_models().await.unwrap_or_default(), None)
+    };
+    let mut model = requested_model
         .map(|m| resolve_model_arg(&m, &installed))
-        .or_else(|| cfg.default_model.clone())
+        .or_else(|| {
+            if client.is_local_nulkast() {
+                cfg.default_model.clone()
+            } else {
+                provider_cfg.default_model.clone()
+            }
+        })
         .or_else(|| installed.first().cloned())
         .unwrap_or_else(|| "qwen4-35b-a3b:q4_k_m".to_string());
 
-    // Apply CLI --ctx or saved ctx ONLY if it actually differs from the server's active config/loaded model
-    // (avoids needlessly unloading a 35GB model from VRAM when launching a second `nk` terminal!).
-    if let Some(ref ctx_str) = args.ctx.clone().or_else(|| cfg.ctx.clone())
+    // Apply CLI --ctx or saved ctx ONLY for local NulKast-LLM servers (remote gateways don't have /api/config/ctx).
+    if client.is_local_nulkast()
+        && let Some(ref ctx_str) = args.ctx.clone().or_else(|| cfg.ctx.clone())
         && let Ok(parsed) = parse_ctx_value(ctx_str)
     {
         let srv_override = diag
@@ -168,17 +189,24 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let typeahead = TypeaheadQueue::new();
     let active_cmd = ActiveCommandHandle::new();
 
-    let mut known_max_ctx: usize = diag
-        .as_ref()
-        .and_then(|d| {
-            d.pointer("/loaded_model/max_seq")
-                .or_else(|| d.pointer("/loaded_model/max_seq_len"))
-                .or_else(|| d.pointer("/max_ctx_override"))
-                .and_then(|v| v.as_u64())
-        })
-        .map(|n| n as usize)
-        .filter(|&n| n >= 1024)
-        .unwrap_or(16384);
+    let mut known_max_ctx: usize = if client.is_local_nulkast() {
+        diag.as_ref()
+            .and_then(|d| {
+                d.pointer("/loaded_model/max_seq")
+                    .or_else(|| d.pointer("/loaded_model/max_seq_len"))
+                    .or_else(|| d.pointer("/max_ctx_override"))
+                    .and_then(|v| v.as_u64())
+            })
+            .map(|n| n as usize)
+            .filter(|&n| n >= 1024)
+            .unwrap_or(16384)
+    } else {
+        args.ctx
+            .as_deref()
+            .and_then(|s| parse_ctx_value(s).ok().flatten())
+            .or(provider_cfg.context_window)
+            .unwrap_or(128_000)
+    };
     let mut last_prompt_tokens: Option<usize> = None;
 
     let build_tools = |m: &str, mcp_mgr: &McpManager| -> (Vec<serde_json::Value>, usize) {
@@ -232,22 +260,33 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let tier1 = diag
         .as_ref()
         .and_then(|d| d.pointer("/nkstream/tier1_streamed_layers").and_then(|v| v.as_u64()));
-    let hw_badge = match (backend_raw, tier0, tier1) {
-        ("offline", _, _) => "offline".to_string(),
-        (b, Some(t0), Some(t1)) if t1 > 0 => format!("{} GPU+RAM ({t0}/{t1})", b.to_ascii_uppercase()),
-        (b, Some(_), Some(0)) => format!("{} GPU", b.to_ascii_uppercase()),
-        (b, _, _) => b.to_ascii_uppercase(),
+    let hw_badge = if !client.is_local_nulkast() {
+        format!("GATEWAY:{active_provider}")
+    } else {
+        match (backend_raw, tier0, tier1) {
+            ("offline", _, _) => "offline".to_string(),
+            (b, Some(t0), Some(t1)) if t1 > 0 => format!("{} GPU+RAM ({t0}/{t1})", b.to_ascii_uppercase()),
+            (b, Some(_), Some(0)) => format!("{} GPU", b.to_ascii_uppercase()),
+            (b, _, _) => b.to_ascii_uppercase(),
+        }
     };
-    let ctx_mode = diag
-        .as_ref()
-        .and_then(|d| d.get("ctx_mode").and_then(|v| v.as_str()))
-        .unwrap_or("auto");
-    let loaded_ctx = diag.as_ref().and_then(|d| {
-        d.pointer("/loaded_model/max_seq")
-            .or_else(|| d.pointer("/loaded_model/max_seq_len"))
-            .or_else(|| d.pointer("/max_ctx_override"))
-            .and_then(|v| v.as_u64())
-    });
+    let ctx_mode = if client.is_local_nulkast() {
+        diag.as_ref()
+            .and_then(|d| d.get("ctx_mode").and_then(|v| v.as_str()))
+            .unwrap_or("auto")
+    } else {
+        "gateway"
+    };
+    let loaded_ctx = if client.is_local_nulkast() {
+        diag.as_ref().and_then(|d| {
+            d.pointer("/loaded_model/max_seq")
+                .or_else(|| d.pointer("/loaded_model/max_seq_len"))
+                .or_else(|| d.pointer("/max_ctx_override"))
+                .and_then(|v| v.as_u64())
+        })
+    } else {
+        Some(known_max_ctx as u64)
+    };
     let ctx_label = match loaded_ctx {
         Some(n) if ctx_mode == "auto" => format!("{} (auto)", format_ctx_short(n as usize)),
         Some(n) => format_ctx_short(n as usize),
@@ -417,20 +456,150 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     }
                     Err(e) => println!("{}", theme::err_msg(&e)),
                 },
+                "/provider" => {
+                    cfg = config::load_config();
+                    if arg.is_empty() {
+                        println!(
+                            "Active provider: {} ({})",
+                            theme::paint(GREEN, &active_provider),
+                            client.base_url()
+                        );
+                        println!(
+                            "  {} local (nulkast · {})",
+                            if active_provider == "local" { "*" } else { " " },
+                            args.url
+                        );
+                        for (pname, p) in &cfg.providers {
+                            let mark = if active_provider == *pname { "*" } else { " " };
+                            println!(
+                                "  {mark} {pname} ({} · {} · auth={})",
+                                p.kind,
+                                p.base_url,
+                                p.auth_summary()
+                            );
+                        }
+                    } else if arg.eq_ignore_ascii_case("discover") {
+                        if active_provider == "local" {
+                            match client.list_models().await {
+                                Ok(list) => {
+                                    println!("{}", theme::ok_msg(&format!("Local server has {} model(s).", list.len())));
+                                }
+                                Err(e) => println!("{}", theme::err_msg(&e)),
+                            }
+                        } else if let Err(e) = super::commands::cmd_provider_discover(&active_provider).await {
+                            println!("{}", theme::err_msg(&e));
+                        } else {
+                            cfg = config::load_config();
+                            if let Some(updated) = cfg.providers.get(&active_provider) {
+                                provider_cfg = updated.clone();
+                                if let Ok(c) = NkClient::from_provider(active_provider.clone(), provider_cfg.clone()) {
+                                    client = c;
+                                }
+                            }
+                        }
+                    } else {
+                        match cfg.resolve_provider(Some(arg), &args.url, false) {
+                            Ok((new_name, new_cfg)) => match NkClient::from_provider(new_name.clone(), new_cfg.clone()) {
+                                Ok(new_client) => {
+                                    active_provider = new_name.clone();
+                                    provider_cfg = new_cfg.clone();
+                                    client = new_client;
+                                    cfg.default_provider = Some(active_provider.clone());
+                                    let _ = config::save_config(&cfg);
+                                    let list = client.list_models().await.unwrap_or_default();
+                                    if let Some(m) = provider_cfg
+                                        .default_model
+                                        .clone()
+                                        .or_else(|| list.first().cloned())
+                                    {
+                                        model = m;
+                                    }
+                                    if !client.is_local_nulkast() {
+                                        known_max_ctx = provider_cfg.context_window.unwrap_or(128_000);
+                                    }
+                                    dock.set_meta(short_model(&model), mode.clone());
+                                    println!(
+                                        "{}",
+                                        theme::ok_msg(&format!(
+                                            "Switched provider -> {active_provider} ({}) · model={model}",
+                                            client.base_url()
+                                        ))
+                                    );
+                                }
+                                Err(e) => println!("{}", theme::err_msg(&e)),
+                            },
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
+                }
                 "/model" => {
                     if arg.is_empty() {
-                        println!("Current model: {}", theme::paint(GREEN, &model));
+                        println!(
+                            "Current model: {} (provider: {})",
+                            theme::paint(GREEN, &model),
+                            theme::paint(CYAN, &active_provider)
+                        );
                     } else {
+                        cfg = config::load_config();
+                        let mut target_arg = arg.to_string();
+                        if let Some((prov, bare)) = cfg.split_provider_model(arg)
+                            && let Ok((new_name, new_cfg)) = cfg.resolve_provider(Some(prov), &args.url, false)
+                            && let Ok(new_client) = NkClient::from_provider(new_name.clone(), new_cfg.clone())
+                        {
+                            active_provider = new_name;
+                            provider_cfg = new_cfg;
+                            client = new_client;
+                            cfg.default_provider = Some(active_provider.clone());
+                            if !client.is_local_nulkast() {
+                                known_max_ctx = provider_cfg.context_window.unwrap_or(128_000);
+                            }
+                            target_arg = bare.to_string();
+                        }
                         let list = client.list_models().await.unwrap_or_default();
-                        model = resolve_model_arg(arg, &list);
-                        cfg.default_model = Some(model.clone());
+                        model = resolve_model_arg(&target_arg, &list);
+                        if client.is_local_nulkast() {
+                            cfg.default_model = Some(model.clone());
+                        } else if let Some(entry) = cfg.providers.get_mut(&active_provider) {
+                            entry.default_model = Some(model.clone());
+                        }
                         let _ = config::save_config(&cfg);
                         dock.set_meta(short_model(&model), mode.clone());
-                        println!("{}", theme::ok_msg(&format!("Switched & saved default model -> {model}")));
+                        println!(
+                            "{}",
+                            theme::ok_msg(&format!(
+                                "Switched & saved default model -> {model} (provider: {active_provider})"
+                            ))
+                        );
                     }
                 }
                 "/ctx" => {
-                    if arg.is_empty() {
+                    if !client.is_local_nulkast() {
+                        if arg.is_empty() {
+                            println!(
+                                "  {} gateway ({}) · active {}",
+                                theme::paint(&format!("{BOLD}{CYAN}"), "Context:"),
+                                active_provider,
+                                theme::paint(CYAN, &format_ctx_short(known_max_ctx))
+                            );
+                        } else {
+                            match parse_ctx_value(arg) {
+                                Ok(Some(n)) => {
+                                    known_max_ctx = n;
+                                    provider_cfg.context_window = Some(n);
+                                    if let Some(entry) = cfg.providers.get_mut(&active_provider) {
+                                        entry.context_window = Some(n);
+                                        let _ = config::save_config(&cfg);
+                                    }
+                                    println!("{}", theme::ok_msg(&format!("Gateway context window -> {}", format_ctx_short(n))));
+                                }
+                                Ok(None) => {
+                                    known_max_ctx = 128_000;
+                                    println!("{}", theme::ok_msg("Gateway context window -> 128k (default)"));
+                                }
+                                Err(e) => println!("{}", theme::err_msg(&e)),
+                            }
+                        }
+                    } else if arg.is_empty() {
                         match client.get_json("/api/config/ctx").await {
                             Ok(v) => {
                                 let cmode = v.get("ctx_mode").and_then(|x| x.as_str()).unwrap_or("auto");
@@ -723,8 +892,20 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     }
                 }
                 "/diag" => {
-                    if let Err(e) = super::commands::cmd_diag(&args.url).await {
-                        println!("{}", theme::err_msg(&e));
+                    if client.is_local_nulkast() {
+                        if let Err(e) = super::commands::cmd_diag(client.base_url()).await {
+                            println!("{}", theme::err_msg(&e));
+                        }
+                    } else {
+                        println!(
+                            "{}",
+                            theme::paint(&format!("{BOLD}{CYAN}"), "Remote Gateway Provider")
+                        );
+                        println!("  Provider : {}", theme::paint(GREEN, &active_provider));
+                        println!("  URL      : {}", client.base_url());
+                        println!("  Model    : {}", theme::paint(YELLOW, &model));
+                        println!("  Context  : {}", format_ctx_short(known_max_ctx));
+                        println!("  Auth     : {}", provider_cfg.auth_summary());
                     }
                 }
                 "/bench" => {
@@ -1471,10 +1652,11 @@ fn print_help() {
         )
     };
     println!(
-        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         hdr("Models & Engine"),
-        row("/model [#|name]", "Switch & save default model"),
-        row("/list", "List installed local models"),
+        row("/model [#|name|prov/m]", "Switch & save default model"),
+        row("/provider [name|discover]", "List, switch, or discover gateway providers"),
+        row("/list", "List models on active provider"),
         row("/pull <spec>", "Pull Ollama or Hugging Face GGUF"),
         row("/rm <# | name>", "Delete an installed model"),
         row("/ctx [auto|16k|32k|64k]", "Show or set context window"),

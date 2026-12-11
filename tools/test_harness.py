@@ -1324,6 +1324,170 @@ def test_layer_ci_ephemeral_server() -> str:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
+def test_layer_corporate_gateway_providers() -> str:
+    """Verify corporate OpenAI-compatible gateway providers end-to-end (`nk provider ...`,
+    `auth_cmd` SSO JSON tokens + extra headers, static headers, query params, strict-schema
+    `reasoning_effort` suppression, `max_completion_tokens`, `/v1/models` auto-discovery,
+    `--provider`, and `provider/model` shorthand). Runs cleanly in GitHub Actions CI.
+    """
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    nk_bin = _resolve_nk_bin()
+    assert Path(nk_bin).is_file() and os.access(nk_bin, os.X_OK), f"missing executable nk binary: {nk_bin}"
+
+    seen_reqs: list[dict] = []
+
+    class _CorpGatewayHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def _check_auth_and_query(self) -> tuple[bool, str]:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if qs.get("api-version") != ["2026-01-01"]:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error":"missing api-version"}')
+                return False, ""
+            if self.headers.get("Authorization") != "Bearer sso-corp-tok-42":
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"error":"bad bearer"}')
+                return False, ""
+            if self.headers.get("x-corp-tenant") != "acme-eng":
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b'{"error":"missing tenant header"}')
+                return False, ""
+            if self.headers.get("x-sso-user") != "alice":
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b'{"error":"missing auth_cmd header"}')
+                return False, ""
+            return True, parsed.path
+
+        def do_GET(self) -> None:
+            ok, path = self._check_auth_and_query()
+            if not ok:
+                return
+            if path == "/v1/models":
+                body = json.dumps({
+                    "object": "list",
+                    "data": [
+                        {"id": "corp-claude-sonnet", "object": "model"},
+                        {"id": "corp-gpt-5", "object": "model"},
+                    ],
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            # Corporate gateway intentionally has NO /api/diagnostics or /api/config/ctx!
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            ok, path = self._check_auth_and_query()
+            if not ok:
+                return
+            if path != "/v1/chat/completions":
+                self.send_response(404)
+                self.end_headers()
+                return
+            clen = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(clen).decode())
+            # Strict corporate gateway: reject unexpected reasoning_effort or missing max_completion_tokens
+            if "reasoning_effort" in payload:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error":"unsupported field: reasoning_effort"}')
+                return
+            if "max_completion_tokens" not in payload or "max_tokens" in payload:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error":"expected max_completion_tokens"}')
+                return
+            seen_reqs.append(payload)
+            model = payload.get("model", "?")
+            chunk1 = json.dumps({
+                "id": "corp-1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": f"CORP_OK:{model}"}, "finish_reason": None}],
+            })
+            chunk2 = json.dumps({
+                "id": "corp-1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 42, "completion_tokens": 7},
+            })
+            sse = f"data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _CorpGatewayHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    tmp_home = tempfile.mkdtemp(prefix="nk_corp_home_")
+    env = os.environ.copy()
+    env["HOME"] = tmp_home
+    env.pop("NULKAST_URL", None)
+    env.pop("NULKAST_PROVIDER", None)
+
+    def run_nk(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([nk_bin, *args], capture_output=True, text=True, env=env, timeout=15)
+
+    try:
+        auth_cmd = r'''printf '{"token":"sso-corp-tok-42","headers":{"x-sso-user":"alice"},"expires_in":900}' '''
+        r_add = run_nk([
+            "provider", "add", "corp",
+            "--url", f"http://127.0.0.1:{port}/v1",
+            "--auth-cmd", auth_cmd,
+            "-H", "x-corp-tenant=acme-eng",
+            "-Q", "api-version=2026-01-01",
+            "--ctx", "200k",
+            "--use-max-completion-tokens",
+            "--discover",
+        ])
+        assert r_add.returncode == 0, f"provider add failed: {r_add.stdout}{r_add.stderr}"
+        assert "corp-claude-sonnet" in r_add.stdout and "corp-gpt-5" in r_add.stdout, r_add.stdout
+
+        cfg_doc = json.loads((Path(tmp_home) / ".nk/config.json").read_text(encoding="utf-8"))
+        assert cfg_doc["providers"]["corp"]["models"] == ["corp-claude-sonnet", "corp-gpt-5"], cfg_doc
+        assert cfg_doc["providers"]["corp"]["context_window"] == 204800, cfg_doc
+
+        r_list = run_nk(["provider", "list"])
+        assert r_list.returncode == 0 and "corp" in r_list.stdout and "(2 models)" in r_list.stdout, r_list.stdout
+
+        # Single-shot via explicit --provider
+        r_chat1 = run_nk(["--provider", "corp", "-m", "corp-gpt-5", "--mode", "ask", "-p", "ping"])
+        assert r_chat1.returncode == 0 and "CORP_OK:corp-gpt-5" in r_chat1.stdout, f"{r_chat1.stdout}{r_chat1.stderr}"
+
+        # Single-shot via provider/model shorthand
+        r_chat2 = run_nk(["-m", "corp/corp-claude-sonnet", "--mode", "ask", "-p", "ping2"])
+        assert r_chat2.returncode == 0 and "CORP_OK:corp-claude-sonnet" in r_chat2.stdout, f"{r_chat2.stdout}{r_chat2.stderr}"
+        assert len(seen_reqs) == 2 and seen_reqs[0].get("stream_options", {}).get("include_usage") is True
+
+        # Switch default provider -> corp -> local -> rm
+        assert run_nk(["provider", "use", "corp"]).returncode == 0
+        assert run_nk(["provider", "use", "local"]).returncode == 0
+        assert run_nk(["provider", "rm", "corp"]).returncode == 0
+
+        return "corp gateway add/discover/auth_cmd/headers/query/strict-schema/provider-shorthand/rm PASS"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        shutil.rmtree(tmp_home, ignore_errors=True)
+
+
 def main() -> int:
     global NK_BIN_OVERRIDE
     ap = argparse.ArgumentParser()
@@ -1339,6 +1503,7 @@ def main() -> int:
         steps = [
             ("Layer 1: Arch, QA & CUDA PTX Guard", test_layer1_arch_qa),
             ("Layer CI-E2E: Ephemeral Server + Scanner + Inference", test_layer_ci_ephemeral_server),
+            ("Layer CI-Corp: Corporate Gateway Provider & SSO Auth", test_layer_corporate_gateway_providers),
             ("Layer 6: Exhaustive CLI Options & Slash Cmds", test_layer6_exhaustive_cli_options_and_commands),
         ]
     else:
@@ -1350,6 +1515,7 @@ def main() -> int:
             ("Layer 4: Native Rust `nk` CLI", test_layer4_native_rust_cli),
             ("Layer 5: Real-PTY Interactive Rust `nk`", test_layer5_real_pty_interactive_rust_cli),
             ("Layer 6: Exhaustive CLI Options & Slash Cmds", test_layer6_exhaustive_cli_options_and_commands),
+            ("Layer 7: Corporate Gateway Provider & SSO Auth", test_layer_corporate_gateway_providers),
         ])
 
     failed = 0

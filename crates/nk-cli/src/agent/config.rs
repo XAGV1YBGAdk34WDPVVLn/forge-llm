@@ -1,9 +1,187 @@
 //! Persistent `~/.nk/config.json` settings & context-window parsing helpers.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+fn default_provider_kind() -> String {
+    "openai-compat".to_string()
+}
+
+/// Configuration for a local NulKast-LLM server or remote/corporate OpenAI-compatible gateway
+/// (LiteLLM, Kong AI Gateway, Azure OpenAI/APIM, Portkey, internal proxies, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderConfig {
+    /// `"nulkast"` (local :8205 engine) or `"openai-compat"` (corporate/remote OpenAI-compatible gateway).
+    #[serde(default = "default_provider_kind", alias = "type")]
+    pub kind: String,
+    /// Base URL, e.g. `"https://llm-gw.corp.internal/v1"` or `"http://127.0.0.1:8205"`.
+    pub base_url: String,
+    /// Optional environment variable holding the API key / Bearer token (recommended over raw key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Optional direct API key (supported for quick setup; `api_key_env` or `auth_cmd` preferred).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Optional shell command printing either a raw token OR JSON
+    /// `{"token": "...", "headers": {...}, "expires_in": 900}` (for short-lived SSO / OIDC / Azure / Vault tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_cmd: Option<String>,
+    /// Auth header name (default `"Authorization"` with `"Bearer "` prefix; e.g. `"api-key"` for Azure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    /// Auth header prefix (default `"Bearer "` when `auth_header` is `"Authorization"`, `""` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
+    /// Extra static HTTP headers sent on every request (e.g. `x-corp-tenant`, `x-app-id`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Optional query parameters appended to every request (e.g. `api-version=2024-10-21`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query_params: BTreeMap<String, String>,
+    /// Optional custom chat completions path override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_path: Option<String>,
+    /// Optional custom models listing path override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_path: Option<String>,
+    /// Optional PEM CA bundle path for corporate TLS inspection / internal Root CAs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+    /// Discovered or manually configured model IDs (fallback if gateway blocks `/v1/models`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Optional default model when switching to this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Context window tokens for remote gateways without `/api/diagnostics` (default: 128_000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+    /// Whether to include `reasoning_effort` in chat payloads (defaults to `true` for nulkast, `false` for remote).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_reasoning_effort: Option<bool>,
+    /// Whether to include `stream_options: {"include_usage": true}` (defaults to `true` for remote).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_usage: Option<bool>,
+    /// Send `max_completion_tokens` instead of `max_tokens` (required by newer OpenAI/Azure o-series gateways).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_max_completion_tokens: Option<bool>,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self::local_nulkast("http://127.0.0.1:8205")
+    }
+}
+
+impl ProviderConfig {
+    pub fn local_nulkast(base_url: &str) -> Self {
+        Self {
+            kind: "nulkast".to_string(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key_env: None,
+            api_key: None,
+            auth_cmd: None,
+            auth_header: None,
+            auth_prefix: None,
+            headers: BTreeMap::new(),
+            query_params: BTreeMap::new(),
+            chat_path: None,
+            models_path: None,
+            ca_cert_path: None,
+            models: Vec::new(),
+            default_model: None,
+            context_window: None,
+            send_reasoning_effort: Some(true),
+            include_usage: Some(false),
+            use_max_completion_tokens: Some(false),
+        }
+    }
+
+    pub fn is_local_nulkast(&self) -> bool {
+        let k = self.kind.trim().to_ascii_lowercase();
+        k == "nulkast" || k == "local"
+    }
+
+    pub fn should_send_reasoning_effort(&self) -> bool {
+        self.send_reasoning_effort
+            .unwrap_or_else(|| self.is_local_nulkast())
+    }
+
+    pub fn should_include_usage(&self) -> bool {
+        self.include_usage
+            .unwrap_or_else(|| !self.is_local_nulkast())
+    }
+
+    pub fn should_use_max_completion_tokens(&self) -> bool {
+        self.use_max_completion_tokens.unwrap_or(false)
+    }
+
+    /// Build full endpoint URL without double-appending `/v1`, plus any configured `query_params`.
+    pub fn endpoint_url(&self, default_v1_path: &str, override_path: Option<&str>) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        let path = if let Some(ov) = override_path.filter(|s| !s.trim().is_empty()) {
+            let trimmed = ov.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                return append_query_params(trimmed.to_string(), &self.query_params);
+            }
+            if trimmed.starts_with('/') {
+                trimmed.to_string()
+            } else {
+                format!("/{trimmed}")
+            }
+        } else if base.ends_with("/v1")
+            && let Some(stripped) = default_v1_path.strip_prefix("/v1")
+        {
+            stripped.to_string()
+        } else {
+            default_v1_path.to_string()
+        };
+        append_query_params(format!("{base}{path}"), &self.query_params)
+    }
+
+    pub fn auth_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref cmd) = self.auth_cmd {
+            parts.push(format!("cmd:`{}`", cmd.chars().take(24).collect::<String>()));
+        }
+        if let Some(ref env_k) = self.api_key_env {
+            let present = std::env::var(env_k).ok().is_some_and(|v| !v.is_empty());
+            parts.push(format!("env:${env_k}({})", if present { "set" } else { "unset" }));
+        }
+        if self.api_key.as_deref().is_some_and(|s| !s.is_empty()) {
+            parts.push("static-key".to_string());
+        }
+        if !self.headers.is_empty() {
+            parts.push(format!("+{} hdr(s)", self.headers.len()));
+        }
+        if self.ca_cert_path.is_some() {
+            parts.push("custom-CA".to_string());
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+fn append_query_params(mut url: String, params: &BTreeMap<String, String>) -> String {
+    if params.is_empty() {
+        return url;
+    }
+    let mut sep = if url.contains('?') { '&' } else { '?' };
+    for (k, v) in params {
+        url.push(sep);
+        url.push_str(k);
+        url.push('=');
+        url.push_str(v);
+        sep = '&';
+    }
+    url
+}
 
 fn deserialize_ctx_compat<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
@@ -22,6 +200,10 @@ where
 pub struct AgentConfig {
     #[serde(default)]
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
     pub verbose: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_ctx_compat")]
@@ -30,6 +212,64 @@ pub struct AgentConfig {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub max_steps: Option<usize>,
+}
+
+impl AgentConfig {
+    /// Resolve active `(provider_name, ProviderConfig)` honoring explicit `--provider`,
+    /// explicit `--url` (or `NULKAST_URL`), saved `default_provider`, and default local `:8205`.
+    pub fn resolve_provider(
+        &self,
+        requested: Option<&str>,
+        cli_url: &str,
+        url_override: bool,
+    ) -> Result<(String, ProviderConfig), String> {
+        if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(p) = self.providers.get(req) {
+                return Ok((req.to_string(), p.clone()));
+            }
+            if req.eq_ignore_ascii_case("local") || req.eq_ignore_ascii_case("nulkast") {
+                return Ok(("local".to_string(), ProviderConfig::local_nulkast(cli_url)));
+            }
+            let known: Vec<&str> = self.providers.keys().map(String::as_str).collect();
+            return Err(format!(
+                "provider `{req}` not found in ~/.nk/config.json (configured: {})",
+                if known.is_empty() {
+                    "local only".to_string()
+                } else {
+                    format!("local, {}", known.join(", "))
+                }
+            ));
+        }
+
+        if url_override {
+            return Ok(("local".to_string(), ProviderConfig::local_nulkast(cli_url)));
+        }
+
+        if let Some(def_name) = self.default_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(p) = self.providers.get(def_name) {
+                return Ok((def_name.to_string(), p.clone()));
+            }
+            if def_name.eq_ignore_ascii_case("local") || def_name.eq_ignore_ascii_case("nulkast") {
+                return Ok(("local".to_string(), ProviderConfig::local_nulkast(cli_url)));
+            }
+        }
+
+        Ok(("local".to_string(), ProviderConfig::local_nulkast(cli_url)))
+    }
+
+    /// Split `provider/model` when `provider` is a configured provider name (or `"local"`).
+    /// Never misclassifies Hugging Face specs (`hf:org/repo:...`) or local paths.
+    pub fn split_provider_model<'a>(&self, raw: &'a str) -> Option<(&'a str, &'a str)> {
+        let (prov, rest) = raw.split_once('/')?;
+        if prov.is_empty() || rest.is_empty() || prov.contains(':') {
+            return None;
+        }
+        if prov == "local" || self.providers.contains_key(prov) {
+            Some((prov, rest))
+        } else {
+            None
+        }
+    }
 }
 
 pub const DEFAULT_MAX_STEPS: usize = 100;
@@ -141,5 +381,54 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.default_model.as_deref(), Some("qwen4-35b-a3b:q4_k_m"));
         assert_eq!(legacy.ctx.as_deref(), Some("65536"));
+        assert!(legacy.providers.is_empty());
+    }
+
+    #[test]
+    fn provider_endpoint_urls_and_resolution_work() {
+        let mut qp = BTreeMap::new();
+        qp.insert("api-version".to_string(), "2024-10-21".to_string());
+        let corp = ProviderConfig {
+            kind: "openai-compat".into(),
+            base_url: "https://gw.corp.internal/v1/".into(),
+            api_key_env: Some("CORP_TOKEN".into()),
+            query_params: qp,
+            models: vec!["gpt-4.1".into(), "claude-sonnet-4".into()],
+            ..ProviderConfig::local_nulkast("https://gw.corp.internal/v1")
+        };
+        assert!(!corp.is_local_nulkast());
+        assert_eq!(
+            corp.endpoint_url("/v1/chat/completions", None),
+            "https://gw.corp.internal/v1/chat/completions?api-version=2024-10-21"
+        );
+        assert_eq!(
+            corp.endpoint_url("/v1/models", None),
+            "https://gw.corp.internal/v1/models?api-version=2024-10-21"
+        );
+
+        let no_v1 = ProviderConfig {
+            kind: "openai-compat".into(),
+            base_url: "https://litellm.corp.internal".into(),
+            ..ProviderConfig::local_nulkast("https://litellm.corp.internal")
+        };
+        assert_eq!(
+            no_v1.endpoint_url("/v1/chat/completions", None),
+            "https://litellm.corp.internal/v1/chat/completions"
+        );
+
+        let mut cfg = AgentConfig::default();
+        cfg.providers.insert("corp".into(), corp);
+        cfg.default_provider = Some("corp".into());
+        let (pname, pcfg) = cfg.resolve_provider(None, "http://127.0.0.1:8205", false).unwrap();
+        assert_eq!(pname, "corp");
+        assert!(!pcfg.is_local_nulkast());
+
+        // Explicit --url overrides default_provider to preserve scripts & mock tests
+        let (pname2, pcfg2) = cfg.resolve_provider(None, "http://127.0.0.1:9999", true).unwrap();
+        assert_eq!(pname2, "local");
+        assert!(pcfg2.is_local_nulkast());
+
+        assert_eq!(cfg.split_provider_model("corp/gpt-4.1"), Some(("corp", "gpt-4.1")));
+        assert_eq!(cfg.split_provider_model("hf:unsloth/Qwen4-35B-A3B-GGUF:file.gguf"), None);
     }
 }

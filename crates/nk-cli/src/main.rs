@@ -158,6 +158,11 @@ enum Commands {
     /// Print ready-to-paste OpenCode provider JSON
     #[command(name = "opencode-config")]
     OpencodeConfig,
+    /// Manage corporate/remote OpenAI-compatible model gateway providers in ~/.nk/config.json
+    Provider {
+        #[command(subcommand)]
+        action: agent::commands::ProviderSubcommand,
+    },
 }
 
 fn main() {
@@ -222,6 +227,13 @@ async fn async_main(cli: Cli) {
             agent::commands::cmd_opencode_config(url);
             return;
         }
+        Commands::Provider { action } => {
+            if let Err(e) = agent::commands::cmd_provider(action.clone(), url).await {
+                eprintln!("nk provider error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Commands::List if !cli.data_dir.exists() => {
             if let Err(e) = agent::commands::cmd_list_remote(url).await {
                 eprintln!("nk list error: {e}");
@@ -257,7 +269,12 @@ async fn async_main(cli: Cli) {
     let backend: Arc<dyn ComputeBackend> = select_backend(&cli.backend);
 
     match command {
-        Commands::Diag | Commands::Recommend | Commands::Doctor | Commands::Status | Commands::OpencodeConfig => unreachable!(),
+        Commands::Diag
+        | Commands::Recommend
+        | Commands::Doctor
+        | Commands::Status
+        | Commands::OpencodeConfig
+        | Commands::Provider { .. } => unreachable!(),
         Commands::Pull { model } => {
             println!("Pulling {model} ...");
             let t0 = std::time::Instant::now();
