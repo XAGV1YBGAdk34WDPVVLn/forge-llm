@@ -222,7 +222,11 @@
         <div id="pullStatus" class="muted" style="margin-top:8px;"></div>
       </div>
       <div class="card">
-        <h3 style="margin-top:0;">Local Content-Addressed Catalog</h3>
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h3 style="margin:0;">Local Content-Addressed Catalog</h3>
+          <button id="scanExternalBtn" class="sec">Scan Local / llama.cpp Caches</button>
+        </div>
+        <div id="scanStatus" class="muted" style="margin-bottom:8px;"></div>
         <table>
           <thead><tr><th>Model</th><th>Size</th><th>SHA-256</th><th>Action</th></tr></thead>
           <tbody id="installedBody"></tbody>
@@ -523,14 +527,21 @@
         opt.textContent = `${m.name} (${fmtMiB(m.size)})${fitPlain}`;
         sel.appendChild(opt);
 
+        const isExt = !!m.external;
+        const extBadge = isExt
+          ? '<span style="background:#1e3a8a;color:#93c5fd;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;margin-left:6px">Linked External</span>'
+          : '';
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${m.name}${fitTag}</td><td>${fmtMiB(m.size)}</td><td class="muted">${(m.digest || '').slice(0, 12)}</td><td></td>`;
+        tr.innerHTML = `<td>${m.name}${fitTag}${extBadge}</td><td>${fmtMiB(m.size)}</td><td class="muted">${(m.digest || '').slice(0, 12)}</td><td></td>`;
         const del = document.createElement('button');
-        del.className = 'danger';
-        del.textContent = 'Delete';
+        del.className = isExt ? 'sec' : 'danger';
+        del.textContent = isExt ? 'Unlink' : 'Delete';
         del.style.padding = '4px 10px';
         del.onclick = async () => {
-          if (!confirm(`Delete ${m.name} from disk and unload VRAM?`)) return;
+          const msg = isExt
+            ? `Unlink external model ${m.name} from NulKast-LLM? (Original cache file will NOT be deleted)`
+            : `Delete ${m.name} from disk and unload VRAM?`;
+          if (!confirm(msg)) return;
           await fetch('/api/delete', {
             method: 'DELETE', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: m.name})
           });
@@ -557,6 +568,32 @@
       await refreshJobs();
     };
     $('refreshBtn').onclick = refreshInstalled;
+    $('scanExternalBtn').onclick = async () => {
+      $('scanExternalBtn').disabled = true;
+      $('scanStatus').textContent = 'Scanning llama.cpp, Hugging Face, Ollama, LM Studio, and local GGUF caches...';
+      try {
+        const res = await fetch('/api/scan', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({register: true})
+        }).then(r => r.json());
+        if (res.error) {
+          $('scanStatus').textContent = `Scan error: ${res.error}`;
+        } else {
+          const activeRoots = (res.searched_roots || []).filter(r => r.exists).length;
+          const total = (res.found || []).length;
+          const newly = res.newly_registered || 0;
+          const warns = (res.warnings || []).length;
+          $('scanStatus').textContent =
+            `Scanned ${activeRoots} active cache dir(s): found ${total} GGUF model(s), linked ${newly} new` +
+            (warns ? ` (${warns} warning(s))` : '.');
+          await refreshInstalled();
+        }
+      } catch (e) {
+        $('scanStatus').textContent = `Scan failed: ${e}`;
+      }
+      $('scanExternalBtn').disabled = false;
+    };
     $('pullBtn').onclick = async () => {
       const spec = $('pullSpec').value.trim();
       if (spec) await startPullJob(spec, $('pullStatus'));

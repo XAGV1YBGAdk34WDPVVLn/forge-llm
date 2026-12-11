@@ -2,7 +2,10 @@
 //! `nk pull`, `nk list`, `nk rm`, `nk opencode-config`) talking directly to `:8205`.
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::Duration;
+
+use nk_hub::{ModelHub, ScanReport};
 
 use super::client::NkClient;
 use super::config::format_ctx_short;
@@ -146,8 +149,171 @@ pub async fn cmd_list_remote(url: &str) -> Result<(), String> {
     for (i, m) in models.iter().enumerate() {
         let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let sz = m.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
-        println!("{:<4} {:<68} {:>6.2} GB", i + 1, name, sz);
+        let ext_tag = if m.get("external").and_then(|v| v.as_bool()).unwrap_or(false) {
+            " [linked]"
+        } else {
+            ""
+        };
+        println!("{:<4} {:<68} {:>6.2} GB{ext_tag}", i + 1, name, sz);
     }
+    Ok(())
+}
+
+pub fn print_scan_report(title: &str, report: &ScanReport) {
+    println!("{}", theme::paint(&format!("{BOLD}{CYAN}"), title));
+    let existing_roots: Vec<_> = report.searched_roots.iter().filter(|r| r.exists).collect();
+    if existing_roots.is_empty() {
+        println!(
+            "  {}",
+            theme::paint(GRAY, &format!("No existing external cache dirs found (checked {} locations)", report.searched_roots.len()))
+        );
+    } else {
+        println!("  Scanned {} active cache location(s):", existing_roots.len());
+        for r in &existing_roots {
+            println!(
+                "    {} [{}] {}",
+                theme::paint(GREEN, "•"),
+                theme::paint(CYAN, &r.source),
+                r.path
+            );
+        }
+    }
+
+    if report.found.is_empty() {
+        println!("  {}", theme::paint(GRAY, "No GGUF models discovered in these locations."));
+    } else {
+        println!();
+        println!("  {:<44} {:<14} {:>9}  STATUS", "MODEL", "SOURCE", "SIZE");
+        for m in &report.found {
+            let gb = m.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let shards = if m.shard_count > 1 {
+                format!(" ({} shards)", m.shard_count)
+            } else {
+                String::new()
+            };
+            let status_colored = match m.status.as_str() {
+                "registered" => theme::paint(GREEN, "linked (new)"),
+                "already_registered" => theme::paint(GRAY, "already linked"),
+                _ => theme::paint(YELLOW, "found (host/dry-run)"),
+            };
+            println!(
+                "  {:<44} {:<14} {:>6.2} GB  {}{shards}",
+                m.name, m.source_kind, gb, status_colored
+            );
+            println!("      {}", theme::paint(GRAY, &m.path));
+        }
+        println!();
+        println!(
+            "  Summary: {} total · {} newly linked · {} already in catalog",
+            report.found.len(),
+            theme::paint(GREEN, &report.newly_registered.to_string()),
+            report.already_registered
+        );
+    }
+    for w in &report.warnings {
+        println!("  {} {}", theme::paint(YELLOW, "⚠"), w);
+    }
+}
+
+pub async fn cmd_scan_remote(url: &str, extra_paths: &[PathBuf], dry_run: bool) -> Result<(), String> {
+    let client = NkClient::new(url.to_string());
+    let path_strings: Vec<String> = extra_paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let val = if dry_run && path_strings.is_empty() {
+        client.get_json("/api/scan").await?
+    } else {
+        client
+            .post_json(
+                "/api/scan",
+                &serde_json::json!({
+                    "paths": path_strings,
+                    "register": !dry_run
+                }),
+            )
+            .await?
+    };
+    let server_report: ScanReport =
+        serde_json::from_value(val).map_err(|e| format!("invalid /api/scan response: {e}"))?;
+    print_scan_report("Server Cache Scan (:8205)", &server_report);
+
+    // Also scan the host filesystem locally so llama.cpp / Ollama / HF / LM Studio caches on
+    // the host are located even if they haven't been mounted into the Docker container yet.
+    let host_report = ModelHub::scan_paths_readonly(extra_paths);
+    let host_only_models: Vec<_> = host_report
+        .found
+        .iter()
+        .filter(|m| {
+            !server_report.found.iter().any(|sm| {
+                sm.path == m.path || (sm.name == m.name && sm.size_bytes == m.size_bytes)
+            })
+        })
+        .cloned()
+        .collect();
+
+    if !host_only_models.is_empty() {
+        let mut filtered_host = host_report.clone();
+        filtered_host.found = host_only_models;
+        println!();
+        print_scan_report(
+            "Host-Only Caches (not yet mounted into Docker)",
+            &filtered_host,
+        );
+        let unmounted_dirs: Vec<String> = filtered_host
+            .searched_roots
+            .iter()
+            .filter(|r| r.exists)
+            .filter(|r| {
+                filtered_host
+                    .found
+                    .iter()
+                    .any(|m| m.path.starts_with(&r.path))
+            })
+            .map(|r| r.path.clone())
+            .collect();
+        if !unmounted_dirs.is_empty() {
+            println!();
+            println!(
+                "  {} To use these host-only models in NulKast-LLM without copying, re-run:",
+                theme::paint(CYAN, "Tip:")
+            );
+            println!(
+                "    {}",
+                theme::paint(
+                    WHITE,
+                    &format!(
+                        "NULKAST_EXTERNAL_DIRS=\"{}\" ./setup.sh",
+                        unmounted_dirs.join(":")
+                    )
+                )
+            );
+        }
+    } else if host_report.found.is_empty() {
+        println!();
+        println!(
+            "  {} Checked {} standard host locations (llama.cpp, HF, Ollama, LM Studio, Windows AppData) — none exist on host yet.",
+            theme::paint(GRAY, "Host scan:"),
+            host_report.searched_roots.len()
+        );
+    } else {
+        println!();
+        println!(
+            "  {} All {} host cache model(s) are mounted and visible to :8205.",
+            theme::paint(GREEN, "Host sync:"),
+            host_report.found.len()
+        );
+    }
+
+    println!();
+    println!(
+        "  {} To share NulKast-LLM's models TO llama.cpp (zero-copy read-only mount):",
+        theme::paint(CYAN, "Share -> llama.cpp:")
+    );
+    println!(
+        "    {}",
+        theme::paint(GRAY, "docker run --rm -v nulkast-llm_nk-models:/models:ro <llama.cpp-image> ...")
+    );
     Ok(())
 }
 

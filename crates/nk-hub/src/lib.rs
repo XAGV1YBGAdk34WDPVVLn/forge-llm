@@ -21,6 +21,40 @@ pub struct ModelRecord {
     pub created_at: String,
 }
 
+impl ModelRecord {
+    /// Returns true when this model is zero-copy linked from an external cache (e.g. llama.cpp,
+    /// Ollama, Hugging Face, LM Studio, or a local directory) and must never be deleted on `remove()`.
+    pub fn is_external(&self) -> bool {
+        self.source.starts_with("external:")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanRootInfo {
+    pub source: String,
+    pub path: String,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScannedModel {
+    pub name: String,
+    pub source_kind: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub shard_count: usize,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub searched_roots: Vec<ScanRootInfo>,
+    pub found: Vec<ScannedModel>,
+    pub newly_registered: usize,
+    pub already_registered: usize,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullProgress {
     pub phase: String,
@@ -172,18 +206,25 @@ impl ModelHub {
         Ok(p)
     }
 
-    /// Remove model from catalog and delete its blob file if no other tag references it.
+    /// Remove model from catalog and delete its blob file ONLY if it is managed inside
+    /// `<data_dir>/blobs` (never deletes zero-copy linked external models such as llama.cpp caches).
     pub fn remove(&self, name: &str) -> Result<u64> {
         let conn = Self::open_db(&self.data_dir)?;
-        let (blob_path, size_bytes): (String, i64) = conn
+        let (source, blob_path, size_bytes): (String, String, i64) = conn
             .query_row(
-                "SELECT blob_path, size_bytes FROM models WHERE name = ?1",
+                "SELECT source, blob_path, size_bytes FROM models WHERE name = ?1",
                 params![name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(|_| NkError::Missing(format!("model '{name}' not in catalog")))?;
         conn.execute("DELETE FROM models WHERE name = ?1", params![name])
             .map_err(|e| NkError::Hub(e.to_string()))?;
+
+        // Never delete files belonging to external caches (llama.cpp, Ollama, HF, LM Studio, local).
+        let is_managed = !source.starts_with("external:") && is_path_under_blobs(&self.data_dir, Path::new(&blob_path));
+        if !is_managed {
+            return Ok(0);
+        }
 
         let remaining: i64 = conn
             .query_row(
@@ -857,6 +898,597 @@ impl ModelHub {
         tx.commit().map_err(|e| NkError::Hub(e.to_string()))?;
         Ok(records.len())
     }
+
+    /// Scan well-known external GGUF caches (`llama.cpp`, Hugging Face, Ollama, LM Studio,
+    /// `$LLAMA_CACHE`, `$NULKAST_EXTERNAL_DIRS`, `/data/external`, WSL2 Windows AppData, plus
+    /// `extra_roots` and any untracked folders inside `self.data_dir`) and optionally zero-copy
+    /// register newly found models into `catalog.db`.
+    pub fn scan_external(&self, extra_roots: &[PathBuf], register: bool) -> Result<ScanReport> {
+        let mut roots = build_scan_roots(extra_roots, true);
+        // Also scan untracked subdirectories inside `self.data_dir` (excluding managed `blobs/`).
+        if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.file_name().and_then(|s| s.to_str()) != Some("blobs") {
+                    push_unique_root(&mut roots, "local".to_owned(), p);
+                }
+            }
+        }
+
+        let existing = self.list()?;
+        let mut by_canon: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
+        let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for rec in &existing {
+            used_names.insert(rec.name.clone());
+            let p = PathBuf::from(&rec.blob_path);
+            let key = std::fs::canonicalize(&p).unwrap_or(p);
+            by_canon.insert(key, rec.name.clone());
+        }
+
+        let mut report = scan_roots_internal(&roots);
+        for item in &mut report.found {
+            let p = PathBuf::from(&item.path);
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if let Some(existing_name) = by_canon.get(&canon) {
+                item.name = existing_name.clone();
+                item.status = "already_registered".to_owned();
+                report.already_registered += 1;
+                continue;
+            }
+            if !register {
+                item.status = "discovered".to_owned();
+                continue;
+            }
+
+            let mut final_name = item.name.clone();
+            if used_names.contains(&final_name) {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{}-{suffix}", item.name);
+                    if !used_names.contains(&candidate) {
+                        final_name = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+
+            let sha = fast_file_fingerprint(&p, item.size_bytes).unwrap_or_else(|_| {
+                let mut h = Sha256::new();
+                h.update(item.path.as_bytes());
+                h.update(item.size_bytes.to_le_bytes());
+                hex_lower(&h.finalize())
+            });
+            let shard_note = if item.shard_count > 1 {
+                format!(" ({} shards)", item.shard_count)
+            } else {
+                String::new()
+            };
+            let rec = ModelRecord {
+                name: final_name.clone(),
+                source: format!("external:{}:{}{shard_note}", item.source_kind, item.path),
+                blob_path: item.path.clone(),
+                sha256: sha,
+                size_bytes: item.size_bytes,
+                created_at: unix_now_string(),
+            };
+            self.upsert(&rec)?;
+            used_names.insert(final_name.clone());
+            by_canon.insert(canon, final_name.clone());
+            item.name = final_name;
+            item.status = "registered".to_owned();
+            report.newly_registered += 1;
+        }
+
+        Ok(report)
+    }
+
+    /// Read-only scan of external GGUF caches without opening SQLite or mutating any catalog.
+    /// Useful on the host when `nk` talks to a Dockerized `:8205` server.
+    pub fn scan_paths_readonly(extra_roots: &[PathBuf]) -> ScanReport {
+        let roots = build_scan_roots(extra_roots, true);
+        scan_roots_internal(&roots)
+    }
+}
+
+/// Return well-known candidate external model cache locations (`llama.cpp`, Hugging Face,
+/// Ollama, LM Studio, `$LLAMA_CACHE`, `$NULKAST_EXTERNAL_DIRS`, `/data/external`, WSL2 Windows).
+pub fn default_external_scan_roots() -> Vec<(String, PathBuf)> {
+    build_scan_roots(&[], true)
+}
+
+fn is_path_under_blobs(data_dir: &Path, candidate: &Path) -> bool {
+    let blobs_dir = data_dir.join("blobs");
+    let blobs_canon = std::fs::canonicalize(&blobs_dir).unwrap_or(blobs_dir);
+    let cand_canon = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    cand_canon.starts_with(&blobs_canon)
+}
+
+fn push_unique_root(roots: &mut Vec<(String, PathBuf)>, source: String, path: PathBuf) {
+    let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if roots.iter().any(|(_, existing)| {
+        let ek = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone());
+        ek == key
+    }) {
+        return;
+    }
+    roots.push((source, path));
+}
+
+fn infer_source_kind_from_path(path: &Path) -> String {
+    let s = path.to_string_lossy().to_lowercase();
+    if s.contains("llama.cpp") || s.contains("llama-cpp") || s.contains("llamacpp") {
+        if s.contains("/mnt/c/") || s.contains("llama.cpp-win") || s.contains("appdata") {
+            "llama.cpp-win".to_owned()
+        } else {
+            "llama.cpp".to_owned()
+        }
+    } else if s.contains("ollama") {
+        if s.contains("/mnt/c/") || s.contains("ollama-win") {
+            "ollama-win".to_owned()
+        } else {
+            "ollama".to_owned()
+        }
+    } else if s.contains("lmstudio") || s.contains("lm-studio") {
+        if s.contains("/mnt/c/") || s.contains("lmstudio-win") {
+            "lmstudio-win".to_owned()
+        } else {
+            "lmstudio".to_owned()
+        }
+    } else if s.contains("huggingface") || s.contains("hf-cache") {
+        if s.contains("/mnt/c/") || s.contains("huggingface-win") {
+            "huggingface-win".to_owned()
+        } else {
+            "huggingface".to_owned()
+        }
+    } else {
+        "local".to_owned()
+    }
+}
+
+fn build_scan_roots(extra_roots: &[PathBuf], include_defaults: bool) -> Vec<(String, PathBuf)> {
+    let mut roots: Vec<(String, PathBuf)> = Vec::new();
+
+    for p in extra_roots {
+        let kind = infer_source_kind_from_path(p);
+        push_unique_root(&mut roots, kind, p.clone());
+    }
+
+    if !include_defaults {
+        return roots;
+    }
+
+    // 1. Explicit llama.cpp override ($LLAMA_CACHE)
+    if let Ok(v) = std::env::var("LLAMA_CACHE") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            push_unique_root(&mut roots, "llama.cpp".to_owned(), PathBuf::from(trimmed));
+        }
+    }
+
+    // 2. Explicit NulKast external directories ($NULKAST_EXTERNAL_DIRS, colon-separated)
+    if let Ok(v) = std::env::var("NULKAST_EXTERNAL_DIRS") {
+        for raw in v.split(':') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            expand_external_mount_root(&mut roots, &p);
+        }
+    }
+
+    // 3. Standard Docker read-only external mount root (/data/external)
+    let docker_ext = PathBuf::from("/data/external");
+    if docker_ext.is_dir() {
+        expand_external_mount_root(&mut roots, &docker_ext);
+    }
+
+    // 4. Linux / WSL XDG & HOME caches
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            push_unique_root(
+                &mut roots,
+                "llama.cpp".to_owned(),
+                PathBuf::from(trimmed).join("llama.cpp"),
+            );
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        push_unique_root(&mut roots, "llama.cpp".to_owned(), h.join(".cache/llama.cpp"));
+        push_unique_root(&mut roots, "huggingface".to_owned(), h.join(".cache/huggingface/hub"));
+        push_unique_root(&mut roots, "ollama".to_owned(), h.join(".ollama/models/blobs"));
+        push_unique_root(&mut roots, "lmstudio".to_owned(), h.join(".lmstudio/models"));
+    }
+
+    // System-wide Linux Ollama cache
+    let sys_ollama = PathBuf::from("/usr/share/ollama/.ollama/models/blobs");
+    if sys_ollama.is_dir() {
+        push_unique_root(&mut roots, "ollama".to_owned(), sys_ollama);
+    }
+
+    // 5. WSL2 Windows interop paths (/mnt/c/Users/<user>/...)
+    let win_users = Path::new("/mnt/c/Users");
+    if let Ok(entries) = std::fs::read_dir(win_users) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "all users" | "default" | "default user" | "public"
+            ) {
+                continue;
+            }
+            for (kind, rel) in [
+                ("llama.cpp-win", "AppData/Local/llama.cpp"),
+                ("llama.cpp-win", ".cache/llama.cpp"),
+                ("huggingface-win", ".cache/huggingface/hub"),
+                ("ollama-win", ".ollama/models/blobs"),
+                ("lmstudio-win", ".lmstudio/models"),
+            ] {
+                let cand = p.join(rel);
+                if cand.is_dir() {
+                    push_unique_root(&mut roots, kind.to_owned(), cand);
+                }
+            }
+        }
+    }
+
+    roots
+}
+
+fn expand_external_mount_root(roots: &mut Vec<(String, PathBuf)>, p: &Path) {
+    if p.file_name().and_then(|s| s.to_str()) == Some("external") && p.is_dir() {
+        let mut had_subdirs = false;
+        if let Ok(entries) = std::fs::read_dir(p) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|sp| sp.is_dir())
+                .collect();
+            subdirs.sort();
+            for sp in subdirs {
+                had_subdirs = true;
+                let kind = infer_source_kind_from_path(&sp);
+                push_unique_root(roots, kind, sp);
+            }
+        }
+        if !had_subdirs {
+            push_unique_root(roots, "external".to_owned(), p.to_path_buf());
+        }
+    } else {
+        let kind = infer_source_kind_from_path(p);
+        push_unique_root(roots, kind, p.to_path_buf());
+    }
+}
+
+fn has_gguf_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+fn fast_file_fingerprint(path: &Path, total_size: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(total_size.to_le_bytes());
+
+    let mut buf = vec![0u8; 1024 * 1024];
+    let n1 = f.read(&mut buf)?;
+    hasher.update(&buf[..n1]);
+
+    let file_len = f.metadata()?.len();
+    if file_len > buf.len() as u64 {
+        let tail_start = file_len.saturating_sub(buf.len() as u64);
+        f.seek(SeekFrom::Start(tail_start))?;
+        let n2 = f.read(&mut buf)?;
+        hasher.update(&buf[..n2]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Try to resolve friendly `name:tag` from Ollama's sibling `../manifests` tree for a blob digest.
+fn resolve_ollama_manifest_tag(blob_path: &Path) -> Option<String> {
+    let fname = blob_path.file_name()?.to_str()?;
+    let hex = fname
+        .strip_prefix("sha256-")
+        .or_else(|| fname.strip_prefix("sha256_"))?;
+    let expected_digest = format!("sha256:{hex}");
+    let manifests_root = blob_path.parent()?.parent()?.join("manifests");
+    if !manifests_root.is_dir() {
+        return None;
+    }
+
+    fn walk_manifests(
+        dir: &Path,
+        root: &Path,
+        expected_digest: &str,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 6 {
+            return None;
+        }
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(found) = walk_manifests(&p, root, expected_digest, depth + 1) {
+                    return Some(found);
+                }
+            } else if p.is_file()
+                && let Ok(text) = std::fs::read_to_string(&p)
+                && text.contains(expected_digest)
+                && let Ok(rel) = p.strip_prefix(root)
+            {
+                let parts: Vec<&str> = rel
+                    .iter()
+                    .filter_map(|os| os.to_str())
+                    .collect();
+                // Standard Ollama layout: <registry>/<namespace>/<model>/<tag>
+                if parts.len() >= 2 {
+                    let tag = parts[parts.len() - 1];
+                    let model = parts[parts.len() - 2];
+                    let ns = if parts.len() >= 3 && parts[parts.len() - 3] != "library" {
+                        format!("{}/", parts[parts.len() - 3])
+                    } else {
+                        String::new()
+                    };
+                    return Some(format!("{ns}{model}:{tag}"));
+                }
+            }
+        }
+        None
+    }
+
+    walk_manifests(&manifests_root, &manifests_root, &expected_digest, 0)
+}
+
+fn derive_scanned_model_name(source_kind: &str, path: &Path, split_prefix: Option<&str>) -> String {
+    let prefix = match source_kind {
+        "llama.cpp" | "llama.cpp-win" => "llamacpp",
+        "ollama" | "ollama-win" => "ollama-local",
+        "huggingface" | "huggingface-win" => "hf-cache",
+        "lmstudio" | "lmstudio-win" => "lmstudio",
+        _ => "local",
+    };
+
+    if prefix == "ollama-local" {
+        if let Some(tag) = resolve_ollama_manifest_tag(path) {
+            return format!("{prefix}:{tag}");
+        }
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("model");
+        let short = &fname[..fname.len().min(19)];
+        return format!("{prefix}:{short}");
+    }
+
+    let raw_stem = if let Some(sp) = split_prefix {
+        sp.to_owned()
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_owned()
+    };
+    let clean: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("{prefix}:{clean}")
+}
+
+fn scan_roots_internal(roots: &[(String, PathBuf)]) -> ScanReport {
+    let mut searched_roots = Vec::new();
+    let mut found = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen_canon_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut seen_split_keys: std::collections::HashSet<(PathBuf, String, usize)> =
+        std::collections::HashSet::new();
+
+    for (source_kind, root) in roots {
+        let exists = root.is_dir();
+        searched_roots.push(ScanRootInfo {
+            source: source_kind.clone(),
+            path: root.to_string_lossy().into_owned(),
+            exists,
+        });
+        if !exists {
+            continue;
+        }
+
+        let mut candidate_files: Vec<PathBuf> = Vec::new();
+        let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        collect_candidate_files(root, source_kind, 0, &mut visited_dirs, &mut candidate_files);
+        // Prefer `.gguf` human-readable paths (e.g. HF snapshots symlinks) before opaque blob hashes.
+        candidate_files.sort_by(|a, b| {
+            let a_gguf = a
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+            let b_gguf = b
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+            b_gguf.cmp(&a_gguf).then_with(|| a.cmp(b))
+        });
+
+        for file_path in candidate_files {
+            let Some(fname) = file_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let rel_str = file_path
+                .strip_prefix(root)
+                .unwrap_or(&file_path)
+                .to_string_lossy();
+            let is_gguf_ext = file_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+
+            if is_gguf_ext && is_auxiliary_gguf(&rel_str) {
+                continue;
+            }
+
+            // Handle multi-shard GGUF (`*-00001-of-NNNNN.gguf`) as one logical model.
+            if is_gguf_ext
+                && let Some(split) = parse_split_gguf(fname)
+                && let Some(parent) = file_path.parent()
+            {
+                let parent_canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                let split_key = (parent_canon, split.file_prefix.clone(), split.count);
+                if !seen_split_keys.insert(split_key) {
+                    continue;
+                }
+                let first_shard = parent.join(split.local_shard_name(1));
+                let mut total_bytes: u64 = 0;
+                let mut missing_shards = Vec::new();
+                for idx in 1..=split.count {
+                    let sp = parent.join(split.local_shard_name(idx));
+                    match std::fs::metadata(&sp) {
+                        Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                            total_bytes += meta.len();
+                        }
+                        _ => missing_shards.push(idx),
+                    }
+                }
+                if !missing_shards.is_empty() {
+                    warnings.push(format!(
+                        "Skipping incomplete split GGUF {} in {} (missing shard(s): {:?})",
+                        split.file_prefix,
+                        parent.display(),
+                        missing_shards
+                    ));
+                    continue;
+                }
+                if !has_gguf_magic(&first_shard) {
+                    warnings.push(format!(
+                        "Skipping invalid GGUF header on split shard 1: {}",
+                        first_shard.display()
+                    ));
+                    continue;
+                }
+                let canon = std::fs::canonicalize(&first_shard).unwrap_or_else(|_| first_shard.clone());
+                if !seen_canon_files.insert(canon) {
+                    continue;
+                }
+                let name = derive_scanned_model_name(source_kind, &first_shard, Some(&split.file_prefix));
+                found.push(ScannedModel {
+                    name,
+                    source_kind: source_kind.clone(),
+                    path: first_shard.to_string_lossy().into_owned(),
+                    size_bytes: total_bytes,
+                    shard_count: split.count,
+                    status: "discovered".to_owned(),
+                });
+                continue;
+            }
+
+            let Ok(meta) = std::fs::metadata(&file_path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() < 32 {
+                continue;
+            }
+            if !has_gguf_magic(&file_path) {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+            if !seen_canon_files.insert(canon) {
+                continue;
+            }
+            let name = derive_scanned_model_name(source_kind, &file_path, None);
+            found.push(ScannedModel {
+                name,
+                source_kind: source_kind.clone(),
+                path: file_path.to_string_lossy().into_owned(),
+                size_bytes: meta.len(),
+                shard_count: 1,
+                status: "discovered".to_owned(),
+            });
+        }
+    }
+
+    ScanReport {
+        searched_roots,
+        found,
+        newly_registered: 0,
+        already_registered: 0,
+        warnings,
+    }
+}
+
+fn collect_candidate_files(
+    dir: &Path,
+    source_kind: &str,
+    depth: usize,
+    visited_dirs: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > 6 {
+        return;
+    }
+    let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited_dirs.insert(dir_canon) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let is_ollama = source_kind.starts_with("ollama");
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() {
+            let skip = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| matches!(n, ".git" | "node_modules" | "target" | ".locks"));
+            if !skip {
+                collect_candidate_files(&p, source_kind, depth + 1, visited_dirs, out);
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if lower.ends_with(".gguf")
+            || (is_ollama && (lower.starts_with("sha256-") || lower.starts_with("sha256_")))
+        {
+            out.push(p);
+        }
+    }
 }
 
 fn classify_model_category(id: &str, tags: &[String]) -> &'static str {
@@ -1115,5 +1747,62 @@ mod tests {
         assert!(!s3.exists());
         assert!(!split_dir.exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scan_external_links_ggufs_and_remove_preserves_external_files() {
+        let pid = std::process::id();
+        let tmp_data = std::env::temp_dir().join(format!("nk_hub_scan_data_{pid}"));
+        let tmp_llama = std::env::temp_dir().join(format!("nk_hub_scan_llama.cpp_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_data);
+        let _ = std::fs::remove_dir_all(&tmp_llama);
+        std::fs::create_dir_all(&tmp_llama).unwrap();
+
+        // 1. Valid single GGUF file (llama.cpp cache naming)
+        let single = tmp_llama.join("unsloth_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf");
+        std::fs::write(&single, b"GGUF\x03\x00\x00\x00dummy-weights-payload-0123456789abcdef").unwrap();
+
+        // 2. Auxiliary mmproj file (must be skipped)
+        let mmproj = tmp_llama.join("mmproj-Qwen3-8B-F16.gguf");
+        std::fs::write(&mmproj, b"GGUF\x03\x00\x00\x00auxiliary-clip-projector-payload").unwrap();
+
+        // 3. Non-GGUF etag file (must be skipped)
+        std::fs::write(tmp_llama.join("unsloth_Qwen3-8B.etag"), b"\"etag123\"").unwrap();
+
+        // 4. Complete 2-shard split GGUF
+        let sh1 = tmp_llama.join("Mixtral-Q4_K_M-00001-of-00002.gguf");
+        let sh2 = tmp_llama.join("Mixtral-Q4_K_M-00002-of-00002.gguf");
+        std::fs::write(&sh1, b"GGUF\x03\x00\x00\x00shard-one-payload-0123456789").unwrap();
+        std::fs::write(&sh2, b"GGUF\x03\x00\x00\x00shard-two-payload-0123456789").unwrap();
+
+        // 5. Incomplete split GGUF (shard 2 of 2 missing -> warning, not registered)
+        let inc1 = tmp_llama.join("Broken-Q4_K_M-00001-of-00002.gguf");
+        std::fs::write(&inc1, b"GGUF\x03\x00\x00\x00incomplete-shard-payload-012345").unwrap();
+
+        let hub = ModelHub::open(&tmp_data).unwrap();
+        let report = hub.scan_external(std::slice::from_ref(&tmp_llama), true).unwrap();
+
+        assert!(report.newly_registered >= 2);
+        assert!(report.warnings.iter().any(|w| w.contains("Broken-Q4_K_M")));
+        assert!(report.found.iter().any(|m| m.name == "llamacpp:unsloth_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M" && m.status == "registered"));
+        assert!(report.found.iter().any(|m| m.name == "llamacpp:Mixtral-Q4_K_M" && m.shard_count == 2 && m.status == "registered"));
+        assert!(!report.found.iter().any(|m| m.name.contains("mmproj")));
+
+        // Idempotent second scan reports already_registered and adds 0 new rows.
+        let report2 = hub.scan_external(std::slice::from_ref(&tmp_llama), true).unwrap();
+        assert_eq!(report2.newly_registered, 0);
+        assert!(report2.already_registered >= 2);
+
+        // ModelHub::resolve() points straight to the external file (zero copy).
+        let resolved = hub.resolve("llamacpp:unsloth_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M").unwrap();
+        assert_eq!(resolved, single);
+
+        // Removing an external linked model MUST unregister only and NEVER delete the external file!
+        let freed = hub.remove("llamacpp:unsloth_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M").unwrap();
+        assert_eq!(freed, 0);
+        assert!(single.exists(), "external llama.cpp file must never be deleted on nk rm");
+
+        let _ = std::fs::remove_dir_all(&tmp_data);
+        let _ = std::fs::remove_dir_all(&tmp_llama);
     }
 }

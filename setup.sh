@@ -262,6 +262,59 @@ COMPOSE_PROJ="$(basename "$REPO_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z
 MODELS_VOL="${COMPOSE_PROJ}_nk-models"
 TARGET_VOL="${COMPOSE_PROJ}_nk-cargo-target"
 
+# Auto-detect existing host external GGUF caches (llama.cpp, HF, Ollama, LM Studio, WSL2 Windows)
+# and mount them read-only (:ro) into /data/external/<label> so nk can use them zero-copy.
+DOCKER_EXT_ARGS=()
+EXT_MOUNT_COUNT=0
+add_ext_mount() {
+  local label="$1"
+  local host_dir="$2"
+  if [[ -n "$host_dir" && -d "$host_dir" ]]; then
+    # Avoid duplicate mount labels or duplicate host paths
+    local canon
+    canon="$(cd "$host_dir" 2>/dev/null && pwd -P || echo "$host_dir")"
+    if [[ " ${SEEN_EXT_CANON[*]:-} " != *" ${canon} "* ]]; then
+      SEEN_EXT_CANON+=("$canon")
+      DOCKER_EXT_ARGS+=(-v "${canon}:/data/external/${label}:ro")
+      EXT_MOUNT_COUNT=$((EXT_MOUNT_COUNT + 1))
+      info "Mounting external cache read-only: ${canon} -> /data/external/${label}"
+    fi
+  fi
+}
+SEEN_EXT_CANON=()
+[[ -n "${LLAMA_CACHE:-}" ]] && add_ext_mount "llama.cpp-env" "$LLAMA_CACHE"
+[[ -n "${XDG_CACHE_HOME:-}" ]] && add_ext_mount "llama.cpp-xdg" "${XDG_CACHE_HOME}/llama.cpp"
+add_ext_mount "llama.cpp" "${HOME}/.cache/llama.cpp"
+add_ext_mount "huggingface" "${HOME}/.cache/huggingface/hub"
+add_ext_mount "ollama" "${HOME}/.ollama/models"
+add_ext_mount "ollama-sys" "/usr/share/ollama/.ollama/models"
+add_ext_mount "lmstudio" "${HOME}/.lmstudio/models"
+if [[ -d /mnt/c/Users ]]; then
+  for wuser in /mnt/c/Users/*; do
+    [[ -d "$wuser" ]] || continue
+    wbase="$(basename "$wuser")"
+    case "${wbase,,}" in
+      "all users"|"default"|"default user"|"public") continue ;;
+    esac
+    add_ext_mount "llama.cpp-win-${wbase}" "${wuser}/AppData/Local/llama.cpp"
+    add_ext_mount "llama.cpp-win-cache-${wbase}" "${wuser}/.cache/llama.cpp"
+    add_ext_mount "huggingface-win-${wbase}" "${wuser}/.cache/huggingface/hub"
+    add_ext_mount "ollama-win-${wbase}" "${wuser}/.ollama/models"
+    add_ext_mount "lmstudio-win-${wbase}" "${wuser}/.lmstudio/models"
+  done
+fi
+if [[ -n "${NULKAST_EXTERNAL_DIRS:-}" ]]; then
+  IFS=':' read -r -a CUSTOM_EXT_DIRS <<< "$NULKAST_EXTERNAL_DIRS"
+  ext_idx=1
+  for cdir in "${CUSTOM_EXT_DIRS[@]}"; do
+    [[ -n "$cdir" ]] && add_ext_mount "custom-${ext_idx}" "$cdir"
+    ext_idx=$((ext_idx + 1))
+  done
+fi
+if [[ $EXT_MOUNT_COUNT -gt 0 ]]; then
+  DOCKER_EXT_ARGS+=(-e NULKAST_EXTERNAL_DIRS=/data/external)
+fi
+
 docker run -d \
   --name "$CONTAINER_NAME" \
   --restart unless-stopped \
@@ -274,6 +327,7 @@ docker run -d \
   -e NULKAST_DATA_DIR=/data/models \
   -e NULKAST_WEB_DIR=/workspace/web \
   -e NULKAST_BACKEND="$BACKEND_ENV" \
+  "${DOCKER_EXT_ARGS[@]}" \
   "${DOCKER_GPU_ARGS[@]}" \
   nulkast-llm-dev:cpu \
   /workspace/target/release/nk serve >/dev/null
@@ -332,6 +386,11 @@ if [[ $READY -ne 1 ]]; then
   exit 1
 fi
 ok "NulKast-LLM server is live at http://localhost:${PORT}"
+
+if [[ $EXT_MOUNT_COUNT -gt 0 ]]; then
+  info "Scanning ${EXT_MOUNT_COUNT} mounted external cache(s) for existing GGUF models..."
+  NULKAST_URL="http://127.0.0.1:${PORT}" "$HOME/.local/bin/nk" scan || true
+fi
 
 printf "\n"
 NULKAST_URL="http://127.0.0.1:${PORT}" "$HOME/.local/bin/nk" diag || true

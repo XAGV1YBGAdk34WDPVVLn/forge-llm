@@ -82,6 +82,15 @@ enum Commands {
     Pull { model: String },
     /// List downloaded models in the local catalog
     List,
+    /// Locate & zero-copy link GGUF models from llama.cpp, Ollama, Hugging Face, LM Studio, or custom paths
+    Scan {
+        /// Extra directory path(s) to scan for GGUF models
+        #[arg(short = 'p', long = "path")]
+        paths: Vec<PathBuf>,
+        /// Only report discovered models without registering them into catalog.db
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
     /// Remove a model and delete its blob if unreferenced
     Rm { model: String },
     /// Inspect a GGUF file's metadata, architecture, and tensors
@@ -220,6 +229,13 @@ async fn async_main(cli: Cli) {
             }
             return;
         }
+        Commands::Scan { paths, dry_run } if !cli.data_dir.exists() => {
+            if let Err(e) = agent::commands::cmd_scan_remote(url, paths, *dry_run).await {
+                eprintln!("nk scan error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Commands::Pull { model } if !cli.data_dir.exists() => {
             if let Err(e) = agent::commands::cmd_pull_remote(url, model).await {
                 eprintln!("nk pull error: {e}");
@@ -289,7 +305,7 @@ async fn async_main(cli: Cli) {
         Commands::List => {
             let models = hub.list().expect("list models");
             if models.is_empty() {
-                println!("No models installed. Try: nk pull ollama:smollm2:135m");
+                println!("No models installed. Try: nk pull ollama:smollm2:135m or nk scan");
             } else {
                 println!("{:<36} {:>10} {:<14} SOURCE", "NAME", "SIZE(MiB)", "SHA256");
                 for m in models {
@@ -303,6 +319,15 @@ async fn async_main(cli: Cli) {
                 }
             }
         }
+        Commands::Scan { paths, dry_run } => match hub.scan_external(&paths, !dry_run) {
+            Ok(report) => {
+                agent::commands::print_scan_report("External Model Cache Scan", &report);
+            }
+            Err(e) => {
+                eprintln!("Scan failed: {e}");
+                std::process::exit(1);
+            }
+        },
         Commands::Rm { model } => match hub.remove(&model) {
             Ok(freed) => println!(
                 "Removed {model} (freed {:.2} MiB)",

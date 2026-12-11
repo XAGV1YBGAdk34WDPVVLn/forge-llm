@@ -225,6 +225,14 @@ struct PullReq {
     name: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ScanReq {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    register: Option<bool>,
+}
+
 #[derive(Debug, Deserialize)]
 struct DiscoverQuery {
     source: Option<String>,
@@ -772,6 +780,8 @@ async fn ollama_tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     serde_json::json!({
                         "name": m.name,
                         "model": m.name,
+                        "source": m.source,
+                        "external": m.is_external(),
                         "size": m.size_bytes,
                         "digest": m.sha256,
                         "vram_fit": vram_fit,
@@ -855,6 +865,46 @@ async fn discover_sync(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             (StatusCode::OK, Json(serde_json::json!({"status": "synced", "synced": synced, "count": items.len(), "models": items}))).into_response()
         }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn scan_external_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let hub = state.hub.clone();
+    match tokio::task::spawn_blocking(move || hub.scan_external(&[], false)).await {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("scan task failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn scan_external_post(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<ScanReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let register = req.register.unwrap_or(true);
+    let extra_paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
+    let hub = state.hub.clone();
+    match tokio::task::spawn_blocking(move || hub.scan_external(&extra_paths, register)).await {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("scan task failed: {e}")})),
+        )
+            .into_response(),
     }
 }
 
@@ -1830,6 +1880,7 @@ pub async fn serve(
         .route("/api/generate", post(ollama_generate))
         .route("/api/discover", get(discover_list))
         .route("/api/discover/sync", post(discover_sync))
+        .route("/api/scan", get(scan_external_get).post(scan_external_post))
         .route("/api/jobs", get(jobs_list))
         .route("/api/jobs/pull", post(jobs_pull))
         .route("/api/jobs/clear", delete(jobs_clear))
