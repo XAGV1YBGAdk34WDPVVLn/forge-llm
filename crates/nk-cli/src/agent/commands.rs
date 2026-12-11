@@ -597,12 +597,61 @@ pub struct ProviderAddArgs {
     pub discover: bool,
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct ProviderAddGoogleArgs {
+    /// Provider name in ~/.nk/config.json (default: `gcp` when --project is set, `gemini` otherwise)
+    #[arg(default_value = "")]
+    pub name: String,
+    /// Google Cloud Project ID for Vertex AI (omit for Google AI Studio / personal Gemini API)
+    #[arg(long, env = "GOOGLE_CLOUD_PROJECT")]
+    pub project: Option<String>,
+    /// Vertex AI location (default: `global`; e.g. `us-central1`, `europe-west4`)
+    #[arg(long, default_value = "global")]
+    pub location: String,
+    /// Use `gcloud auth application-default print-access-token` instead of `gcloud auth print-access-token`
+    #[arg(long, default_value_t = false)]
+    pub adc: bool,
+    /// Env var holding personal Gemini API key (default: `GEMINI_API_KEY` when --project is omitted)
+    #[arg(long)]
+    pub api_key_env: Option<String>,
+    /// Optional direct Gemini API key (prefer --api-key-env GEMINI_API_KEY)
+    #[arg(long)]
+    pub api_key: Option<String>,
+    /// Optional custom auth command override (defaults to `gcloud auth print-access-token` for Vertex AI)
+    #[arg(long)]
+    pub auth_cmd: Option<String>,
+    /// Optional friendly category label for `/list` & `nk list`
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Optional base URL override (auto-computed for Vertex AI or Gemini API when omitted)
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// Explicit Gemini model ID(s) to seed into config (repeatable)
+    #[arg(long = "model")]
+    pub models: Vec<String>,
+    /// Default model ID for this Google provider
+    #[arg(long)]
+    pub default_model: Option<String>,
+    /// Context window override (default: `1048576` / 1M)
+    #[arg(long)]
+    pub ctx: Option<String>,
+    /// Set this Google Cloud provider as the default in ~/.nk/config.json
+    #[arg(long, default_value_t = false)]
+    pub set_default: bool,
+    /// Query `/models` right after adding and save discovered Gemini models
+    #[arg(long, default_value_t = false)]
+    pub discover: bool,
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum ProviderSubcommand {
     /// List configured local and corporate/remote gateway providers
     List,
     /// Add or update a named OpenAI-compatible gateway provider in ~/.nk/config.json
     Add(Box<ProviderAddArgs>),
+    /// Quick-setup Google Cloud Vertex AI (`--project`) or personal Gemini API (`GEMINI_API_KEY`)
+    #[command(name = "add-google")]
+    AddGoogle(Box<ProviderAddGoogleArgs>),
     /// Query a provider's `/v1/models` endpoint and save discovered models into ~/.nk/config.json
     Discover {
         /// Provider name (e.g. `corp`)
@@ -757,6 +806,158 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
             );
             if discover {
                 cmd_provider_discover(clean_name).await?;
+            }
+            Ok(())
+        }
+        ProviderSubcommand::AddGoogle(boxed) => {
+            let ProviderAddGoogleArgs {
+                name,
+                project,
+                location,
+                adc,
+                api_key_env,
+                api_key,
+                auth_cmd,
+                label,
+                base_url,
+                mut models,
+                default_model,
+                ctx,
+                set_default,
+                discover,
+            } = *boxed;
+
+            let is_vertex = project
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let clean_name = if !name.trim().is_empty() {
+                name.trim().to_string()
+            } else if is_vertex {
+                "gcp".to_string()
+            } else {
+                "gemini".to_string()
+            };
+            if clean_name.contains('/') || clean_name.contains(':') || clean_name.eq_ignore_ascii_case("local") {
+                return Err(format!("invalid provider name `{clean_name}`"));
+            }
+
+            let resolved_url = if let Some(u) = base_url.filter(|s| !s.trim().is_empty()) {
+                u.trim().trim_end_matches('/').to_string()
+            } else if let Some(ref proj) = project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let loc = location.trim();
+                let host = if loc.eq_ignore_ascii_case("global") {
+                    "aiplatform.googleapis.com".to_string()
+                } else {
+                    format!("{loc}-aiplatform.googleapis.com")
+                };
+                format!("https://{host}/v1/projects/{proj}/locations/{loc}/endpoints/openapi")
+            } else {
+                "https://generativelanguage.googleapis.com/v1beta/openai".to_string()
+            };
+
+            let resolved_auth_cmd = if is_vertex {
+                Some(auth_cmd.unwrap_or_else(|| {
+                    if adc {
+                        "gcloud auth application-default print-access-token".to_string()
+                    } else {
+                        "gcloud auth print-access-token".to_string()
+                    }
+                }))
+            } else {
+                auth_cmd
+            };
+            let resolved_api_key_env = if !is_vertex && resolved_auth_cmd.is_none() && api_key.is_none() {
+                Some(api_key_env.unwrap_or_else(|| "GEMINI_API_KEY".to_string()))
+            } else {
+                api_key_env
+            };
+
+            if models.is_empty() && !discover {
+                if is_vertex {
+                    models = vec![
+                        "google/gemini-2.5-pro".to_string(),
+                        "google/gemini-2.5-flash".to_string(),
+                    ];
+                } else {
+                    models = vec![
+                        "gemini-2.5-pro".to_string(),
+                        "gemini-2.5-flash".to_string(),
+                    ];
+                }
+            }
+            let resolved_default_model = default_model.or_else(|| models.first().cloned());
+            let ctx_tokens = match ctx.as_deref() {
+                Some(raw) => parse_ctx_value(raw)?.unwrap_or(1_048_576),
+                None => 1_048_576,
+            };
+            let resolved_label = label.or_else(|| {
+                Some(if is_vertex {
+                    format!("Google Cloud (Vertex AI · {clean_name})")
+                } else {
+                    format!("Google Cloud (Gemini API · {clean_name})")
+                })
+            });
+
+            let pcfg = ProviderConfig {
+                kind: "openai-compat".to_string(),
+                label: resolved_label,
+                base_url: resolved_url.clone(),
+                api_key_env: resolved_api_key_env.clone(),
+                api_key,
+                auth_cmd: resolved_auth_cmd.clone(),
+                auth_header: None,
+                auth_prefix: None,
+                headers: BTreeMap::new(),
+                query_params: BTreeMap::new(),
+                chat_path: None,
+                models_path: None,
+                ca_cert_path: None,
+                models,
+                default_model: resolved_default_model,
+                context_window: Some(ctx_tokens),
+                send_reasoning_effort: Some(false),
+                include_usage: Some(true),
+                use_max_completion_tokens: Some(false),
+                temperature: None,
+                send_temperature: Some(true),
+            };
+
+            let mut cfg = config::load_config();
+            cfg.providers.insert(clean_name.clone(), pcfg);
+            if set_default {
+                cfg.default_provider = Some(clean_name.clone());
+            }
+            config::save_config(&cfg).map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
+            println!(
+                "{}",
+                theme::ok_msg(&format!(
+                    "Saved Google Cloud provider `{clean_name}` ({}) -> {resolved_url}",
+                    if is_vertex { "Vertex AI" } else { "Gemini API" }
+                ))
+            );
+            if is_vertex {
+                let has_gcloud = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg("command -v gcloud >/dev/null 2>&1")
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !has_gcloud && resolved_auth_cmd.as_deref().is_some_and(|c| c.contains("gcloud")) {
+                    println!(
+                        "  {} `gcloud` CLI not found in PATH. Authenticate via `gcloud auth login` (or `gcloud auth application-default login` with `--adc`), or use personal Gemini API with `--api-key-env GEMINI_API_KEY`.",
+                        theme::paint(YELLOW, "Auth note:")
+                    );
+                }
+            } else if let Some(ref env_var) = resolved_api_key_env
+                && std::env::var(env_var).ok().is_none_or(|v| v.trim().is_empty())
+            {
+                println!(
+                    "  {} Set `export {env_var}=<your-google-ai-studio-key>` in your shell before running `nk`.",
+                    theme::paint(YELLOW, "Auth note:")
+                );
+            }
+            if discover {
+                cmd_provider_discover(&clean_name).await?;
             }
             Ok(())
         }

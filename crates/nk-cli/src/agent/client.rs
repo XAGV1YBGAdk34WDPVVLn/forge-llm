@@ -488,6 +488,8 @@ impl NkClient {
         let mut finish_reason: Option<String> = None;
         let mut cancelled = false;
         let mut saw_done = false;
+        let stream_started = Instant::now();
+        let mut first_token_at: Option<Instant> = None;
 
         'outer: loop {
             if cancel.load(Ordering::Relaxed) {
@@ -707,12 +709,28 @@ impl NkClient {
                 }
             }
             if !batch_text.is_empty() {
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
                 on_text(&batch_text);
                 if batch_text.capacity() > 65_536 {
                     batch_text.clear();
                     batch_text.shrink_to(512);
                 }
             }
+        }
+
+        // Fill wall-clock decode tok/s for remote/Google Cloud gateways that return `usage` without `nk_perf`.
+        if let Some(ref mut p) = perf
+            && p.decode_tok_s <= 0.0
+            && p.generated_tokens > 0
+        {
+            let elapsed = first_token_at
+                .unwrap_or(stream_started)
+                .elapsed()
+                .as_secs_f64()
+                .max(0.05);
+            p.decode_tok_s = p.generated_tokens as f64 / elapsed;
         }
 
         let tool_calls: Vec<ToolCallDelta> = tc_map.into_iter().filter(|t| !t.name.is_empty()).collect();

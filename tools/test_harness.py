@@ -1375,6 +1375,27 @@ def test_layer_corporate_gateway_providers() -> str:
             return True, parsed.path
 
         def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            # Google Cloud Gemini API OpenAI-compat route (`/v1beta/openai/models`)
+            if parsed.path == "/v1beta/openai/models":
+                if self.headers.get("Authorization") != "Bearer gemini-personal-key-7":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                body = json.dumps({
+                    "object": "list",
+                    "data": [
+                        {"id": "gemini-2.5-pro", "object": "model"},
+                        {"id": "gemini-2.5-flash", "object": "model"},
+                    ],
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             ok, path = self._check_auth_and_query()
             if not ok:
                 return
@@ -1397,6 +1418,43 @@ def test_layer_corporate_gateway_providers() -> str:
             self.end_headers()
 
         def do_POST(self) -> None:
+            parsed_post = urlparse(self.path)
+            # Google Cloud Gemini API (`/v1beta/openai/chat/completions`) and Vertex AI (`/endpoints/openapi/chat/completions`)
+            if parsed_post.path in (
+                "/v1beta/openai/chat/completions",
+                "/v1/projects/demo-proj/locations/global/endpoints/openapi/chat/completions",
+            ):
+                expected_auth = (
+                    "Bearer gemini-personal-key-7"
+                    if parsed_post.path.startswith("/v1beta/openai")
+                    else "Bearer gcloud-oauth-tok-88"
+                )
+                if self.headers.get("Authorization") != expected_auth:
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                clen = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(clen).decode())
+                model = payload.get("model", "?")
+                c1 = json.dumps({
+                    "id": "gcp-1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": f"GCP_OK:{model}"}, "finish_reason": None}],
+                })
+                c2 = json.dumps({
+                    "id": "gcp-1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 18, "completion_tokens": 9},
+                })
+                sse = f"data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+                return
+
             ok, path = self._check_auth_and_query()
             if not ok:
                 return
@@ -1591,11 +1649,41 @@ def test_layer_corporate_gateway_providers() -> str:
             f"Gemini thought_signature round-trip failed: rc={r_gem.returncode} out={r_gem.stdout} err={r_gem.stderr}"
         )
 
+        # Google Cloud personal Gemini API (`add-google`) + Vertex AI (`add-google --project ...`)
+        env["GEMINI_API_KEY"] = "gemini-personal-key-7"
+        r_gapi = run_nk([
+            "provider", "add-google", "gemini",
+            "--base-url", f"http://127.0.0.1:{port}/v1beta/openai",
+            "--discover",
+        ])
+        assert r_gapi.returncode == 0 and "gemini-2.5-pro" in r_gapi.stdout, f"{r_gapi.stdout}{r_gapi.stderr}"
+
+        r_vertex = run_nk([
+            "provider", "add-google", "gcp",
+            "--project", "demo-proj",
+            "--base-url", f"http://127.0.0.1:{port}/v1/projects/demo-proj/locations/global/endpoints/openapi",
+            "--auth-cmd", "printf gcloud-oauth-tok-88",
+            "--model", "google/gemini-2.5-flash",
+        ])
+        assert r_vertex.returncode == 0, f"{r_vertex.stdout}{r_vertex.stderr}"
+
+        r_glist = run_nk(["--url", "http://127.0.0.1:1", "--data-dir", "/nonexistent_nk_dir", "list"])
+        assert "Google Cloud (Gemini API · gemini)" in r_glist.stdout, r_glist.stdout
+        assert "Google Cloud (Vertex AI · gcp)" in r_glist.stdout, r_glist.stdout
+
+        r_gchat = run_nk(["-m", "gemini/gemini-2.5-pro", "--mode", "ask", "-p", "hi gemini"])
+        assert r_gchat.returncode == 0 and "GCP_OK:gemini-2.5-pro" in r_gchat.stdout, f"{r_gchat.stdout}{r_gchat.stderr}"
+
+        r_vchat = run_nk(["-m", "gcp/google/gemini-2.5-flash", "--mode", "ask", "-p", "hi vertex"])
+        assert r_vchat.returncode == 0 and "GCP_OK:google/gemini-2.5-flash" in r_vchat.stdout, f"{r_vchat.stdout}{r_vchat.stderr}"
+
         # Switch default provider -> corp -> local -> rm
         assert run_nk(["provider", "use", "corp"]).returncode == 0
         assert run_nk(["provider", "use", "local"]).returncode == 0
         assert run_nk(["provider", "rm", "corp"]).returncode == 0
         assert run_nk(["provider", "rm", "aws-bedrock"]).returncode == 0
+        assert run_nk(["provider", "rm", "gemini"]).returncode == 0
+        assert run_nk(["provider", "rm", "gcp"]).returncode == 0
 
         return "corp gateway add/discover/auth_cmd/headers/query/strict-schema/provider-shorthand/rm PASS"
     finally:

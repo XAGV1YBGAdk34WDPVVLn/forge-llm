@@ -264,7 +264,21 @@ nk provider add corp \
 ```
 - `auth_cmd` may print either a raw token string OR JSON (`{"token":"...","headers":{"x-user":"alice"},"expires_in":900}`). Tokens are cached until `expires_in` and automatically refreshed once on `401 Unauthorized`.
 
-### 3. Azure OpenAI / APIM Gateway
+### 3. Google Cloud (Personal Gemini API or Vertex AI)
+**Personal Gemini API (Google AI Studio key — fastest setup):**
+```bash
+export GEMINI_API_KEY="your-google-ai-studio-key"
+nk provider add-google gemini --discover
+```
+**Google Cloud Vertex AI (`gcloud` OAuth — auto-refreshes short-lived tokens):**
+```bash
+gcloud auth login
+nk provider add-google gcp --project my-gcp-project --location global \
+  --model google/gemini-2.5-pro --model google/gemini-2.5-flash
+```
+*(Add `--adc` to use `gcloud auth application-default print-access-token`. Both show up under dedicated **`Google Cloud (Gemini API · ...)`** / **`Google Cloud (Vertex AI · ...)`** categories in `nk list` and `/list`, preserve Gemini `thought_signature` across multi-turn tool calls, and display live wall-clock `tok/s` in the terminal footer.)*
+
+### 4. Azure OpenAI / APIM Gateway
 ```bash
 nk provider add azure \
   --url https://my-org.openai.azure.com/openai/deployments/gpt-4o \

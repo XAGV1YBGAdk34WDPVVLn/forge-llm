@@ -133,12 +133,23 @@ impl ProviderConfig {
             name.to_ascii_lowercase(),
             self.base_url.to_ascii_lowercase()
         );
-        if hay.contains("amazonaws.com") || hay.contains("bedrock") || hay.contains("aws") {
+        if hay.contains("aiplatform.googleapis.com")
+            || hay.contains("vertex")
+            || hay.contains("google-cloud")
+            || hay.contains("gcloud")
+            || name.eq_ignore_ascii_case("gcp")
+        {
+            format!("Google Cloud (Vertex AI · {name})")
+        } else if hay.contains("generativelanguage.googleapis.com")
+            || hay.contains("aistudio")
+            || hay.contains("gemini")
+            || hay.contains("googleapis.com")
+        {
+            format!("Google Cloud (Gemini API · {name})")
+        } else if hay.contains("amazonaws.com") || hay.contains("bedrock") || hay.contains("aws") {
             format!("AWS Gateway ({name})")
         } else if hay.contains("openai.azure.com") || hay.contains("azure") || hay.contains("apim") {
             format!("Azure OpenAI ({name})")
-        } else if hay.contains("googleapis.com") || hay.contains("vertex") || hay.contains("gemini") {
-            format!("Google / Vertex ({name})")
         } else if hay.contains("anthropic.com") {
             format!("Anthropic ({name})")
         } else if hay.contains("openai.com") {
@@ -181,7 +192,12 @@ impl ProviderConfig {
             } else {
                 format!("/{trimmed}")
             }
-        } else if base.ends_with("/v1")
+        } else if (base.ends_with("/v1")
+            || base.ends_with("/v1beta")
+            || base.ends_with("/v1beta1")
+            || base.ends_with("/v1alpha")
+            || base.ends_with("/openai")
+            || base.ends_with("/openapi"))
             && let Some(stripped) = default_v1_path.strip_prefix("/v1")
         {
             stripped.to_string()
@@ -524,5 +540,31 @@ mod tests {
             ..ProviderConfig::local_nulkast("https://llm.internal.acme.com/v1")
         };
         assert_eq!(corp_gw.category_label("corp"), "Corporate Gateway (corp)");
+
+        let gcp_vertex = ProviderConfig {
+            kind: "openai-compat".into(),
+            base_url: "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/endpoints/openapi".into(),
+            ..ProviderConfig::local_nulkast("https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/endpoints/openapi")
+        };
+        assert_eq!(gcp_vertex.category_label("gcp"), "Google Cloud (Vertex AI · gcp)");
+        assert_eq!(
+            gcp_vertex.endpoint_url("/v1/chat/completions", None),
+            "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/endpoints/openapi/chat/completions"
+        );
+
+        let gemini_api = ProviderConfig {
+            kind: "openai-compat".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            ..ProviderConfig::local_nulkast("https://generativelanguage.googleapis.com/v1beta/openai")
+        };
+        assert_eq!(gemini_api.category_label("gemini"), "Google Cloud (Gemini API · gemini)");
+        assert_eq!(
+            gemini_api.endpoint_url("/v1/chat/completions", None),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            gemini_api.endpoint_url("/v1/models", None),
+            "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        );
     }
 }
