@@ -354,6 +354,77 @@ extern "C" __global__ void matvec_q4_0(
     }
 }
 
+extern "C" __global__ void matvec_q5_0(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols,
+    int batch
+) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    int t0  = blockIdx.y * 4;
+    if (row >= rows || t0 >= batch) return;
+    int nt = min(4, batch - t0);
+    int lane = threadIdx.x;
+    int nb = cols >> 5;
+    size_t row_bytes = static_cast<size_t>(nb) * 22;
+    const uint8_t* w_row = w + static_cast<size_t>(row) * row_bytes;
+
+    if (nt == 1) {
+        const float* x0 = x + static_cast<size_t>(t0) * cols;
+        float s0 = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = w_row + static_cast<size_t>(b) * 22;
+            float d = load_f16_le(blk);
+            uint32_t qh = static_cast<uint32_t>(blk[2])
+                | (static_cast<uint32_t>(blk[3]) << 8)
+                | (static_cast<uint32_t>(blk[4]) << 16)
+                | (static_cast<uint32_t>(blk[5]) << 24);
+            uint8_t bv = blk[6 + (lane & 15)];
+            int lo = (lane < 16) ? (bv & 0x0F) : (bv >> 4);
+            int hi = static_cast<int>(((qh >> lane) & 1u) << 4);
+            int q  = (lo | hi) - 16;
+            s0 = fmaf(d * static_cast<float>(q), x0[b * 32 + lane], s0);
+        }
+        s0 = warp_reduce_sum(s0);
+        if (lane == 0) out[static_cast<size_t>(t0) * rows + row] = s0;
+    } else {
+        const float* x0 = x + static_cast<size_t>(t0) * cols;
+        const float* x1 = x + static_cast<size_t>(t0 + 1) * cols;
+        const float* x2 = (nt > 2) ? (x + static_cast<size_t>(t0 + 2) * cols) : x0;
+        const float* x3 = (nt > 3) ? (x + static_cast<size_t>(t0 + 3) * cols) : x0;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = w_row + static_cast<size_t>(b) * 22;
+            float d = load_f16_le(blk);
+            uint32_t qh = static_cast<uint32_t>(blk[2])
+                | (static_cast<uint32_t>(blk[3]) << 8)
+                | (static_cast<uint32_t>(blk[4]) << 16)
+                | (static_cast<uint32_t>(blk[5]) << 24);
+            uint8_t bv = blk[6 + (lane & 15)];
+            int lo = (lane < 16) ? (bv & 0x0F) : (bv >> 4);
+            int hi = static_cast<int>(((qh >> lane) & 1u) << 4);
+            float wv = d * static_cast<float>((lo | hi) - 16);
+            int idx = b * 32 + lane;
+            s0 = fmaf(wv, x0[idx], s0);
+            s1 = fmaf(wv, x1[idx], s1);
+            if (nt > 2) s2 = fmaf(wv, x2[idx], s2);
+            if (nt > 3) s3 = fmaf(wv, x3[idx], s3);
+        }
+        s0 = warp_reduce_sum(s0);
+        s1 = warp_reduce_sum(s1);
+        if (nt > 2) s2 = warp_reduce_sum(s2);
+        if (nt > 3) s3 = warp_reduce_sum(s3);
+        if (lane == 0) {
+            out[static_cast<size_t>(t0) * rows + row] = s0;
+            out[static_cast<size_t>(t0 + 1) * rows + row] = s1;
+            if (nt > 2) out[static_cast<size_t>(t0 + 2) * rows + row] = s2;
+            if (nt > 3) out[static_cast<size_t>(t0 + 3) * rows + row] = s3;
+        }
+    }
+}
+
 // Vectorized 128-byte coalesced Q4_K kernel:
 // Maps 32 warp lanes directly to the 32 uint32_t words of each 128-byte `qs` block
 // (g = lane >> 3 in 0..4, sub = lane & 7 in 0..8) with float4 (LDG.E.128) input loads!
@@ -2997,6 +3068,29 @@ extern "C" __global__ void dequant_q4_0_to_f16(
     uint8_t bv = blk[2 + (lane & 15)];
     int q = (lane < 16) ? (bv & 0x0F) : (bv >> 4);
     out[static_cast<size_t>(blk_idx) * 32 + lane] = __half_as_ushort(__float2half(d * static_cast<float>(q - 8)));
+}
+
+// 1 warp (32 lanes) per Q5_0 block (32 elements, 22 bytes)
+// grid = (ceil(total_blocks / 4), 1, 1), block = (32, 4, 1)
+extern "C" __global__ void dequant_q5_0_to_f16(
+    const uint8_t* __restrict__ w,
+    uint16_t* __restrict__ out,
+    int total_blocks
+) {
+    int blk_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    if (blk_idx >= total_blocks) return;
+    int lane = threadIdx.x;
+    const uint8_t* blk = w + static_cast<size_t>(blk_idx) * 22;
+    float d = load_f16_le(blk);
+    uint32_t qh = static_cast<uint32_t>(blk[2])
+        | (static_cast<uint32_t>(blk[3]) << 8)
+        | (static_cast<uint32_t>(blk[4]) << 16)
+        | (static_cast<uint32_t>(blk[5]) << 24);
+    uint8_t bv = blk[6 + (lane & 15)];
+    int lo = (lane < 16) ? (bv & 0x0F) : (bv >> 4);
+    int hi = static_cast<int>(((qh >> lane) & 1u) << 4);
+    int q  = (lo | hi) - 16;
+    out[static_cast<size_t>(blk_idx) * 32 + lane] = __half_as_ushort(__float2half(d * static_cast<float>(q)));
 }
 
 // 1 warp (32 lanes) per Q8_0 block (32 elements, 34 bytes)

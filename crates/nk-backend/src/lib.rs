@@ -100,6 +100,7 @@ pub trait GpuBackend: Send + Sync {
                 | nk_core::DType::F16
                 | nk_core::DType::Q8_0
                 | nk_core::DType::Q4_0
+                | nk_core::DType::Q5_0
                 | nk_core::DType::Q3K
                 | nk_core::DType::Q4K
                 | nk_core::DType::Q5K

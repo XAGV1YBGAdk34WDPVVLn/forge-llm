@@ -275,6 +275,7 @@ struct CudaKernels {
     matvec_bf16_vec8_4w1r: *mut c_void,
     matvec_q8_0: *mut c_void,
     matvec_q4_0: *mut c_void,
+    matvec_q5_0: *mut c_void,
     matvec_q3_k: *mut c_void,
     matvec_q4_k: *mut c_void,
     matvec_q5_k: *mut c_void,
@@ -332,6 +333,7 @@ struct CudaKernels {
     dequant_f32_to_f16: *mut c_void,
     dequant_bf16_to_f16: *mut c_void,
     dequant_q4_0_to_f16: *mut c_void,
+    dequant_q5_0_to_f16: *mut c_void,
     dequant_q8_0_to_f16: *mut c_void,
     dequant_q3_k_to_f16: *mut c_void,
     dequant_q4_k_to_f16: *mut c_void,
@@ -548,6 +550,7 @@ impl CudaState {
             DType::BF16 => Some(self.k.matvec_bf16),
             DType::Q8_0 => Some(self.k.matvec_q8_0),
             DType::Q4_0 => Some(self.k.matvec_q4_0),
+            DType::Q5_0 => Some(self.k.matvec_q5_0),
             DType::Q3K => Some(self.k.matvec_q3_k),
             DType::Q4K => Some(self.k.matvec_q4_k),
             DType::Q5K => Some(self.k.matvec_q5_k),
@@ -649,6 +652,7 @@ impl CudaState {
             DType::F32 => Some(cols * 4),
             DType::F16 | DType::BF16 => Some(cols * 2),
             DType::Q4_0 if cols.is_multiple_of(32) => Some((cols / 32) * 18),
+            DType::Q5_0 if cols.is_multiple_of(32) => Some((cols / 32) * 22),
             DType::Q8_0 if cols.is_multiple_of(32) => Some((cols / 32) * 34),
             DType::Q3K if cols.is_multiple_of(256) => Some((cols / 256) * 110),
             DType::Q4K if cols.is_multiple_of(256) => Some((cols / 256) * 144),
@@ -1017,9 +1021,10 @@ impl CudaState {
                     self.launch(self.k.dequant_bf16_to_f16, ((n as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut p, "dq_bf16")?;
                     d_w_f16
                 }
-                DType::Q4_0 | DType::Q8_0 | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K => {
+                DType::Q4_0 | DType::Q5_0 | DType::Q8_0 | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K => {
                     let (func, qk) = match dtype {
                         DType::Q4_0 => (self.k.dequant_q4_0_to_f16, 32usize),
+                        DType::Q5_0 => (self.k.dequant_q5_0_to_f16, 32usize),
                         DType::Q8_0 => (self.k.dequant_q8_0_to_f16, 32usize),
                         DType::Q3K => (self.k.dequant_q3_k_to_f16, 256usize),
                         DType::Q4K => (self.k.dequant_q4_k_to_f16, 256usize),
@@ -1276,6 +1281,7 @@ impl CudaBackend {
             matvec_bf16_vec8_4w1r: get_fn("matvec_bf16_vec8_4w1r")?,
             matvec_q8_0: get_fn("matvec_q8_0")?,
             matvec_q4_0: get_fn("matvec_q4_0")?,
+            matvec_q5_0: get_fn("matvec_q5_0")?,
             matvec_q3_k: get_fn("matvec_q3_k")?,
             matvec_q4_k: get_fn("matvec_q4_k")?,
             matvec_q5_k: get_fn("matvec_q5_k")?,
@@ -1333,6 +1339,7 @@ impl CudaBackend {
             dequant_f32_to_f16: get_fn("dequant_f32_to_f16")?,
             dequant_bf16_to_f16: get_fn("dequant_bf16_to_f16")?,
             dequant_q4_0_to_f16: get_fn("dequant_q4_0_to_f16")?,
+            dequant_q5_0_to_f16: get_fn("dequant_q5_0_to_f16")?,
             dequant_q8_0_to_f16: get_fn("dequant_q8_0_to_f16")?,
             dequant_q3_k_to_f16: get_fn("dequant_q3_k_to_f16")?,
             dequant_q4_k_to_f16: get_fn("dequant_q4_k_to_f16")?,
@@ -5537,5 +5544,74 @@ mod tests {
                 let _ = cuda.free_buf(buf);
             }
         }
+    }
+
+    #[test]
+    fn cuda_q5_0_decode_and_prefill_parity() {
+        let Ok(cuda) = CudaBackend::try_new() else {
+            eprintln!("SKIP cuda_q5_0_decode_and_prefill_parity (no CUDA GPU)");
+            return;
+        };
+        // Non-256-multiple cols (576 = 18 * 32, matching SmolLM2-135M) exercises Q5_0 directly!
+        let rows = 64usize;
+        let cols = 576usize;
+        let blocks_per_row = cols / 32;
+        let mut raw = Vec::with_capacity(rows * blocks_per_row * 22);
+        let mut seed: u32 = 0x9E37_79B9;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..(rows * blocks_per_row) {
+            // f16 scale ~ 0.05..0.25 (exact f16 bits in [0x2C00..0x2FFF])
+            let scale_f16: u16 = 0x2C00u16 + ((next_u32() & 0x03FF) as u16);
+            raw.extend_from_slice(&scale_f16.to_le_bytes());
+            let qh: u32 = next_u32();
+            raw.extend_from_slice(&qh.to_le_bytes());
+            for _ in 0..16 {
+                raw.push((next_u32() & 0xFF) as u8);
+            }
+        }
+        let tv = TensorView::new(DType::Q5_0, &[rows, cols], &raw).unwrap();
+        let d_w = cuda.alloc_weight(&tv).unwrap();
+
+        for batch in [1usize, 3usize, 16usize] {
+            let x: Vec<f32> = (0..batch * cols)
+                .map(|i| ((i as f32) * 0.13).sin() * 0.7)
+                .collect();
+            let d_x = cuda.alloc_f32(x.len()).unwrap();
+            let d_out = cuda.alloc_f32(batch * rows).unwrap();
+            cuda.upload_f32(d_x, &x).unwrap();
+
+            cuda.gpu_matvec_raw(d_w, DType::Q5_0, rows, cols, d_x, d_out, batch)
+                .unwrap();
+            let mut got = vec![0.0f32; batch * rows];
+            cuda.download_f32(d_out, &mut got).unwrap();
+
+            let rb = blocks_per_row * 22;
+            for t in 0..batch {
+                let xt = &x[t * cols..(t + 1) * cols];
+                for r in 0..rows {
+                    let expected = nk_core::quant::vec_dot_scalar(
+                        DType::Q5_0,
+                        &raw[r * rb..(r + 1) * rb],
+                        xt,
+                    )
+                    .unwrap();
+                    let actual = got[t * rows + r];
+                    let tol = if batch >= 8 { 5e-3 } else { 1e-4 };
+                    let rel = (actual - expected).abs() / (expected.abs() + 1.0);
+                    assert!(
+                        rel < tol,
+                        "Q5_0 CUDA parity failed batch={batch} t={t} r={r}: got={actual} expected={expected} rel={rel}"
+                    );
+                }
+            }
+            let _ = cuda.free_buf(d_x);
+            let _ = cuda.free_buf(d_out);
+        }
+        let _ = cuda.free_buf(d_w);
     }
 }
