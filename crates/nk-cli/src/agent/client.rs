@@ -19,6 +19,32 @@ pub struct ToolCallDelta {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    /// Provider-specific tool-call extensions (e.g. Gemini `extra_content.google.thought_signature`,
+    /// LiteLLM `provider_specific_fields.thought_signature`, or flat `thought_signature`) preserved verbatim.
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
+    /// Provider-specific extensions nested under `tool_calls[i].function` preserved verbatim.
+    pub function_extra_fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ToolCallDelta {
+    /// Serialize back to OpenAI-compatible JSON while preserving all provider extensions
+    /// (such as Gemini `extra_content.google.thought_signature` & LiteLLM `provider_specific_fields`).
+    pub fn to_openai_json(&self) -> serde_json::Value {
+        let mut func_obj = self.function_extra_fields.clone();
+        func_obj.insert("name".to_string(), serde_json::Value::String(self.name.clone()));
+        func_obj.insert(
+            "arguments".to_string(),
+            serde_json::Value::String(self.arguments.clone()),
+        );
+        let mut obj = self.extra_fields.clone();
+        obj.insert("id".to_string(), serde_json::Value::String(self.id.clone()));
+        obj.insert(
+            "type".to_string(),
+            serde_json::Value::String("function".to_string()),
+        );
+        obj.insert("function".to_string(), serde_json::Value::Object(func_obj));
+        serde_json::Value::Object(obj)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -32,7 +58,10 @@ pub struct StreamPerf {
 #[derive(Debug, Clone)]
 pub struct StreamTurnResult {
     pub content: String,
+    pub reasoning_content: String,
     pub tool_calls: Vec<ToolCallDelta>,
+    /// Message-level provider extensions (e.g. `extra_content`, `provider_specific_fields`, `thinking_blocks`).
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
     pub perf: Option<StreamPerf>,
     pub finish_reason: Option<String>,
     pub cancelled: bool,
@@ -413,7 +442,9 @@ impl NkClient {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(StreamTurnResult {
                     content: String::new(),
+                    reasoning_content: String::new(),
                     tool_calls: Vec::new(),
+                    extra_fields: serde_json::Map::new(),
                     perf: None,
                     finish_reason: None,
                     cancelled: true,
@@ -450,7 +481,9 @@ impl NkClient {
         let mut buf = String::with_capacity(4096);
         let mut batch_text = String::with_capacity(512);
         let mut content = String::new();
+        let mut reasoning_content = String::new();
         let mut tc_map: Vec<ToolCallDelta> = Vec::new();
+        let mut msg_extra: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
         let mut perf: Option<StreamPerf> = None;
         let mut finish_reason: Option<String> = None;
         let mut cancelled = false;
@@ -506,20 +539,20 @@ impl NkClient {
                         if let Some(err) = evt.get("error") {
                             return Err(format!("server error: {err}"));
                         }
-                        if let Some(c) = evt
-                            .pointer("/choices/0/delta/content")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
+                        if let Some(choice0) = evt
+                            .get("choices")
+                            .and_then(|c| c.as_array())
+                            .and_then(|a| a.first())
                         {
-                            content.push_str(c);
-                            batch_text.push_str(c);
-                        }
-                        if let Some(fr) = evt
-                            .pointer("/choices/0/finish_reason")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            finish_reason = Some(fr.to_string());
+                            apply_choice_delta(
+                                choice0,
+                                &mut content,
+                                &mut reasoning_content,
+                                &mut batch_text,
+                                &mut tc_map,
+                                &mut msg_extra,
+                                &mut finish_reason,
+                            );
                         }
                     }
                 }
@@ -656,49 +689,15 @@ impl NkClient {
                     .and_then(|c| c.as_array())
                     .and_then(|a| a.first())
                 {
-                    if let Some(fr) = choice0.get("finish_reason").and_then(|v| v.as_str())
-                        && !fr.is_empty()
-                    {
-                        finish_reason = Some(fr.to_string());
-                    }
-                    if let Some(delta) = choice0.get("delta") {
-                        if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str())
-                            && !rc.is_empty()
-                        {
-                            batch_text.push_str(rc);
-                        }
-                        if let Some(c) = delta.get("content").and_then(|v| v.as_str())
-                            && !c.is_empty()
-                        {
-                            content.push_str(c);
-                            batch_text.push_str(c);
-                        }
-                        if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                            for tc in tcs {
-                                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                while tc_map.len() <= idx {
-                                    tc_map.push(ToolCallDelta {
-                                        id: format!("call_{}", tc_map.len()),
-                                        name: String::new(),
-                                        arguments: String::new(),
-                                    });
-                                }
-                                if let Some(id) = tc.get("id").and_then(|v| v.as_str())
-                                    && !id.is_empty()
-                                {
-                                    tc_map[idx].id = id.to_string();
-                                }
-                                if let Some(f) = tc.get("function") {
-                                    if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-                                        tc_map[idx].name.push_str(n);
-                                    }
-                                    if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
-                                        tc_map[idx].arguments.push_str(a);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    apply_choice_delta(
+                        choice0,
+                        &mut content,
+                        &mut reasoning_content,
+                        &mut batch_text,
+                        &mut tc_map,
+                        &mut msg_extra,
+                        &mut finish_reason,
+                    );
                 }
             }
             if consumed > 0 {
@@ -733,11 +732,122 @@ impl NkClient {
 
         Ok(StreamTurnResult {
             content,
+            reasoning_content,
             tool_calls,
+            extra_fields: msg_extra,
             perf,
             finish_reason,
             cancelled,
         })
+    }
+}
+
+/// Deep-merge non-null provider extension fields from `src` into `dst`, skipping standard keys.
+fn merge_extra_object(
+    dst: &mut serde_json::Map<String, serde_json::Value>,
+    src: &serde_json::Map<String, serde_json::Value>,
+    skip_keys: &[&str],
+) {
+    for (k, v) in src {
+        if v.is_null() || skip_keys.contains(&k.as_str()) {
+            continue;
+        }
+        if let serde_json::Value::Object(src_inner) = v
+            && let Some(serde_json::Value::Object(dst_inner)) = dst.get_mut(k)
+        {
+            merge_extra_object(dst_inner, src_inner, &[]);
+        } else {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+fn apply_choice_delta(
+    choice0: &serde_json::Value,
+    content: &mut String,
+    reasoning_content: &mut String,
+    batch_text: &mut String,
+    tc_map: &mut Vec<ToolCallDelta>,
+    msg_extra: &mut serde_json::Map<String, serde_json::Value>,
+    finish_reason: &mut Option<String>,
+) {
+    if let Some(fr) = choice0.get("finish_reason").and_then(|v| v.as_str())
+        && !fr.is_empty()
+    {
+        *finish_reason = Some(fr.to_string());
+    }
+    let Some(delta) = choice0.get("delta").or_else(|| choice0.get("message")) else {
+        return;
+    };
+    if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str())
+        && !rc.is_empty()
+    {
+        reasoning_content.push_str(rc);
+        batch_text.push_str(rc);
+    }
+    if let Some(c) = delta.get("content").and_then(|v| v.as_str())
+        && !c.is_empty()
+    {
+        content.push_str(c);
+        batch_text.push_str(c);
+    }
+    if let Some(delta_obj) = delta.as_object() {
+        merge_extra_object(
+            msg_extra,
+            delta_obj,
+            &["role", "content", "reasoning_content", "tool_calls", "refusal"],
+        );
+    }
+    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+        for tc in tcs {
+            let idx = if let Some(explicit) = tc.get("index").and_then(|v| v.as_u64()) {
+                explicit as usize
+            } else if let Some(new_id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(pos) = tc_map.iter().position(|existing| existing.id == new_id) {
+                    pos
+                } else {
+                    tc_map.len()
+                }
+            } else {
+                tc_map.len().saturating_sub(1)
+            };
+            while tc_map.len() <= idx {
+                tc_map.push(ToolCallDelta {
+                    id: format!("call_{}", tc_map.len()),
+                    name: String::new(),
+                    arguments: String::new(),
+                    extra_fields: serde_json::Map::new(),
+                    function_extra_fields: serde_json::Map::new(),
+                });
+            }
+            if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                && !id.is_empty()
+            {
+                tc_map[idx].id = id.to_string();
+            }
+            if let Some(tc_obj) = tc.as_object() {
+                merge_extra_object(
+                    &mut tc_map[idx].extra_fields,
+                    tc_obj,
+                    &["index", "id", "type", "function"],
+                );
+            }
+            if let Some(f) = tc.get("function") {
+                if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
+                    tc_map[idx].name.push_str(n);
+                }
+                if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
+                    tc_map[idx].arguments.push_str(a);
+                }
+                if let Some(f_obj) = f.as_object() {
+                    merge_extra_object(
+                        &mut tc_map[idx].function_extra_fields,
+                        f_obj,
+                        &["name", "arguments"],
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -783,4 +893,68 @@ fn extract_model_ids(val: &serde_json::Value) -> Vec<String> {
 pub struct HealthResp {
     pub status: String,
     pub backend: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_gemini_thought_signature_and_litellm_provider_fields_across_sse_chunks() {
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut batch = String::new();
+        let mut tcs: Vec<ToolCallDelta> = Vec::new();
+        let mut msg_extra = serde_json::Map::new();
+        let mut finish = None;
+
+        // Chunk 1: Gemini/Vertex OpenAI-compat tool call with extra_content.google.thought_signature + LiteLLM provider_specific_fields
+        let c1 = serde_json::json!({
+            "delta": {
+                "role": "assistant",
+                "provider_specific_fields": {"thought_signature": "msg-sig-1"},
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_gem_1",
+                    "type": "function",
+                    "extra_content": {"google": {"thought_signature": "sig-gemini-neon-999"}},
+                    "provider_specific_fields": {"thought_signature": "sig-gemini-neon-999"},
+                    "function": {"name": "list_dir", "arguments": "{\"path\":"}
+                }]
+            }
+        });
+        // Chunk 2: Arguments continuation with null extra_content (must NOT clobber chunk 1's signature!)
+        let c2 = serde_json::json!({
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "extra_content": null,
+                    "function": {"arguments": "\".\"}"}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        });
+        apply_choice_delta(&c1, &mut content, &mut reasoning, &mut batch, &mut tcs, &mut msg_extra, &mut finish);
+        apply_choice_delta(&c2, &mut content, &mut reasoning, &mut batch, &mut tcs, &mut msg_extra, &mut finish);
+
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].id, "call_gem_1");
+        assert_eq!(tcs[0].name, "list_dir");
+        assert_eq!(tcs[0].arguments, r#"{"path":"."}"#);
+
+        let replayed = tcs[0].to_openai_json();
+        assert_eq!(
+            replayed.pointer("/extra_content/google/thought_signature").and_then(|v| v.as_str()),
+            Some("sig-gemini-neon-999")
+        );
+        assert_eq!(
+            replayed.pointer("/provider_specific_fields/thought_signature").and_then(|v| v.as_str()),
+            Some("sig-gemini-neon-999")
+        );
+        assert_eq!(
+            msg_extra.get("provider_specific_fields").and_then(|v| v.get("thought_signature")).and_then(|v| v.as_str()),
+            Some("msg-sig-1")
+        );
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+    }
 }

@@ -1424,6 +1424,79 @@ def test_layer_corporate_gateway_providers() -> str:
                 return
             seen_reqs.append(payload)
             model = payload.get("model", "?")
+            msgs = payload.get("messages", [])
+            last_user = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
+            has_tool_result = any(m.get("role") == "tool" for m in msgs)
+
+            # Strict Gemini thought_signature multi-turn tool-call validation!
+            if "GEMINI_TOOL_SIG" in str(last_user):
+                if not has_tool_result:
+                    c1 = json.dumps({
+                        "id": "gem-tc-1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_gem_neon_1",
+                                    "type": "function",
+                                    "extra_content": {"google": {"thought_signature": "sig-gemini-neon-999"}},
+                                    "provider_specific_fields": {"thought_signature": "sig-gemini-neon-999"},
+                                    "function": {"name": "list_dir", "arguments": "{\"path\":"},
+                                }],
+                            },
+                            "finish_reason": None,
+                        }],
+                    })
+                    c2 = json.dumps({
+                        "id": "gem-tc-1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "extra_content": None,
+                                    "function": {"arguments": "\".\"}"},
+                                }],
+                            },
+                            "finish_reason": "tool_calls",
+                        }],
+                    })
+                    sse = f"data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+                # Turn 2: verify assistant tool_call replayed thought_signature verbatim!
+                asst_tc = next((m for m in msgs if m.get("role") == "assistant" and m.get("tool_calls")), None)
+                tc0 = (asst_tc or {}).get("tool_calls", [{}])[0]
+                sig_google = ((tc0.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                sig_litellm = (tc0.get("provider_specific_fields") or {}).get("thought_signature")
+                if sig_google != "sig-gemini-neon-999" or sig_litellm != "sig-gemini-neon-999":
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(
+                        b'{"error":"Function call is missing a thought_signature in functionCall parts."}'
+                    )
+                    return
+                c_done = json.dumps({
+                    "id": "gem-tc-2",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "GEMINI_SIG_OK"}, "finish_reason": "stop"}],
+                })
+                sse = f"data: {c_done}\n\ndata: [DONE]\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+                return
+
             chunk1 = json.dumps({
                 "id": "corp-1",
                 "object": "chat.completion.chunk",
@@ -1511,6 +1584,12 @@ def test_layer_corporate_gateway_providers() -> str:
         r_chat2 = run_nk(["-m", "corp/corp-claude-sonnet", "--mode", "ask", "-p", "ping2"])
         assert r_chat2.returncode == 0 and "CORP_OK:corp-claude-sonnet" in r_chat2.stdout, f"{r_chat2.stdout}{r_chat2.stderr}"
         assert len(seen_reqs) == 3 and seen_reqs[0].get("stream_options", {}).get("include_usage") is True
+
+        # Multi-turn Gemini thought_signature preservation through agent tool execution!
+        r_gem = run_nk(["--provider", "corp", "-m", "corp-gpt-5", "--mode", "agent", "-y", "-p", "GEMINI_TOOL_SIG"])
+        assert r_gem.returncode == 0 and "GEMINI_SIG_OK" in r_gem.stdout, (
+            f"Gemini thought_signature round-trip failed: rc={r_gem.returncode} out={r_gem.stdout} err={r_gem.stderr}"
+        )
 
         # Switch default provider -> corp -> local -> rm
         assert run_nk(["provider", "use", "corp"]).returncode == 0

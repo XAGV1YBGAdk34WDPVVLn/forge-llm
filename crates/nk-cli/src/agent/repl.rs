@@ -1467,7 +1467,16 @@ async fn run_agent_turn(
                 break;
             }
 
-            let asst = serde_json::json!({"role": "assistant", "content": turn.content});
+            let mut asst_obj = turn.extra_fields.clone();
+            asst_obj.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
+            asst_obj.insert("content".to_string(), serde_json::Value::String(turn.content.clone()));
+            if !turn.reasoning_content.is_empty() && !client.is_local_nulkast() {
+                asst_obj.insert(
+                    "reasoning_content".to_string(),
+                    serde_json::Value::String(turn.reasoning_content.clone()),
+                );
+            }
+            let asst = serde_json::Value::Object(asst_obj);
             messages.push(asst.clone());
             if let Some(st) = store
                 && !session_id.is_empty()
@@ -1494,23 +1503,24 @@ async fn run_agent_turn(
             break;
         }
 
-        // Record assistant message with tool_calls
+        // Record assistant message with tool_calls (preserving Gemini `extra_content.google.thought_signature`,
+        // LiteLLM `provider_specific_fields`, and any other gateway extensions verbatim!)
         let tc_json: Vec<serde_json::Value> = turn
             .tool_calls
             .iter()
-            .map(|tc| {
-                serde_json::json!({
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {"name": tc.name, "arguments": tc.arguments}
-                })
-            })
+            .map(|tc| tc.to_openai_json())
             .collect();
-        let asst = serde_json::json!({
-            "role": "assistant",
-            "content": turn.content,
-            "tool_calls": tc_json
-        });
+        let mut asst_obj = turn.extra_fields.clone();
+        asst_obj.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
+        asst_obj.insert("content".to_string(), serde_json::Value::String(turn.content.clone()));
+        if !turn.reasoning_content.is_empty() && !client.is_local_nulkast() {
+            asst_obj.insert(
+                "reasoning_content".to_string(),
+                serde_json::Value::String(turn.reasoning_content.clone()),
+            );
+        }
+        asst_obj.insert("tool_calls".to_string(), serde_json::Value::Array(tc_json));
+        let asst = serde_json::Value::Object(asst_obj);
         messages.push(asst.clone());
         if let Some(st) = store
             && !session_id.is_empty()
