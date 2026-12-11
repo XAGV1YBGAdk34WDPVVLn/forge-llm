@@ -235,6 +235,88 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 
 ---
 
+## Corporate & Remote Model Gateways (`nk provider`)
+
+`nk` can talk directly to any OpenAI-compatible corporate LLM gateway (LiteLLM, Kong AI Gateway, Azure OpenAI/APIM, Portkey, internal proxies) — even on locked-down work laptops without a local GPU or Docker — while keeping all local workspace tools, `/compact`, `/diff`, `/undo`, MCP, skills, and SQLite FTS5 session recall.
+
+### 1. Standard Bearer Token + Internal Corporate CA
+```bash
+export CORP_LLM_TOKEN="your-token"
+
+nk provider add corp \
+  --url https://llm-gw.corp.internal/v1 \
+  --api-key-env CORP_LLM_TOKEN \
+  -H x-corp-tenant=eng \
+  --ca-cert /etc/ssl/certs/corp-root-ca.pem \
+  --ctx 128k \
+  --discover
+```
+- `--discover` queries `/v1/models` and saves the discovered models directly into `~/.nk/config.json`.
+- If the gateway blocks `/v1/models`, seed models manually with `--model gpt-4.1 --model claude-sonnet-4 --default-model claude-sonnet-4`.
+
+### 2. Short-Lived SSO / OIDC / Vault Tokens (`--auth-cmd`)
+```bash
+nk provider add corp \
+  --url https://llm-gw.corp.internal/v1 \
+  --auth-cmd 'corp-sso print-token' \
+  --discover
+```
+- `auth_cmd` may print either a raw token string OR JSON (`{"token":"...","headers":{"x-user":"alice"},"expires_in":900}`). Tokens are cached until `expires_in` and automatically refreshed once on `401 Unauthorized`.
+
+### 3. Azure OpenAI / APIM Gateway
+```bash
+nk provider add azure \
+  --url https://my-org.openai.azure.com/openai/deployments/gpt-4o \
+  --api-key-env AZURE_OPENAI_API_KEY \
+  --auth-header api-key \
+  -Q api-version=2024-10-21 \
+  --chat-path /chat/completions \
+  --use-max-completion-tokens \
+  --model gpt-4o \
+  --default-model gpt-4o
+```
+
+### 4. Direct `~/.nk/config.json` Schema
+You (or an AI agent discovering your gateway) can also write `~/.nk/config.json` directly:
+
+```json
+{
+  "default_provider": "local",
+  "providers": {
+    "corp": {
+      "kind": "openai-compat",
+      "base_url": "https://llm-gw.corp.internal/v1",
+      "api_key_env": "CORP_LLM_TOKEN",
+      "auth_cmd": null,
+      "auth_header": null,
+      "headers": {
+        "x-corp-tenant": "eng"
+      },
+      "query_params": {},
+      "ca_cert_path": "/etc/ssl/certs/corp-root-ca.pem",
+      "context_window": 128000,
+      "default_model": "claude-sonnet-4",
+      "models": ["claude-sonnet-4", "gpt-4.1", "gemini-2.5-pro"],
+      "send_reasoning_effort": false,
+      "use_max_completion_tokens": false
+    }
+  }
+}
+```
+*(All optional fields may be omitted. `nk` also automatically honors `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `HTTPS_PROXY`, and `NO_PROXY`.)*
+
+### 5. Switching Between Local GPU & Corporate Gateways
+```bash
+nk provider list                    # Show configured providers & model counts
+nk provider discover corp           # Re-query /v1/models and update config.json
+nk provider use corp                # Set default provider (`nk provider use local` switches back)
+nk --provider corp                  # Launch nk against `corp`
+nk -m corp/claude-sonnet-4          # Shorthand: auto-selects provider `corp` + model
+```
+Inside an interactive `nk` session, use `/provider`, `/provider corp`, `/provider local`, `/provider discover`, or `/model corp/claude-sonnet-4`.
+
+---
+
 ## Using NulKast-LLM with OpenCode, Cline, or `curl`
 
 ### OpenCode Integration
