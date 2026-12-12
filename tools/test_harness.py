@@ -316,7 +316,7 @@ def test_layer5_real_pty_interactive_rust_cli() -> str:
     assert "NulKast-LLM" in visible, f"missing banner on visible screen:\n{visible[:400]}"
     assert "effort xhigh" in visible, f"expected default effort xhigh in banner:\n{visible[:400]}"
     assert "Models & Engine" in visible and "Workflow & Controls" in visible, "missing grouped /help output on visible screen"
-    assert "[1]" in visible, "missing 1-based /list output on visible screen"
+    assert ("[1]" in visible or "[ 1]" in visible), "missing 1-based /list output on visible screen"
     assert vt.saw_loading, f"cold-load 'Loading ... into GPU' status was NEVER shown on screen! raw={raw_text[-600:]!r}"
     assert "Loaded " in visible and "into GPU" in visible, f"persistent 'Loaded ... into GPU' confirmation missing!\n{visible[-600:]}"
     # CRITICAL REGRESSION CHECK: assistant response MUST remain visible on the VT100 screen (never erased by \r\x1b[2K!)
@@ -1048,6 +1048,11 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
                 (b"/max-steps unlimited\r", b"Agent step limit -> unlimited"),
                 (b"/max-steps 100\r", b"Agent step limit -> 100"),
                 (b"/max-steps bogus\r", b"invalid step limit"),
+                (b"/tokens\r", b"Max Tokens:"),
+                (b"/tokens 2048\r", b"Max tokens -> 2048"),
+                (b"/tokens 10\r", b"Invalid max_tokens"),
+                (b"/tokens auto\r", b"Max tokens -> auto"),
+                (b"/config\r", b"Effective Configuration"),
                 (b"/mode ask\r", b"Mode -> ask"),
                 (b"/mode agent\r", b"Mode -> agent"),
                 (b"/pull ollama:qwen:1b\r", b"Pull queued:"),
@@ -1162,7 +1167,7 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
         assert rc_z == 0 and hup_ms < 1500.0, f"POLLHUP zombie regression! rc={rc_z} ms={hup_ms:.0f}"
 
         return (
-            f"8/8 subcommands, 12/12 CLI flags, 30/30 slash cmds, 6/6 tools+y/N+/diff+/undo, "
+            f"8/8 subcommands, 12/12 CLI flags, 32/32 slash cmds, 6/6 tools+y/N+/diff+/undo, "
             f"Enter-queue/↑-recall/Esc-cancel/Ctrl-D, POLLHUP exit {hup_ms:.0f}ms PASS"
         )
     finally:
@@ -1344,6 +1349,7 @@ def test_layer_corporate_gateway_providers() -> str:
     assert Path(nk_bin).is_file() and os.access(nk_bin, os.X_OK), f"missing executable nk binary: {nk_bin}"
 
     seen_reqs: list[dict] = []
+    get_models_hits = [0]
 
     class _CorpGatewayHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: object) -> None:
@@ -1400,6 +1406,7 @@ def test_layer_corporate_gateway_providers() -> str:
             if not ok:
                 return
             if path == "/v1/models":
+                get_models_hits[0] += 1
                 body = json.dumps({
                     "object": "list",
                     "data": [
@@ -1485,6 +1492,78 @@ def test_layer_corporate_gateway_providers() -> str:
             msgs = payload.get("messages", [])
             last_user = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
             has_tool_result = any(m.get("role") == "tool" for m in msgs)
+
+            # Parallel read-only tool burst validation: 3 simultaneous read_file/list_dir calls!
+            if "PARALLEL_READ_BURST" in str(last_user):
+                if not has_tool_result:
+                    c1 = json.dumps({
+                        "id": "par-tc-1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_par_1",
+                                        "type": "function",
+                                        "extra_content": {"google": {"thought_signature": "sig-par-1"}},
+                                        "function": {"name": "read_file", "arguments": "{\"path\":\"a.txt\"}"},
+                                    },
+                                    {
+                                        "index": 1,
+                                        "id": "call_par_2",
+                                        "type": "function",
+                                        "function": {"name": "read_file", "arguments": "{\"path\":\"b.txt\"}"},
+                                    },
+                                    {
+                                        "index": 2,
+                                        "id": "call_par_3",
+                                        "type": "function",
+                                        "function": {"name": "list_dir", "arguments": "{\"path\":\".\"}"},
+                                    },
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }],
+                    })
+                    sse = f"data: {c1}\n\ndata: [DONE]\n\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+                tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+                ids = [m.get("tool_call_id") for m in tool_msgs]
+                asst_tc = next((m for m in msgs if m.get("role") == "assistant" and m.get("tool_calls")), None)
+                sig0 = ((((asst_tc or {}).get("tool_calls") or [{}])[0].get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                ok_order = (
+                    ids == ["call_par_1", "call_par_2", "call_par_3"]
+                    and "ALPHA_CONTENT" in str(tool_msgs[0].get("content", ""))
+                    and "BETA_CONTENT" in str(tool_msgs[1].get("content", ""))
+                    and "a.txt" in str(tool_msgs[2].get("content", ""))
+                    and sig0 == "sig-par-1"
+                )
+                if not ok_order:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": f"bad parallel burst: ids={ids} sig={sig0}"}).encode())
+                    return
+                c_done = json.dumps({
+                    "id": "par-tc-2",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "PARALLEL_BURST_3_OK"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 11},
+                })
+                sse = f"data: {c_done}\n\ndata: [DONE]\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+                return
 
             # Strict Gemini thought_signature multi-turn tool-call validation!
             if "GEMINI_TOOL_SIG" in str(last_user):
@@ -1578,13 +1657,14 @@ def test_layer_corporate_gateway_providers() -> str:
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     tmp_home = tempfile.mkdtemp(prefix="nk_corp_home_")
+    tmp_ws = tempfile.mkdtemp(prefix="nk_corp_ws_")
     env = os.environ.copy()
     env["HOME"] = tmp_home
     env.pop("NULKAST_URL", None)
     env.pop("NULKAST_PROVIDER", None)
 
-    def run_nk(args: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([nk_bin, *args], capture_output=True, text=True, env=env, timeout=15)
+    def run_nk(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([nk_bin, *args], cwd=cwd, capture_output=True, text=True, env=env, timeout=15)
 
     try:
         auth_cmd = r'''printf '{"token":"sso-corp-tok-42","headers":{"x-sso-user":"alice"},"expires_in":900}' '''
@@ -1634,14 +1714,38 @@ def test_layer_corporate_gateway_providers() -> str:
         r_num = run_nk(["--url", "http://127.0.0.1:1", "-m", "1", "--mode", "ask", "-p", "ping-num"])
         assert r_num.returncode == 0 and "CORP_OK:anthropic.claude-sonnet-4" in r_num.stdout, f"{r_num.stdout}{r_num.stderr}"
 
-        # Single-shot via explicit --provider
+        # Single-shot via explicit --provider — verify ZERO-RTT startup (0 GET /v1/models calls!),
+        # remote perf footer `ctx 42/200k` (NOT `/0`), and `ttft`!
+        models_hits_before = get_models_hits[0]
         r_chat1 = run_nk(["--provider", "corp", "-m", "corp-gpt-5", "--mode", "ask", "-p", "ping"])
         assert r_chat1.returncode == 0 and "CORP_OK:corp-gpt-5" in r_chat1.stdout, f"{r_chat1.stdout}{r_chat1.stderr}"
+        assert get_models_hits[0] == models_hits_before, (
+            f"Zero-RTT remote startup regression: expected 0 GET /v1/models, got {get_models_hits[0] - models_hits_before}"
+        )
+        assert "ctx 42/200k" in r_chat1.stdout, f"Remote perf footer missing ctx 42/200k: {r_chat1.stdout}"
+        assert "ttft " in r_chat1.stdout, f"Remote perf footer missing ttft: {r_chat1.stdout}"
+
+        # Explicit `--max-tokens 777` override must propagate to `max_completion_tokens`!
+        r_cap = run_nk(["-m", "corp/corp-gpt-5", "--mode", "ask", "--max-tokens", "777", "-p", "cap"])
+        assert r_cap.returncode == 0 and seen_reqs[-1].get("max_completion_tokens") == 777, (
+            f"--max-tokens 777 did not propagate: {seen_reqs[-1]}"
+        )
 
         # Single-shot via provider/model shorthand
         r_chat2 = run_nk(["-m", "corp/corp-claude-sonnet", "--mode", "ask", "-p", "ping2"])
         assert r_chat2.returncode == 0 and "CORP_OK:corp-claude-sonnet" in r_chat2.stdout, f"{r_chat2.stdout}{r_chat2.stderr}"
-        assert len(seen_reqs) == 3 and seen_reqs[0].get("stream_options", {}).get("include_usage") is True
+        assert len(seen_reqs) == 4 and seen_reqs[0].get("stream_options", {}).get("include_usage") is True
+
+        # Parallel read-only tool burst (3 simultaneous read_file/list_dir calls in deterministic order!)
+        (Path(tmp_ws) / "a.txt").write_text("ALPHA_CONTENT\n", encoding="utf-8")
+        (Path(tmp_ws) / "b.txt").write_text("BETA_CONTENT\n", encoding="utf-8")
+        r_par = run_nk(
+            ["-m", "corp/corp-gpt-5", "--mode", "agent", "-y", "-p", "PARALLEL_READ_BURST"],
+            cwd=tmp_ws,
+        )
+        assert r_par.returncode == 0 and "PARALLEL_BURST_3_OK" in r_par.stdout, (
+            f"Parallel read-only tool burst failed: rc={r_par.returncode} out={r_par.stdout} err={r_par.stderr}"
+        )
 
         # Multi-turn Gemini thought_signature preservation through agent tool execution!
         r_gem = run_nk(["--provider", "corp", "-m", "corp-gpt-5", "--mode", "agent", "-y", "-p", "GEMINI_TOOL_SIG"])
@@ -1673,9 +1777,72 @@ def test_layer_corporate_gateway_providers() -> str:
 
         r_gchat = run_nk(["-m", "gemini/gemini-2.5-pro", "--mode", "ask", "-p", "hi gemini"])
         assert r_gchat.returncode == 0 and "GCP_OK:gemini-2.5-pro" in r_gchat.stdout, f"{r_gchat.stdout}{r_gchat.stderr}"
+        assert "ctx 18/1M" in r_gchat.stdout, f"Gemini 1M ctx footer missing: {r_gchat.stdout}"
 
         r_vchat = run_nk(["-m", "gcp/google/gemini-2.5-flash", "--mode", "ask", "-p", "hi vertex"])
         assert r_vchat.returncode == 0 and "GCP_OK:google/gemini-2.5-flash" in r_vchat.stdout, f"{r_vchat.stdout}{r_vchat.stderr}"
+
+        # `nk config` show/path/set + strict secret redaction!
+        cfg_file = Path(tmp_home) / ".nk/config.json"
+        cfg_with_secret = json.loads(cfg_file.read_text(encoding="utf-8"))
+        cfg_with_secret["providers"]["gemini"]["api_key"] = "sk-super-secret-do-not-print-999"
+        cfg_file.write_text(json.dumps(cfg_with_secret, indent=2), encoding="utf-8")
+
+        r_cfg_path = run_nk(["config", "path"])
+        assert r_cfg_path.returncode == 0 and ".nk/config.json" in r_cfg_path.stdout, r_cfg_path.stdout
+        r_cfg_show = run_nk(["config"])
+        assert r_cfg_show.returncode == 0 and "Effective Configuration" in r_cfg_show.stdout, r_cfg_show.stdout
+        assert "sk-super-secret-do-not-print-999" not in r_cfg_show.stdout, "API key leaked in `nk config`!"
+        assert "static-key" in r_cfg_show.stdout, r_cfg_show.stdout
+
+        for k, v in (
+            ("temp", "0.25"),
+            ("max_tokens", "1024"),
+            ("auto_compact_pct", "72"),
+            ("default_mode", "ask"),
+            ("connect_timeout_secs", "12"),
+            ("request_timeout_secs", "180"),
+        ):
+            r_set = run_nk(["config", "set", k, v])
+            assert r_set.returncode == 0, f"nk config set {k} {v} failed: {r_set.stdout}{r_set.stderr}"
+        assert run_nk(["config", "set", "auto_compact_pct", "99"]).returncode != 0, "expected out-of-range compact_pct to fail"
+
+        saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        assert abs(saved_cfg["temperature"] - 0.25) < 1e-4, saved_cfg
+        assert saved_cfg["max_tokens"] == 1024 and saved_cfg["auto_compact_pct"] == 72, saved_cfg
+        assert saved_cfg["default_mode"] == "ask" and saved_cfg["request_timeout_secs"] == 180, saved_cfg
+
+        # Per-repo `.nk/config.json` override + `allowed_providers` privacy policy enforcement!
+        ws_nk_dir = Path(tmp_ws) / ".nk"
+        ws_nk_dir.mkdir(exist_ok=True)
+        (ws_nk_dir / "config.json").write_text(
+            json.dumps({
+                "default_provider": "corp",
+                "default_mode": "ask",
+                "allowed_providers": ["corp"],
+                "max_tokens": 654,
+            }),
+            encoding="utf-8",
+        )
+        r_ws_cfg = run_nk(["config"], cwd=tmp_ws)
+        assert r_ws_cfg.returncode == 0 and "(override active)" in r_ws_cfg.stdout and "corp" in r_ws_cfg.stdout, r_ws_cfg.stdout
+        # Workspace default_provider=corp, default_mode=ask (no tools), max_tokens=654!
+        r_ws_ok = run_nk(["-m", "corp-gpt-5", "-p", "ws-policy"], cwd=tmp_ws)
+        assert r_ws_ok.returncode == 0 and "CORP_OK:corp-gpt-5" in r_ws_ok.stdout, f"{r_ws_ok.stdout}{r_ws_ok.stderr}"
+        assert seen_reqs[-1].get("max_completion_tokens") == 654 and "tools" not in seen_reqs[-1], seen_reqs[-1]
+        # Disallowed providers MUST be blocked with non-zero exit!
+        r_ws_blk1 = run_nk(["--provider", "gemini", "-m", "gemini-2.5-pro", "-p", "nope"], cwd=tmp_ws)
+        assert r_ws_blk1.returncode != 0 and "blocked" in (r_ws_blk1.stdout + r_ws_blk1.stderr) and "allowed_providers" in (r_ws_blk1.stdout + r_ws_blk1.stderr), (
+            f"Expected workspace policy to block gemini: rc={r_ws_blk1.returncode} {r_ws_blk1.stdout}{r_ws_blk1.stderr}"
+        )
+        r_ws_blk2 = run_nk(["--provider", "aws-bedrock", "-m", "anthropic.claude-sonnet-4", "-p", "nope"], cwd=tmp_ws)
+        assert r_ws_blk2.returncode != 0 and "blocked" in (r_ws_blk2.stdout + r_ws_blk2.stderr) and "allowed_providers" in (r_ws_blk2.stdout + r_ws_blk2.stderr), (
+            f"Expected workspace policy to block aws-bedrock: rc={r_ws_blk2.returncode} {r_ws_blk2.stdout}{r_ws_blk2.stderr}"
+        )
+        # `nk list` inside locked repo only lists allowed providers!
+        r_ws_list = run_nk(["--url", "http://127.0.0.1:1", "--data-dir", "/nonexistent_nk_dir", "list"], cwd=tmp_ws)
+        assert r_ws_list.returncode == 0 and "Corporate Gateway (corp)" in r_ws_list.stdout, r_ws_list.stdout
+        assert "Google Cloud (Gemini API · gemini)" not in r_ws_list.stdout, r_ws_list.stdout
 
         # Switch default provider -> corp -> local -> rm
         assert run_nk(["provider", "use", "corp"]).returncode == 0
@@ -1685,11 +1852,15 @@ def test_layer_corporate_gateway_providers() -> str:
         assert run_nk(["provider", "rm", "gemini"]).returncode == 0
         assert run_nk(["provider", "rm", "gcp"]).returncode == 0
 
-        return "corp gateway add/discover/auth_cmd/headers/query/strict-schema/provider-shorthand/rm PASS"
+        return (
+            "corp/google gateway + zero-RTT + parallel-3x-read-burst + thought_sig + "
+            "nk config + repo .nk/config.json allowed_providers + TTFT/1M footer PASS"
+        )
     finally:
         srv.shutdown()
         srv.server_close()
         shutil.rmtree(tmp_home, ignore_errors=True)
+        shutil.rmtree(tmp_ws, ignore_errors=True)
 
 
 def main() -> int:

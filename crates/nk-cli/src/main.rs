@@ -163,6 +163,11 @@ enum Commands {
         #[command(subcommand)]
         action: agent::commands::ProviderSubcommand,
     },
+    /// Inspect or update ~/.nk/config.json (and workspace .nk/config.json) settings
+    Config {
+        #[command(subcommand)]
+        action: Option<agent::commands::ConfigSubcommand>,
+    },
 }
 
 fn main() {
@@ -234,6 +239,13 @@ async fn async_main(cli: Cli) {
             }
             return;
         }
+        Commands::Config { action } => {
+            if let Err(e) = agent::commands::cmd_config(action.clone()) {
+                eprintln!("nk config error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Commands::List if !cli.data_dir.exists() => {
             if let Err(e) = agent::commands::cmd_list_remote(url).await {
                 eprintln!("nk list error: {e}");
@@ -274,7 +286,8 @@ async fn async_main(cli: Cli) {
         | Commands::Doctor
         | Commands::Status
         | Commands::OpencodeConfig
-        | Commands::Provider { .. } => unreachable!(),
+        | Commands::Provider { .. }
+        | Commands::Config { .. } => unreachable!(),
         Commands::Pull { model } => {
             println!("Pulling {model} ...");
             let t0 = std::time::Instant::now();

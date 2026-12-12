@@ -139,10 +139,15 @@ nk -y -c
 nk -v
 nk --compact
 
-# Launch REPL directly with a specific installed model, context window, or sampling temperature
+# Launch REPL directly with a specific installed model, context window, temperature, or max-tokens cap
 nk -m <#|model_name>
-nk -y -m 1 --ctx 32k --temp 0.2
+nk -y -m 1 --ctx 32k --temp 0.2 --max-tokens 4096
 nk -p "Summarize src/main.rs"   # Single-shot non-interactive prompt
+
+# Inspect or update persistent CLI configuration (`~/.nk/config.json` + optional repo `.nk/config.json`)
+nk config                       # Show merged effective config (API keys redacted)
+nk config path                  # Print global and active workspace config paths
+nk config set temp 0.2          # Set temperature, effort, ctx, max_tokens, auto_compact_pct, default_mode, timeouts
 
 # Direct local inference with optional lossless speculative decoding (native Rust binary)
 nk run <model> -p "Write quicksort in Rust" --draft <draft_model> --draft-tokens 4
@@ -215,6 +220,8 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 | `/sessions`, `/continue`, `/resume [#\|id]` | List, continue last, or pick a persisted SQLite WAL session (`~/.nk_sessions.db`) |
 | `/new`, `/export [path]` | Start a fresh session (retains recent workspace brief + cross-session FTS5 recall) or export Markdown |
 | `/temp [0.0..2.0 \| default]` | Show, set, or reset sampling temperature (`0.0`=greedy, `0.2`=coding, `0.6`=thinking; default `0.4`, saved per provider) |
+| `/tokens [N \| auto]` | Show, cap, or reset max generation tokens per turn (CLI flag: `--max-tokens <N>`) |
+| `/config` | Print merged global `~/.nk/config.json` + repo `.nk/config.json` settings (API keys redacted) and live session overrides |
 | `/max-steps [N \| unlimited]` | Set max agent tool steps per turn (default `100`) |
 | `/system <prompt \| clear>` | Set a custom system prompt or reset to default (`clear`/`off`/`none`) |
 | `/yes`, `/yolo` | Toggle auto-approve for all shell & web tool calls mid-session (CLI flag: `nk -y`) |
@@ -292,12 +299,18 @@ nk provider add azure \
   --default-model gpt-4o
 ```
 
-### 4. Direct `~/.nk/config.json` Schema
-You (or an AI agent discovering your gateway) can also write `~/.nk/config.json` directly:
+### 5. Direct `~/.nk/config.json` & Per-Repo `.nk/config.json` Policy
+You (or an AI agent discovering your gateway) can configure `~/.nk/config.json` via `nk config set <key> <value>` or edit it directly, and optionally place a per-repository `.nk/config.json` inside any workspace to enforce repo-specific defaults or lock allowed providers (`allowed_providers` prevents accidentally sending work code to personal cloud accounts):
 
 ```json
 {
   "default_provider": "local",
+  "default_mode": "agent",
+  "allowed_providers": ["corp", "local"],
+  "max_tokens": 4096,
+  "auto_compact_pct": 80,
+  "connect_timeout_secs": 10,
+  "request_timeout_secs": 300,
   "providers": {
     "corp": {
       "kind": "openai-compat",
@@ -317,14 +330,15 @@ You (or an AI agent discovering your gateway) can also write `~/.nk/config.json`
       "send_reasoning_effort": false,
       "use_max_completion_tokens": false,
       "temperature": 0.2,
-      "send_temperature": true
+      "send_temperature": true,
+      "request_timeout_secs": 180
     }
   }
 }
 ```
-*(All optional fields may be omitted. `nk` also automatically honors `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `HTTPS_PROXY`, and `NO_PROXY`.)*
+*(All optional fields may be omitted. `nk` also automatically honors `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `HTTPS_PROXY`, and `NO_PROXY`, uses zero-RTT remote startup when models are cached, batches fast streams at 50 FPS to avoid PTY jitter, executes consecutive read-only workspace tools (`read_file`/`list_dir`/`grep_search`) in parallel, and displays live `tok/s`, `ctx` (`1M`/`128k`/`16k`), and `ttft` in the footer.)*
 
-### 5. Listing & Switching Between Local GPU & Corporate Gateways
+### 6. Listing & Switching Between Local GPU & Corporate Gateways
 `nk list` and `/list` display all local and configured gateway models together in a single continuously-numbered list (`[1]..[N]`), automatically grouped by category (`Local (NulKast-LLM)`, `AWS Gateway (...)`, `Azure OpenAI (...)`, `Corporate Gateway (...)`, or a custom `--label` / `"label"`):
 ```bash
 nk list                             # Categorized [1..N] list across Local + AWS/Azure/Corporate gateways

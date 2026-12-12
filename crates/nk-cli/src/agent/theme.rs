@@ -136,7 +136,13 @@ pub fn colorize_diff(diff: &str) -> String {
     out
 }
 
-pub fn perf_footer(gen_toks: usize, tok_s: f64, prompt_toks: usize, max_ctx: usize) -> String {
+pub fn perf_footer(
+    gen_toks: usize,
+    tok_s: f64,
+    prompt_toks: usize,
+    max_ctx: usize,
+    ttft_ms: f64,
+) -> String {
     let pct = if max_ctx > 0 {
         (prompt_toks as f64 / max_ctx as f64) * 100.0
     } else {
@@ -149,8 +155,16 @@ pub fn perf_footer(gen_toks: usize, tok_s: f64, prompt_toks: usize, max_ctx: usi
     } else {
         SOFT_GREEN
     };
+    let ttft_part = if ttft_ms >= 1000.0 {
+        format!(" · ttft {:.2}s", ttft_ms / 1000.0)
+    } else if ttft_ms > 0.0 {
+        format!(" · ttft {:.0}ms", ttft_ms.round().max(1.0))
+    } else {
+        String::new()
+    };
+    let max_ctx_s = super::config::format_ctx_short(max_ctx);
     let stats = format!(
-        "{gen_toks} tok · {tok_s:.1} tok/s · ctx {prompt_toks}/{max_ctx} ({pct:.0}%)"
+        "{gen_toks} tok · {tok_s:.1} tok/s{ttft_part} · ctx {prompt_toks}/{max_ctx_s} ({pct:.0}%)"
     );
     paint(ctx_col, &format!("  [{stats}]"))
 }
@@ -635,5 +649,22 @@ mod tests {
         let mut c5 = StreamColorizer::new();
         let quoted = c5.push("```rust\nlet tag = \"<think>\";\n```\nAfter fence.", false);
         assert!(quoted.contains("After fence."), "code-fenced <think> swallowed prose: {quoted:?}");
+    }
+
+    #[test]
+    fn perf_footer_formats_1m_ctx_and_ttft() {
+        let f_sec = perf_footer(120, 205.4, 583, 1_048_576, 1240.0);
+        assert!(f_sec.contains("120 tok"), "missing token count: {f_sec}");
+        assert!(f_sec.contains("205.4 tok/s"), "missing tok/s: {f_sec}");
+        assert!(f_sec.contains("ctx 583/1M"), "expected compact 1M ctx: {f_sec}");
+        assert!(f_sec.contains("ttft 1.24s"), "expected ttft in seconds: {f_sec}");
+
+        let f_ms = perf_footer(42, 88.2, 310, 131_072, 245.0);
+        assert!(f_ms.contains("ctx 310/128k"), "expected 128k ctx: {f_ms}");
+        assert!(f_ms.contains("ttft 245ms"), "expected ttft in ms: {f_ms}");
+
+        let f_no_ttft = perf_footer(10, 50.0, 100, 16_384, 0.0);
+        assert!(f_no_ttft.contains("ctx 100/16k"), "expected 16k ctx: {f_no_ttft}");
+        assert!(!f_no_ttft.contains("ttft"), "0ms ttft should be omitted: {f_no_ttft}");
     }
 }

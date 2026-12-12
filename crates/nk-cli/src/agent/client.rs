@@ -52,6 +52,7 @@ pub struct StreamPerf {
     pub prompt_tokens: usize,
     pub generated_tokens: usize,
     pub decode_tok_s: f64,
+    pub ttft_ms: f64,
     pub max_seq_len: usize,
 }
 
@@ -93,12 +94,24 @@ impl NkClient {
         })
     }
 
+    pub fn new_with_timeout(base_url: String, timeout: Duration) -> Self {
+        let mut provider = ProviderConfig::local_nulkast(&base_url);
+        let secs = timeout.as_secs().max(1);
+        provider.connect_timeout_secs = Some(secs);
+        provider.request_timeout_secs = Some(secs);
+        Self::from_provider("local".to_string(), provider).unwrap_or_else(|_| Self::new(base_url))
+    }
+
     pub fn from_provider(_provider_name: String, provider: ProviderConfig) -> Result<Self, String> {
+        let connect_secs = provider.connect_timeout_secs.unwrap_or(10).clamp(1, 300);
         let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(connect_secs))
             .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(4);
+        if let Some(req_secs) = provider.request_timeout_secs.filter(|&s| s > 0) {
+            builder = builder.timeout(Duration::from_secs(req_secs));
+        }
 
         // Load corporate/internal Root CA PEM bundle when configured (or via SSL_CERT_FILE / REQUESTS_CA_BUNDLE).
         let ca_path = provider
@@ -436,6 +449,7 @@ impl NkClient {
             .provider
             .endpoint_url("/v1/chat/completions", self.provider.chat_path.as_deref());
         let headers = self.resolve_auth_headers(false)?;
+        let stream_started = Instant::now();
         let send_fut = self.http.post(&url).headers(headers).json(&payload).send();
         tokio::pin!(send_fut);
         let mut resp = loop {
@@ -488,7 +502,6 @@ impl NkClient {
         let mut finish_reason: Option<String> = None;
         let mut cancelled = false;
         let mut saw_done = false;
-        let stream_started = Instant::now();
         let mut first_token_at: Option<Instant> = None;
 
         'outer: loop {
@@ -708,10 +721,10 @@ impl NkClient {
                     buf.shrink_to(4096);
                 }
             }
+            if (!batch_text.is_empty() || !tc_map.is_empty()) && first_token_at.is_none() {
+                first_token_at = Some(Instant::now());
+            }
             if !batch_text.is_empty() {
-                if first_token_at.is_none() {
-                    first_token_at = Some(Instant::now());
-                }
                 on_text(&batch_text);
                 if batch_text.capacity() > 65_536 {
                     batch_text.clear();
@@ -720,17 +733,19 @@ impl NkClient {
             }
         }
 
-        // Fill wall-clock decode tok/s for remote/Google Cloud gateways that return `usage` without `nk_perf`.
-        if let Some(ref mut p) = perf
-            && p.decode_tok_s <= 0.0
-            && p.generated_tokens > 0
-        {
-            let elapsed = first_token_at
-                .unwrap_or(stream_started)
-                .elapsed()
-                .as_secs_f64()
-                .max(0.05);
-            p.decode_tok_s = p.generated_tokens as f64 / elapsed;
+        // Record TTFT & wall-clock decode tok/s for remote/Google Cloud gateways that return `usage` without `nk_perf`.
+        if let Some(ref mut p) = perf {
+            if let Some(ft) = first_token_at {
+                p.ttft_ms = ft.duration_since(stream_started).as_secs_f64() * 1000.0;
+            }
+            if p.decode_tok_s <= 0.0 && p.generated_tokens > 0 {
+                let elapsed = first_token_at
+                    .unwrap_or(stream_started)
+                    .elapsed()
+                    .as_secs_f64()
+                    .max(0.05);
+                p.decode_tok_s = p.generated_tokens as f64 / elapsed;
+            }
         }
 
         let tool_calls: Vec<ToolCallDelta> = tc_map.into_iter().filter(|t| !t.name.is_empty()).collect();

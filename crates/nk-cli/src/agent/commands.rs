@@ -150,65 +150,97 @@ pub struct CatalogEntry {
 pub async fn collect_all_models(cfg: &config::AgentConfig, local_url: &str) -> Vec<CatalogEntry> {
     let mut entries = Vec::new();
 
-    // 1. Local NulKast-LLM server (:8205) — prefer /api/tags for sizes + [linked] badges, fallback /v1/models.
-    let local_client = NkClient::new(local_url.to_string());
+    // 1. Local NulKast-LLM server (:8205) — fast 2s timeout so offline work laptops stay instant!
+    let allow_local = cfg.check_provider_allowed("local").is_ok();
+    let local_client = NkClient::new_with_timeout(local_url.to_string(), Duration::from_secs(2));
     let local_cat = "Local (NulKast-LLM)".to_string();
-    let mut got_local = false;
-    if let Ok(tags) = local_client.get_json("/api/tags").await
-        && let Some(models) = tags.get("models").and_then(|v| v.as_array())
-    {
-        got_local = true;
-        for m in models {
-            let Some(name) = m
-                .get("name")
-                .or_else(|| m.get("model"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            entries.push(CatalogEntry {
-                provider: "local".to_string(),
-                category: local_cat.clone(),
-                base_url: local_url.to_string(),
-                model: name.to_string(),
-                size_bytes: m.get("size").and_then(|v| v.as_u64()),
-                external: m.get("external").and_then(|v| v.as_bool()).unwrap_or(false),
-            });
+    let local_fut = async move {
+        let mut local_entries = Vec::new();
+        if !allow_local {
+            return local_entries;
         }
-    }
-    if !got_local && let Ok(list) = local_client.list_models().await {
-        for name in list {
-            entries.push(CatalogEntry {
-                provider: "local".to_string(),
-                category: local_cat.clone(),
-                base_url: local_url.to_string(),
-                model: name,
-                size_bytes: None,
-                external: false,
-            });
+        let mut got_local = false;
+        if let Ok(tags) = local_client.get_json("/api/tags").await
+            && let Some(models) = tags.get("models").and_then(|v| v.as_array())
+        {
+            got_local = true;
+            for m in models {
+                let Some(name) = m
+                    .get("name")
+                    .or_else(|| m.get("model"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                local_entries.push(CatalogEntry {
+                    provider: "local".to_string(),
+                    category: local_cat.clone(),
+                    base_url: local_url.to_string(),
+                    model: name.to_string(),
+                    size_bytes: m.get("size").and_then(|v| v.as_u64()),
+                    external: m.get("external").and_then(|v| v.as_bool()).unwrap_or(false),
+                });
+            }
+        }
+        if !got_local && let Ok(list) = local_client.list_models().await {
+            for name in list {
+                local_entries.push(CatalogEntry {
+                    provider: "local".to_string(),
+                    category: local_cat.clone(),
+                    base_url: local_url.to_string(),
+                    model: name,
+                    size_bytes: None,
+                    external: false,
+                });
+            }
+        }
+        local_entries
+    };
+
+    // 2. Fetch uncached remote providers IN PARALLEL alongside the local probe.
+    let mut remote_tasks = Vec::new();
+    for (pname, pcfg) in &cfg.providers {
+        if cfg.check_provider_allowed(pname).is_err() {
+            continue;
+        }
+        let pname_c = pname.clone();
+        let mut pcfg_c = pcfg.clone();
+        let cat = pcfg_c.category_label(&pname_c);
+        let url_c = pcfg_c.base_url.clone();
+        if pcfg_c.models.is_empty() {
+            if pcfg_c.request_timeout_secs.is_none() {
+                pcfg_c.request_timeout_secs = Some(5);
+            }
+            remote_tasks.push(tokio::spawn(async move {
+                let models = if let Ok(c) = NkClient::from_provider(pname_c.clone(), pcfg_c) {
+                    c.list_models().await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (pname_c, cat, url_c, models)
+            }));
+        } else {
+            let cached = pcfg_c.models.clone();
+            remote_tasks.push(tokio::spawn(async move { (pname_c, cat, url_c, cached) }));
         }
     }
 
-    // 2. Configured remote/corporate/AWS/Azure gateway providers from ~/.nk/config.json.
-    for (pname, pcfg) in &cfg.providers {
-        let cat = pcfg.category_label(pname);
-        let models = if !pcfg.models.is_empty() {
-            pcfg.models.clone()
-        } else if let Ok(c) = NkClient::from_provider(pname.clone(), pcfg.clone()) {
-            c.list_models().await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        for m in models {
-            entries.push(CatalogEntry {
-                provider: pname.clone(),
-                category: cat.clone(),
-                base_url: pcfg.base_url.clone(),
-                model: m,
-                size_bytes: None,
-                external: false,
-            });
+    let local_entries = local_fut.await;
+    entries.extend(local_entries);
+
+    for handle in remote_tasks {
+        if let Ok((pname, cat, url_c, models)) = handle.await {
+            for m in models {
+                entries.push(CatalogEntry {
+                    provider: pname.clone(),
+                    category: cat.clone(),
+                    base_url: url_c.clone(),
+                    model: m,
+                    size_bytes: None,
+                    external: false,
+                });
+            }
         }
     }
 
@@ -270,7 +302,8 @@ pub fn print_categorized_models(
 }
 
 pub async fn cmd_list_remote(url: &str) -> Result<(), String> {
-    let cfg = config::load_config();
+    let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (cfg, _) = config::load_merged_config(&ws);
     let entries = collect_all_models(&cfg, url).await;
     if entries.is_empty() && cfg.providers.is_empty() {
         // Preserve clear error when :8205 is unreachable and no remote providers are configured.
@@ -589,6 +622,9 @@ pub struct ProviderAddArgs {
     /// Omit `temperature` from chat payloads (required by OpenAI/Azure o-series & strict reasoning gateways)
     #[arg(long, default_value_t = false)]
     pub no_temperature: bool,
+    /// Optional HTTP request timeout in seconds for this provider
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
     /// Set this provider as the default in ~/.nk/config.json
     #[arg(long, default_value_t = false)]
     pub set_default: bool,
@@ -747,6 +783,7 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                 send_reasoning_effort,
                 temp,
                 no_temperature,
+                timeout_secs,
                 set_default,
                 discover,
             } = *boxed;
@@ -789,6 +826,8 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                 use_max_completion_tokens: if use_max_completion_tokens { Some(true) } else { None },
                 temperature: prov_temp,
                 send_temperature: if no_temperature { Some(false) } else { None },
+                connect_timeout_secs: None,
+                request_timeout_secs: timeout_secs,
             };
             let mut cfg = config::load_config();
             cfg.providers.insert(clean_name.to_string(), pcfg);
@@ -921,6 +960,8 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                 use_max_completion_tokens: Some(false),
                 temperature: None,
                 send_temperature: Some(true),
+                connect_timeout_secs: None,
+                request_timeout_secs: None,
             };
 
             let mut cfg = config::load_config();
@@ -1032,4 +1073,190 @@ pub async fn cmd_provider_discover(name: &str) -> Result<Vec<String>, String> {
         println!("  [{}] {m}", i + 1);
     }
     Ok(models)
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ConfigSubcommand {
+    /// Display merged global + workspace configuration (API keys redacted)
+    Show,
+    /// Print global and active workspace config file paths
+    Path,
+    /// Set a global configuration key in ~/.nk/config.json (`temp`, `effort`, `ctx`, `max_tokens`, `max_steps`, `auto_compact_pct`, `default_mode`, `default_provider`, `default_model`, `connect_timeout_secs`, `request_timeout_secs`, `verbose`)
+    Set {
+        key: String,
+        value: String,
+    },
+}
+
+pub fn print_effective_config(workspace: &std::path::Path) {
+    let (cfg, ws_path) = config::load_merged_config(workspace);
+    println!("{}", theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Effective Configuration"));
+    println!("  Global    : {}", config::config_path().display());
+    if let Some(ref wp) = ws_path {
+        println!("  Workspace : {} (override active)", theme::paint(GREEN, &wp.display().to_string()));
+    }
+    println!(
+        "  Provider  : {}",
+        cfg.default_provider.as_deref().unwrap_or("local")
+    );
+    println!(
+        "  Model     : {}",
+        cfg.default_model.as_deref().unwrap_or("(auto)")
+    );
+    println!(
+        "  Mode      : {}",
+        cfg.default_mode.as_deref().unwrap_or("agent")
+    );
+    println!(
+        "  Temp      : {:.2}",
+        cfg.temperature.unwrap_or(config::DEFAULT_TEMPERATURE)
+    );
+    println!(
+        "  Effort    : {}",
+        cfg.reasoning_effort.as_deref().unwrap_or("xhigh")
+    );
+    println!("  Ctx       : {}", cfg.ctx.as_deref().unwrap_or("auto"));
+    println!(
+        "  MaxTokens : {}",
+        cfg.max_tokens
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "auto (by effort)".into())
+    );
+    println!(
+        "  MaxSteps  : {}",
+        cfg.max_steps.unwrap_or(config::DEFAULT_MAX_STEPS)
+    );
+    println!(
+        "  CompactAt : {}%",
+        cfg.auto_compact_pct.unwrap_or(config::DEFAULT_AUTO_COMPACT_PCT)
+    );
+    println!(
+        "  Timeouts  : connect={}s · request={}",
+        cfg.connect_timeout_secs.unwrap_or(10),
+        cfg.request_timeout_secs
+            .map(|s| format!("{s}s"))
+            .unwrap_or_else(|| "unlimited".into())
+    );
+    if !cfg.allowed_providers.is_empty() {
+        println!(
+            "  Policy    : {} [{}]",
+            theme::paint(YELLOW, "allowed_providers"),
+            cfg.allowed_providers.join(", ")
+        );
+    }
+    if !cfg.providers.is_empty() {
+        println!("  Providers : {}", cfg.providers.len());
+        for (name, p) in &cfg.providers {
+            println!(
+                "    • {} [{}] -> {} (auth={}, models={})",
+                theme::paint(CYAN, name),
+                p.category_label(name),
+                p.base_url,
+                p.auth_summary(),
+                p.models.len()
+            );
+        }
+    }
+}
+
+pub fn cmd_config(action: Option<ConfigSubcommand>) -> Result<(), String> {
+    let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match action.unwrap_or(ConfigSubcommand::Show) {
+        ConfigSubcommand::Show => {
+            print_effective_config(&ws);
+            Ok(())
+        }
+        ConfigSubcommand::Path => {
+            println!("global: {}", config::config_path().display());
+            let ws_cfg = ws.join(".nk").join("config.json");
+            if ws_cfg.is_file() {
+                println!("workspace: {}", ws_cfg.display());
+            }
+            Ok(())
+        }
+        ConfigSubcommand::Set { key, value } => {
+            let mut cfg = config::load_config();
+            let k = key.trim().to_ascii_lowercase();
+            let v = value.trim();
+            match k.as_str() {
+                "temp" | "temperature" => {
+                    cfg.temperature = parse_temperature(v)?;
+                }
+                "effort" | "reasoning_effort" => {
+                    cfg.reasoning_effort = Some(config::normalize_effort(v)?);
+                }
+                "ctx" | "context" => {
+                    let parsed = parse_ctx_value(v)?;
+                    cfg.ctx = parsed.map(|_| v.to_string());
+                }
+                "max_tokens" | "max-tokens" | "tokens" => {
+                    if matches!(v.to_ascii_lowercase().as_str(), "auto" | "default" | "reset") {
+                        cfg.max_tokens = None;
+                    } else {
+                        let n: usize = v
+                            .parse()
+                            .map_err(|_| format!("invalid max_tokens `{v}` (expected integer >= 128 or `auto`)"))?;
+                        if n < 128 {
+                            return Err("max_tokens must be >= 128".into());
+                        }
+                        cfg.max_tokens = Some(n);
+                    }
+                }
+                "max_steps" | "max-steps" | "steps" => {
+                    if v.eq_ignore_ascii_case("unlimited") || v == "0" {
+                        cfg.max_steps = Some(0);
+                    } else {
+                        let n: usize = v
+                            .parse()
+                            .map_err(|_| format!("invalid max_steps `{v}` (expected integer or `unlimited`)"))?;
+                        cfg.max_steps = Some(n);
+                    }
+                }
+                "auto_compact_pct" | "compact_pct" => {
+                    let n: u8 = v
+                        .parse()
+                        .map_err(|_| format!("invalid auto_compact_pct `{v}` (expected 50..=95)"))?;
+                    if !(50..=95).contains(&n) {
+                        return Err("auto_compact_pct must be between 50 and 95".into());
+                    }
+                    cfg.auto_compact_pct = Some(n);
+                }
+                "default_mode" | "mode" => {
+                    let m = v.to_ascii_lowercase();
+                    if m != "agent" && m != "ask" {
+                        return Err("default_mode must be `agent` or `ask`".into());
+                    }
+                    cfg.default_mode = Some(m);
+                }
+                "default_provider" | "provider" => {
+                    if !v.eq_ignore_ascii_case("local") && !cfg.providers.contains_key(v) {
+                        return Err(format!("provider `{v}` is not configured in ~/.nk/config.json"));
+                    }
+                    cfg.default_provider = Some(v.to_string());
+                }
+                "default_model" | "model" => {
+                    cfg.default_model = Some(v.to_string());
+                }
+                "connect_timeout_secs" => {
+                    let n: u64 = v.parse().map_err(|_| format!("invalid connect_timeout_secs `{v}`"))?;
+                    cfg.connect_timeout_secs = if n == 0 { None } else { Some(n) };
+                }
+                "request_timeout_secs" => {
+                    let n: u64 = v.parse().map_err(|_| format!("invalid request_timeout_secs `{v}`"))?;
+                    cfg.request_timeout_secs = if n == 0 { None } else { Some(n) };
+                }
+                "verbose" => {
+                    cfg.verbose = Some(matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+                }
+                other => {
+                    return Err(format!(
+                        "unknown config key `{other}` (use: temp, effort, ctx, max_tokens, max_steps, auto_compact_pct, default_mode, default_provider, default_model, connect_timeout_secs, request_timeout_secs, verbose)"
+                    ));
+                }
+            }
+            config::save_config(&cfg).map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
+            println!("{}", theme::ok_msg(&format!("Set {k} = {v}")));
+            Ok(())
+        }
+    }
 }

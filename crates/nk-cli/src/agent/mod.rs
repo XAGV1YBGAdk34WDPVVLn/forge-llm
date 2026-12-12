@@ -30,8 +30,8 @@ pub struct AgentArgs {
     pub model: Option<String>,
 
     /// Agent mode: `agent` (workspace tools enabled) or `ask` (chat only)
-    #[arg(long, default_value = "agent")]
-    pub mode: String,
+    #[arg(long)]
+    pub mode: Option<String>,
 
     /// Override context limit (e.g. `auto`, `16k`, `32k`, `64k`)
     #[arg(long)]
@@ -64,6 +64,10 @@ pub struct AgentArgs {
     /// Sampling temperature (`0.0`..=`2.0`, or `default`; default: `0.4`)
     #[arg(long = "temp", alias = "temperature")]
     pub temp: Option<String>,
+
+    /// Explicit max generation tokens cap (overrides effort default; e.g. `2048`, `8192`)
+    #[arg(long = "max-tokens")]
+    pub max_tokens: Option<usize>,
 
     /// Max agent tool-call steps per turn (default: 100; 0 = unlimited)
     #[arg(long)]

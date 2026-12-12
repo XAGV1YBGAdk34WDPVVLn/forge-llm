@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +78,12 @@ pub struct ProviderConfig {
     /// Whether to include `temperature` in chat payloads (defaults to `true`; set `false` for o-series/strict reasoning gateways).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_temperature: Option<bool>,
+    /// Optional HTTP connect timeout in seconds for this provider (default: 10s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
+    /// Optional total HTTP request timeout in seconds for this provider (unset = streaming unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
 }
 
 impl Default for ProviderConfig {
@@ -110,6 +116,8 @@ impl ProviderConfig {
             use_max_completion_tokens: Some(false),
             temperature: None,
             send_temperature: Some(true),
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
         }
     }
 
@@ -267,8 +275,14 @@ pub struct AgentConfig {
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderConfig>,
+    /// Optional privacy guardrail (typically set in per-repo `.nk/config.json`) restricting which
+    /// provider names may be used in this workspace (e.g. `["corp"]` or `["local"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_providers: Vec<String>,
     #[serde(default)]
     pub verbose: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_ctx_compat")]
@@ -277,51 +291,133 @@ pub struct AgentConfig {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
     #[serde(default)]
     pub max_steps: Option<usize>,
 }
 
 impl AgentConfig {
+    /// Check workspace `allowed_providers` privacy policy (empty = all providers allowed).
+    pub fn check_provider_allowed(&self, provider_name: &str) -> Result<(), String> {
+        if self.allowed_providers.is_empty() {
+            return Ok(());
+        }
+        if self
+            .allowed_providers
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(provider_name.trim()))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "provider `{provider_name}` is blocked by workspace `allowed_providers` policy (allowed: {})",
+            self.allowed_providers.join(", ")
+        ))
+    }
+
+    /// Merge a workspace `.nk/config.json` override on top of global `~/.nk/config.json`.
+    pub fn merge_override(&mut self, ovr: AgentConfig) {
+        if ovr.default_model.is_some() {
+            self.default_model = ovr.default_model;
+        }
+        if ovr.default_provider.is_some() {
+            self.default_provider = ovr.default_provider;
+        }
+        if ovr.default_mode.is_some() {
+            self.default_mode = ovr.default_mode;
+        }
+        for (k, v) in ovr.providers {
+            self.providers.insert(k, v);
+        }
+        if !ovr.allowed_providers.is_empty() {
+            self.allowed_providers = ovr.allowed_providers;
+        }
+        if ovr.verbose.is_some() {
+            self.verbose = ovr.verbose;
+        }
+        if ovr.ctx.is_some() {
+            self.ctx = ovr.ctx;
+        }
+        if ovr.reasoning_effort.is_some() {
+            self.reasoning_effort = ovr.reasoning_effort;
+        }
+        if ovr.temperature.is_some() {
+            self.temperature = ovr.temperature;
+        }
+        if ovr.max_tokens.is_some() {
+            self.max_tokens = ovr.max_tokens;
+        }
+        if ovr.auto_compact_pct.is_some() {
+            self.auto_compact_pct = ovr.auto_compact_pct;
+        }
+        if ovr.connect_timeout_secs.is_some() {
+            self.connect_timeout_secs = ovr.connect_timeout_secs;
+        }
+        if ovr.request_timeout_secs.is_some() {
+            self.request_timeout_secs = ovr.request_timeout_secs;
+        }
+        if ovr.max_steps.is_some() {
+            self.max_steps = ovr.max_steps;
+        }
+    }
+
     /// Resolve active `(provider_name, ProviderConfig)` honoring explicit `--provider`,
-    /// explicit `--url` (or `NULKAST_URL`), saved `default_provider`, and default local `:8205`.
+    /// explicit `--url` (or `NULKAST_URL`), saved `default_provider`, workspace `allowed_providers`,
+    /// and default local `:8205`.
     pub fn resolve_provider(
         &self,
         requested: Option<&str>,
         cli_url: &str,
         url_override: bool,
     ) -> Result<(String, ProviderConfig), String> {
-        if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let (name, mut pcfg) = if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(p) = self.providers.get(req) {
-                return Ok((req.to_string(), p.clone()));
+                (req.to_string(), p.clone())
+            } else if req.eq_ignore_ascii_case("local") || req.eq_ignore_ascii_case("nulkast") {
+                ("local".to_string(), ProviderConfig::local_nulkast(cli_url))
+            } else {
+                let known: Vec<&str> = self.providers.keys().map(String::as_str).collect();
+                return Err(format!(
+                    "provider `{req}` not found in ~/.nk/config.json (configured: {})",
+                    if known.is_empty() {
+                        "local only".to_string()
+                    } else {
+                        format!("local, {}", known.join(", "))
+                    }
+                ));
             }
-            if req.eq_ignore_ascii_case("local") || req.eq_ignore_ascii_case("nulkast") {
-                return Ok(("local".to_string(), ProviderConfig::local_nulkast(cli_url)));
-            }
-            let known: Vec<&str> = self.providers.keys().map(String::as_str).collect();
-            return Err(format!(
-                "provider `{req}` not found in ~/.nk/config.json (configured: {})",
-                if known.is_empty() {
-                    "local only".to_string()
-                } else {
-                    format!("local, {}", known.join(", "))
-                }
-            ));
-        }
-
-        if url_override {
-            return Ok(("local".to_string(), ProviderConfig::local_nulkast(cli_url)));
-        }
-
-        if let Some(def_name) = self.default_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        } else if url_override {
+            ("local".to_string(), ProviderConfig::local_nulkast(cli_url))
+        } else if let Some(def_name) = self
+            .default_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if let Some(p) = self.providers.get(def_name) {
-                return Ok((def_name.to_string(), p.clone()));
+                (def_name.to_string(), p.clone())
+            } else {
+                ("local".to_string(), ProviderConfig::local_nulkast(cli_url))
             }
-            if def_name.eq_ignore_ascii_case("local") || def_name.eq_ignore_ascii_case("nulkast") {
-                return Ok(("local".to_string(), ProviderConfig::local_nulkast(cli_url)));
-            }
-        }
+        } else {
+            ("local".to_string(), ProviderConfig::local_nulkast(cli_url))
+        };
 
-        Ok(("local".to_string(), ProviderConfig::local_nulkast(cli_url)))
+        self.check_provider_allowed(&name)?;
+        if pcfg.connect_timeout_secs.is_none() {
+            pcfg.connect_timeout_secs = self.connect_timeout_secs;
+        }
+        if pcfg.request_timeout_secs.is_none() {
+            pcfg.request_timeout_secs = self.request_timeout_secs;
+        }
+        Ok((name, pcfg))
     }
 
     /// Split `provider/model` when `provider` is a configured provider name (or `"local"`).
@@ -341,6 +437,39 @@ impl AgentConfig {
 
 pub const DEFAULT_MAX_STEPS: usize = 100;
 pub const DEFAULT_TEMPERATURE: f32 = 0.4;
+pub const DEFAULT_AUTO_COMPACT_PCT: u8 = 80;
+
+/// Load global `~/.nk/config.json` merged with optional workspace `<workspace>/.nk/config.json`.
+pub fn load_merged_config(workspace: &Path) -> (AgentConfig, Option<PathBuf>) {
+    let mut cfg = load_config();
+    let ws_path = workspace.join(".nk").join("config.json");
+    let global_canon = std::fs::canonicalize(config_path()).ok();
+    let ws_canon = std::fs::canonicalize(&ws_path).ok();
+    if ws_path.is_file()
+        && (global_canon.is_none() || ws_canon != global_canon)
+        && let Ok(text) = fs::read_to_string(&ws_path)
+        && let Ok(ws_cfg) = serde_json::from_str::<AgentConfig>(&text)
+    {
+        cfg.merge_override(ws_cfg);
+        return (cfg, Some(ws_path));
+    }
+    (cfg, None)
+}
+
+/// Format token counts compactly (`1048576` -> `"1M"`, `16384` -> `"16k"`, `512` -> `"512"`).
+pub fn format_ctx_short(tokens: usize) -> String {
+    if tokens >= 1_048_576 && tokens.is_multiple_of(1_048_576) {
+        format!("{}M", tokens / 1_048_576)
+    } else if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_048_576.0)
+    } else if tokens >= 1024 && tokens.is_multiple_of(1024) {
+        format!("{}k", tokens / 1024)
+    } else if tokens >= 1024 {
+        format!("{:.1}k", tokens as f64 / 1024.0)
+    } else {
+        tokens.to_string()
+    }
+}
 
 /// Parse sampling temperature (`0.0`..=`2.0`, or `"default"` / `"reset"` / `"auto"` -> `Ok(None)`).
 pub fn parse_temperature(raw: &str) -> Result<Option<f32>, String> {
@@ -413,13 +542,18 @@ pub fn save_config(cfg: &AgentConfig) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Parse `"auto"`, `"32k"`, `"16384"`, etc. into `Ok(None)` (auto) or `Ok(Some(tokens))`.
+/// Parse `"auto"`, `"32k"`, `"16384"`, `"1m"`, etc. into `Ok(None)` (auto) or `Ok(Some(tokens))`.
 pub fn parse_ctx_value(raw: &str) -> Result<Option<usize>, String> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() || s == "auto" || s == "default" || s == "reset" {
         return Ok(None);
     }
-    let tokens = if let Some(num) = s.strip_suffix('k') {
+    let tokens = if let Some(num) = s.strip_suffix('m') {
+        let n: f64 = num
+            .parse()
+            .map_err(|_| format!("invalid context size: {raw}"))?;
+        (n * 1_048_576.0).round() as usize
+    } else if let Some(num) = s.strip_suffix('k') {
         let n: f64 = num
             .parse()
             .map_err(|_| format!("invalid context size: {raw}"))?;
@@ -432,17 +566,6 @@ pub fn parse_ctx_value(raw: &str) -> Result<Option<usize>, String> {
         return Err(format!("context size {tokens} is below minimum 512"));
     }
     Ok(Some(tokens))
-}
-
-/// Format token counts compactly (`16384` -> `"16k"`, `32768` -> `"32k"`, `24576` -> `"24k"`).
-pub fn format_ctx_short(tokens: usize) -> String {
-    if tokens >= 1024 && tokens.is_multiple_of(1024) {
-        format!("{}k", tokens / 1024)
-    } else if tokens >= 1024 {
-        format!("{:.1}k", tokens as f64 / 1024.0)
-    } else {
-        tokens.to_string()
-    }
 }
 
 #[cfg(test)]
@@ -566,5 +689,27 @@ mod tests {
             gemini_api.endpoint_url("/v1/models", None),
             "https://generativelanguage.googleapis.com/v1beta/openai/models"
         );
+
+        // Workspace config merge + allowed_providers privacy lock
+        let mut base = AgentConfig::default();
+        base.providers.insert("corp".into(), corp_gw);
+        base.providers.insert("gemini".into(), gemini_api);
+        base.default_provider = Some("gemini".into());
+        let ws = AgentConfig {
+            default_provider: Some("corp".into()),
+            allowed_providers: vec!["corp".into()],
+            temperature: Some(0.15),
+            auto_compact_pct: Some(75),
+            ..AgentConfig::default()
+        };
+        base.merge_override(ws);
+        assert_eq!(base.default_provider.as_deref(), Some("corp"));
+        assert_eq!(base.temperature, Some(0.15));
+        assert_eq!(base.auto_compact_pct, Some(75));
+        assert!(base.check_provider_allowed("corp").is_ok());
+        assert!(base.check_provider_allowed("gemini").is_err());
+        assert!(base.resolve_provider(Some("gemini"), "http://127.0.0.1:8205", false).is_err());
+        assert_eq!(format_ctx_short(1_048_576), "1M");
+        assert_eq!(parse_ctx_value("1m").unwrap(), Some(1_048_576));
     }
 }

@@ -478,17 +478,30 @@ fn trim_oversized_recent(messages: &mut [serde_json::Value], max_tool_chars: usi
 /// 2. Anti-sawtooth escalation: if still >= 68% of threshold, immediately `/compact` down to ~40%
 ///    so the next 10+ steps hit 100% server KV/SSM prefix cache instead of thrashing every step!
 /// 3. Stage-3 `trim_oversized_recent` if a single turn's tool burst still exceeds budget.
+#[allow(dead_code)]
 pub fn auto_enforce_budget(
     messages: &mut Vec<serde_json::Value>,
     max_ctx: usize,
     last_prompt_tokens: Option<usize>,
     tool_schema_tokens: usize,
 ) -> Option<String> {
+    auto_enforce_budget_pct(messages, max_ctx, last_prompt_tokens, tool_schema_tokens, 80)
+}
+
+pub fn auto_enforce_budget_pct(
+    messages: &mut Vec<serde_json::Value>,
+    max_ctx: usize,
+    last_prompt_tokens: Option<usize>,
+    tool_schema_tokens: usize,
+    compact_pct: u8,
+) -> Option<String> {
     if max_ctx < 1024 {
         return None;
     }
+    let pct = compact_pct.clamp(50, 95) as usize;
+    let pct_threshold = (max_ctx * pct) / 100;
     let reserve = (max_ctx / 5).clamp(1024, 4096);
-    let threshold = max_ctx.saturating_sub(reserve);
+    let threshold = pct_threshold.min(max_ctx.saturating_sub(reserve.min(max_ctx / 4)));
     let est = estimate_messages_tokens_with_tools(messages, tool_schema_tokens);
     let current = est.max(last_prompt_tokens.unwrap_or(0));
     if current < threshold {
@@ -608,6 +621,23 @@ mod tests {
         let loaded_big = store.load_messages(&big_sid).unwrap();
         assert_eq!(loaded_big[0]["role"], "system");
         assert_ne!(loaded_big[1]["role"], "tool", "resumed history must not start with orphaned tool msg");
+
+        // Verify customizable auto_enforce_budget_pct threshold (e.g. 60% triggers where 90% does not)
+        let mut mid_msgs = vec![serde_json::json!({"role":"system","content":"sys"})];
+        for i in 0..8 {
+            mid_msgs.push(serde_json::json!({"role":"user","content": format!("u{i}")}));
+            mid_msgs.push(serde_json::json!({"role":"tool","name":"read_file","content":"a".repeat(450)}));
+        }
+        let mut mid_90 = mid_msgs.clone();
+        assert!(
+            auto_enforce_budget_pct(&mut mid_90, 2048, Some(1400), 100, 90).is_none(),
+            "90% threshold should not trigger at 1400/2048"
+        );
+        let mut mid_60 = mid_msgs;
+        assert!(
+            auto_enforce_budget_pct(&mut mid_60, 2048, Some(1400), 100, 60).is_some(),
+            "60% threshold must trigger at 1400/2048"
+        );
 
         let _ = std::fs::remove_file(&p);
     }
