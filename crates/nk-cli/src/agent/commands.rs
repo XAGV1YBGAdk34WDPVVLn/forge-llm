@@ -17,7 +17,10 @@ pub async fn cmd_status(url: &str) -> Result<(), String> {
     let client = NkClient::new(url.to_string());
     match client.get_json("/api/health").await {
         Ok(h) => {
-            let backend = h.get("backend").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let backend = h
+                .get("backend")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
             let isa = h.get("simd_isa").and_then(|v| v.as_str()).unwrap_or("");
             println!(
                 "{} NulKast-LLM server LIVE at {} ({} · {})",
@@ -35,12 +38,27 @@ pub async fn cmd_status(url: &str) -> Result<(), String> {
 pub async fn cmd_diag(url: &str) -> Result<(), String> {
     let client = NkClient::new(url.to_string());
     let d = client.get_json("/api/diagnostics").await?;
-    let backend = d.pointer("/backend/name").and_then(|v| v.as_str()).unwrap_or("unknown");
-    let device = d.pointer("/backend/device").and_then(|v| v.as_str()).unwrap_or("");
-    let isa = d.pointer("/backend/simd_isa").and_then(|v| v.as_str()).unwrap_or("");
+    let backend = d
+        .pointer("/backend/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let device = d
+        .pointer("/backend/device")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let isa = d
+        .pointer("/backend/simd_isa")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let ctx_mode = d.get("ctx_mode").and_then(|v| v.as_str()).unwrap_or("auto");
-    let installed = d.get("installed_models").and_then(|v| v.as_u64()).unwrap_or(0);
-    println!("{}", theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Diagnostics"));
+    let installed = d
+        .get("installed_models")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    println!(
+        "{}",
+        theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Diagnostics")
+    );
     let hw_line = if device.is_empty() {
         format!("{backend} ({isa})")
     } else {
@@ -72,9 +90,18 @@ pub async fn cmd_diag(url: &str) -> Result<(), String> {
     }
     if let Some(nk) = d.get("nkstream").filter(|v| !v.is_null()) {
         let t0 = nk.get("tier0_layers").and_then(|v| v.as_u64()).unwrap_or(0);
-        let t1 = nk.get("tier1_streamed_layers").and_then(|v| v.as_u64()).unwrap_or(0);
-        let used = nk.get("weights_vram_mb").and_then(|v| v.as_u64()).unwrap_or(0);
-        let tot = nk.get("vram_total_mb").and_then(|v| v.as_u64()).unwrap_or(0);
+        let t1 = nk
+            .get("tier1_streamed_layers")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let used = nk
+            .get("weights_vram_mb")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let tot = nk
+            .get("vram_total_mb")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let placement = if t1 > 0 {
             format!("GPU+RAM ({t0} GPU / {t1} CPU)")
         } else {
@@ -86,12 +113,24 @@ pub async fn cmd_diag(url: &str) -> Result<(), String> {
         );
     }
     if let Some(sc) = d.get("scheduler") {
-        let active = sc.get("active_requests").and_then(|v| v.as_u64()).unwrap_or(0);
-        let queued = sc.get("queued_requests").and_then(|v| v.as_u64()).unwrap_or(0);
-        let done = sc.get("total_completed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let active = sc
+            .get("active_requests")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let queued = sc
+            .get("queued_requests")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let done = sc
+            .get("total_completed")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         println!(
             "  Scheduler : {}",
-            theme::paint(GRAY, &format!("active={active} queued={queued} completed={done}"))
+            theme::paint(
+                GRAY,
+                &format!("active={active} queued={queued} completed={done}")
+            )
         );
     }
     Ok(())
@@ -105,7 +144,10 @@ pub async fn cmd_recommend(url: &str) -> Result<(), String> {
         .or_else(|| hw.get("tier"))
         .and_then(|v| v.as_str())
         .unwrap_or("Auto");
-    let rec_ctx = hw.get("recommended_max_ctx").and_then(|v| v.as_u64()).unwrap_or(16384);
+    let rec_ctx = hw
+        .get("recommended_max_ctx")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16384);
     println!(
         "{} {} (recommended ctx: {})",
         theme::paint(&format!("{BOLD}{CYAN}"), "Hardware Advisor:"),
@@ -272,12 +314,15 @@ pub fn print_categorized_models(
             println!(
                 "{} {}",
                 theme::paint(&format!("{BOLD}{CYAN}"), &e.category),
-                theme::paint(GRAY, &format!("· {}", e.base_url))
+                theme::paint(
+                    GRAY,
+                    &format!("· {}", config::redact_url_secrets(&e.base_url))
+                )
             );
             last_provider = Some(e.provider.as_str());
         }
-        let is_active = active_provider == Some(e.provider.as_str())
-            && active_model == Some(e.model.as_str());
+        let is_active =
+            active_provider == Some(e.provider.as_str()) && active_model == Some(e.model.as_str());
         let mark = if is_active {
             theme::paint(GREEN, "*")
         } else {
@@ -328,10 +373,19 @@ pub fn print_scan_report(title: &str, report: &ScanReport) {
     if existing_roots.is_empty() {
         println!(
             "  {}",
-            theme::paint(GRAY, &format!("No existing external cache dirs found (checked {} locations)", report.searched_roots.len()))
+            theme::paint(
+                GRAY,
+                &format!(
+                    "No existing external cache dirs found (checked {} locations)",
+                    report.searched_roots.len()
+                )
+            )
         );
     } else {
-        println!("  Scanned {} active cache location(s):", existing_roots.len());
+        println!(
+            "  Scanned {} active cache location(s):",
+            existing_roots.len()
+        );
         for r in &existing_roots {
             println!(
                 "    {} [{}] {}",
@@ -343,7 +397,10 @@ pub fn print_scan_report(title: &str, report: &ScanReport) {
     }
 
     if report.found.is_empty() {
-        println!("  {}", theme::paint(GRAY, "No GGUF models discovered in these locations."));
+        println!(
+            "  {}",
+            theme::paint(GRAY, "No GGUF models discovered in these locations.")
+        );
     } else {
         println!();
         println!("  {:<44} {:<14} {:>9}  STATUS", "MODEL", "SOURCE", "SIZE");
@@ -378,7 +435,11 @@ pub fn print_scan_report(title: &str, report: &ScanReport) {
     }
 }
 
-pub async fn cmd_scan_remote(url: &str, extra_paths: &[PathBuf], dry_run: bool) -> Result<(), String> {
+pub async fn cmd_scan_remote(
+    url: &str,
+    extra_paths: &[PathBuf],
+    dry_run: bool,
+) -> Result<(), String> {
     let client = NkClient::new(url.to_string());
     let path_strings: Vec<String> = extra_paths
         .iter()
@@ -408,9 +469,10 @@ pub async fn cmd_scan_remote(url: &str, extra_paths: &[PathBuf], dry_run: bool) 
         .found
         .iter()
         .filter(|m| {
-            !server_report.found.iter().any(|sm| {
-                sm.path == m.path || (sm.name == m.name && sm.size_bytes == m.size_bytes)
-            })
+            !server_report
+                .found
+                .iter()
+                .any(|sm| sm.path == m.path || (sm.name == m.name && sm.size_bytes == m.size_bytes))
         })
         .cloned()
         .collect();
@@ -475,7 +537,10 @@ pub async fn cmd_scan_remote(url: &str, extra_paths: &[PathBuf], dry_run: bool) 
     );
     println!(
         "    {}",
-        theme::paint(GRAY, "docker run --rm -v nulkast-llm_nk-models:/models:ro <llama.cpp-image> ...")
+        theme::paint(
+            GRAY,
+            "docker run --rm -v nulkast-llm_nk-models:/models:ro <llama.cpp-image> ..."
+        )
     );
     Ok(())
 }
@@ -489,23 +554,36 @@ pub async fn cmd_pull_remote(url: &str, spec: &str) -> Result<(), String> {
         .pointer("/job/id")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    println!("{}", theme::ok_msg(&format!("Pulling {spec} (job #{job_id})...")));
+    println!(
+        "{}",
+        theme::ok_msg(&format!("Pulling {spec} (job #{job_id})..."))
+    );
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let jobs = client.get_json("/api/jobs").await?;
         let Some(arr) = jobs.get("jobs").and_then(|v| v.as_array()) else {
             break;
         };
-        let Some(j) = arr.iter().find(|x| x.get("id").and_then(|v| v.as_u64()) == Some(job_id)) else {
+        let Some(j) = arr
+            .iter()
+            .find(|x| x.get("id").and_then(|v| v.as_u64()) == Some(job_id))
+        else {
             break;
         };
         let status = j.get("status").and_then(|v| v.as_str()).unwrap_or("");
         let phase = j.get("phase").and_then(|v| v.as_str()).unwrap_or("");
-        let dl_mb = j.get("downloaded_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        let dl_mb = j
+            .get("downloaded_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as f64
+            / (1024.0 * 1024.0);
         let speed = j.get("speed_mb_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
         if let Some(pct) = j.get("percent").and_then(|v| v.as_f64()) {
-            let tot_mb = j.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
-            eprint!("\r\x1b[2K  {pct:5.1}% ({dl_mb:7.1}/{tot_mb:7.1} MiB) {speed:5.1} MiB/s · {phase}");
+            let tot_mb = j.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as f64
+                / (1024.0 * 1024.0);
+            eprint!(
+                "\r\x1b[2K  {pct:5.1}% ({dl_mb:7.1}/{tot_mb:7.1} MiB) {speed:5.1} MiB/s · {phase}"
+            );
         } else {
             eprint!("\r\x1b[2K  {dl_mb:7.1} MiB ({speed:5.1} MiB/s) · {phase}");
         }
@@ -517,7 +595,10 @@ pub async fn cmd_pull_remote(url: &str, spec: &str) -> Result<(), String> {
         }
         if status == "failed" {
             eprintln!();
-            let err = j.get("error").and_then(|v| v.as_str()).unwrap_or("pull failed");
+            let err = j
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pull failed");
             return Err(err.to_string());
         }
     }
@@ -526,7 +607,9 @@ pub async fn cmd_pull_remote(url: &str, spec: &str) -> Result<(), String> {
 
 pub async fn cmd_rm_remote(url: &str, name: &str) -> Result<(), String> {
     let client = NkClient::new(url.to_string());
-    let _ = client.delete_json("/api/delete", &serde_json::json!({"name": name})).await?;
+    let _ = client
+        .delete_json("/api/delete", &serde_json::json!({"name": name}))
+        .await?;
     println!("{}", theme::ok_msg(&format!("Removed {name}")));
     Ok(())
 }
@@ -709,7 +792,9 @@ fn parse_kv_pairs(raw: &[String], flag_name: &str) -> Result<BTreeMap<String, St
     let mut map = BTreeMap::new();
     for item in raw {
         let Some((k, v)) = item.split_once('=').or_else(|| item.split_once(':')) else {
-            return Err(format!("invalid {flag_name} `{item}` (expected `Key=Value`)"));
+            return Err(format!(
+                "invalid {flag_name} `{item}` (expected `Key=Value`)"
+            ));
         };
         let key = k.trim();
         let val = v.trim();
@@ -726,8 +811,18 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
         ProviderSubcommand::List => {
             let cfg = config::load_config();
             let active = cfg.default_provider.as_deref().unwrap_or("local");
-            println!("{}", theme::paint(&format!("{BOLD}{CYAN}"), "Configured Providers (~/.nk/config.json)"));
-            let local_mark = if active == "local" || active == "nulkast" { "*" } else { " " };
+            println!(
+                "{}",
+                theme::paint(
+                    &format!("{BOLD}{CYAN}"),
+                    "Configured Providers (~/.nk/config.json)"
+                )
+            );
+            let local_mark = if active == "local" || active == "nulkast" {
+                "*"
+            } else {
+                " "
+            };
             println!(
                 "  {local_mark} {:<16} {:<14} {:<42} auth=none",
                 theme::paint(GREEN, "local"),
@@ -745,7 +840,7 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                     "  {mark} {:<16} {:<14} {:<42} auth={}{models_note}",
                     theme::paint(CYAN, name),
                     p.kind,
-                    p.base_url,
+                    config::redact_url_secrets(&p.base_url),
                     p.auth_summary()
                 );
             }
@@ -789,7 +884,9 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
             } = *boxed;
             let clean_name = name.trim();
             if clean_name.is_empty() || clean_name.contains('/') || clean_name.contains(':') {
-                return Err(format!("invalid provider name `{name}` (avoid `/` and `:`)"));
+                return Err(format!(
+                    "invalid provider name `{name}` (avoid `/` and `:`)"
+                ));
             }
             if clean_name.eq_ignore_ascii_case("local") {
                 return Err("`local` is reserved for the local NulKast-LLM :8205 server".into());
@@ -821,9 +918,17 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                 models,
                 default_model,
                 context_window: ctx_tokens,
-                send_reasoning_effort: if send_reasoning_effort { Some(true) } else { None },
+                send_reasoning_effort: if send_reasoning_effort {
+                    Some(true)
+                } else {
+                    None
+                },
                 include_usage: None,
-                use_max_completion_tokens: if use_max_completion_tokens { Some(true) } else { None },
+                use_max_completion_tokens: if use_max_completion_tokens {
+                    Some(true)
+                } else {
+                    None
+                },
                 temperature: prov_temp,
                 send_temperature: if no_temperature { Some(false) } else { None },
                 connect_timeout_secs: None,
@@ -834,7 +939,8 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
             if set_default {
                 cfg.default_provider = Some(clean_name.to_string());
             }
-            config::save_config(&cfg).map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
+            config::save_config(&cfg)
+                .map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
             println!(
                 "{}",
                 theme::ok_msg(&format!(
@@ -877,13 +983,18 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
             } else {
                 "gemini".to_string()
             };
-            if clean_name.contains('/') || clean_name.contains(':') || clean_name.eq_ignore_ascii_case("local") {
+            if clean_name.contains('/')
+                || clean_name.contains(':')
+                || clean_name.eq_ignore_ascii_case("local")
+            {
                 return Err(format!("invalid provider name `{clean_name}`"));
             }
 
             let resolved_url = if let Some(u) = base_url.filter(|s| !s.trim().is_empty()) {
                 u.trim().trim_end_matches('/').to_string()
-            } else if let Some(ref proj) = project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            } else if let Some(ref proj) =
+                project.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
                 let loc = location.trim();
                 let host = if loc.eq_ignore_ascii_case("global") {
                     "aiplatform.googleapis.com".to_string()
@@ -906,11 +1017,12 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
             } else {
                 auth_cmd
             };
-            let resolved_api_key_env = if !is_vertex && resolved_auth_cmd.is_none() && api_key.is_none() {
-                Some(api_key_env.unwrap_or_else(|| "GEMINI_API_KEY".to_string()))
-            } else {
-                api_key_env
-            };
+            let resolved_api_key_env =
+                if !is_vertex && resolved_auth_cmd.is_none() && api_key.is_none() {
+                    Some(api_key_env.unwrap_or_else(|| "GEMINI_API_KEY".to_string()))
+                } else {
+                    api_key_env
+                };
 
             if models.is_empty() && !discover {
                 if is_vertex {
@@ -919,10 +1031,7 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                         "google/gemini-2.5-flash".to_string(),
                     ];
                 } else {
-                    models = vec![
-                        "gemini-2.5-pro".to_string(),
-                        "gemini-2.5-flash".to_string(),
-                    ];
+                    models = vec!["gemini-2.5-pro".to_string(), "gemini-2.5-flash".to_string()];
                 }
             }
             let resolved_default_model = default_model.or_else(|| models.first().cloned());
@@ -969,7 +1078,8 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
             if set_default {
                 cfg.default_provider = Some(clean_name.clone());
             }
-            config::save_config(&cfg).map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
+            config::save_config(&cfg)
+                .map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
             println!(
                 "{}",
                 theme::ok_msg(&format!(
@@ -983,14 +1093,20 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
                     .arg("command -v gcloud >/dev/null 2>&1")
                     .status()
                     .is_ok_and(|s| s.success());
-                if !has_gcloud && resolved_auth_cmd.as_deref().is_some_and(|c| c.contains("gcloud")) {
+                if !has_gcloud
+                    && resolved_auth_cmd
+                        .as_deref()
+                        .is_some_and(|c| c.contains("gcloud"))
+                {
                     println!(
                         "  {} `gcloud` CLI not found in PATH. Authenticate via `gcloud auth login` (or `gcloud auth application-default login` with `--adc`), or use personal Gemini API with `--api-key-env GEMINI_API_KEY`.",
                         theme::paint(YELLOW, "Auth note:")
                     );
                 }
             } else if let Some(ref env_var) = resolved_api_key_env
-                && std::env::var(env_var).ok().is_none_or(|v| v.trim().is_empty())
+                && std::env::var(env_var)
+                    .ok()
+                    .is_none_or(|v| v.trim().is_empty())
             {
                 println!(
                     "  {} Set `export {env_var}=<your-google-ai-studio-key>` in your shell before running `nk`.",
@@ -1009,15 +1125,23 @@ pub async fn cmd_provider(action: ProviderSubcommand, local_url: &str) -> Result
             if clean.eq_ignore_ascii_case("local") || clean.eq_ignore_ascii_case("nulkast") {
                 cfg.default_provider = Some("local".to_string());
                 config::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
-                println!("{}", theme::ok_msg("Default provider set to `local` (:8205)."));
+                println!(
+                    "{}",
+                    theme::ok_msg("Default provider set to `local` (:8205).")
+                );
                 return Ok(());
             }
             if !cfg.providers.contains_key(clean) {
-                return Err(format!("provider `{clean}` not found (run `nk provider list`)"));
+                return Err(format!(
+                    "provider `{clean}` not found (run `nk provider list`)"
+                ));
             }
             cfg.default_provider = Some(clean.to_string());
             config::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
-            println!("{}", theme::ok_msg(&format!("Default provider set to `{clean}`.")));
+            println!(
+                "{}",
+                theme::ok_msg(&format!("Default provider set to `{clean}`."))
+            );
             Ok(())
         }
         ProviderSubcommand::Rm { name } => {
@@ -1082,18 +1206,24 @@ pub enum ConfigSubcommand {
     /// Print global and active workspace config file paths
     Path,
     /// Set a global configuration key in ~/.nk/config.json (`temp`, `effort`, `ctx`, `max_tokens`, `max_steps`, `auto_compact_pct`, `default_mode`, `default_provider`, `default_model`, `connect_timeout_secs`, `request_timeout_secs`, `verbose`)
-    Set {
-        key: String,
-        value: String,
-    },
+    Set { key: String, value: String },
 }
 
 pub fn print_effective_config(workspace: &std::path::Path) {
     let (cfg, ws_path) = config::load_merged_config(workspace);
-    println!("{}", theme::paint(&format!("{BOLD}{CYAN}"), "NulKast-LLM Effective Configuration"));
+    println!(
+        "{}",
+        theme::paint(
+            &format!("{BOLD}{CYAN}"),
+            "NulKast-LLM Effective Configuration"
+        )
+    );
     println!("  Global    : {}", config::config_path().display());
     if let Some(ref wp) = ws_path {
-        println!("  Workspace : {} (override active)", theme::paint(GREEN, &wp.display().to_string()));
+        println!(
+            "  Workspace : {} (override active)",
+            theme::paint(GREEN, &wp.display().to_string())
+        );
     }
     println!(
         "  Provider  : {}",
@@ -1128,7 +1258,8 @@ pub fn print_effective_config(workspace: &std::path::Path) {
     );
     println!(
         "  CompactAt : {}%",
-        cfg.auto_compact_pct.unwrap_or(config::DEFAULT_AUTO_COMPACT_PCT)
+        cfg.auto_compact_pct
+            .unwrap_or(config::DEFAULT_AUTO_COMPACT_PCT)
     );
     println!(
         "  Timeouts  : connect={}s · request={}",
@@ -1151,7 +1282,7 @@ pub fn print_effective_config(workspace: &std::path::Path) {
                 "    • {} [{}] -> {} (auth={}, models={})",
                 theme::paint(CYAN, name),
                 p.category_label(name),
-                p.base_url,
+                config::redact_url_secrets(&p.base_url),
                 p.auth_summary(),
                 p.models.len()
             );
@@ -1190,12 +1321,15 @@ pub fn cmd_config(action: Option<ConfigSubcommand>) -> Result<(), String> {
                     cfg.ctx = parsed.map(|_| v.to_string());
                 }
                 "max_tokens" | "max-tokens" | "tokens" => {
-                    if matches!(v.to_ascii_lowercase().as_str(), "auto" | "default" | "reset") {
+                    if matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "auto" | "default" | "reset"
+                    ) {
                         cfg.max_tokens = None;
                     } else {
-                        let n: usize = v
-                            .parse()
-                            .map_err(|_| format!("invalid max_tokens `{v}` (expected integer >= 128 or `auto`)"))?;
+                        let n: usize = v.parse().map_err(|_| {
+                            format!("invalid max_tokens `{v}` (expected integer >= 128 or `auto`)")
+                        })?;
                         if n < 128 {
                             return Err("max_tokens must be >= 128".into());
                         }
@@ -1206,16 +1340,16 @@ pub fn cmd_config(action: Option<ConfigSubcommand>) -> Result<(), String> {
                     if v.eq_ignore_ascii_case("unlimited") || v == "0" {
                         cfg.max_steps = Some(0);
                     } else {
-                        let n: usize = v
-                            .parse()
-                            .map_err(|_| format!("invalid max_steps `{v}` (expected integer or `unlimited`)"))?;
+                        let n: usize = v.parse().map_err(|_| {
+                            format!("invalid max_steps `{v}` (expected integer or `unlimited`)")
+                        })?;
                         cfg.max_steps = Some(n);
                     }
                 }
                 "auto_compact_pct" | "compact_pct" => {
-                    let n: u8 = v
-                        .parse()
-                        .map_err(|_| format!("invalid auto_compact_pct `{v}` (expected 50..=95)"))?;
+                    let n: u8 = v.parse().map_err(|_| {
+                        format!("invalid auto_compact_pct `{v}` (expected 50..=95)")
+                    })?;
                     if !(50..=95).contains(&n) {
                         return Err("auto_compact_pct must be between 50 and 95".into());
                     }
@@ -1223,14 +1357,16 @@ pub fn cmd_config(action: Option<ConfigSubcommand>) -> Result<(), String> {
                 }
                 "default_mode" | "mode" => {
                     let m = v.to_ascii_lowercase();
-                    if m != "agent" && m != "ask" {
-                        return Err("default_mode must be `agent` or `ask`".into());
+                    if !matches!(m.as_str(), "agent" | "plan" | "ask") {
+                        return Err("default_mode must be `agent`, `plan`, or `ask`".into());
                     }
                     cfg.default_mode = Some(m);
                 }
                 "default_provider" | "provider" => {
                     if !v.eq_ignore_ascii_case("local") && !cfg.providers.contains_key(v) {
-                        return Err(format!("provider `{v}` is not configured in ~/.nk/config.json"));
+                        return Err(format!(
+                            "provider `{v}` is not configured in ~/.nk/config.json"
+                        ));
                     }
                     cfg.default_provider = Some(v.to_string());
                 }
@@ -1238,15 +1374,22 @@ pub fn cmd_config(action: Option<ConfigSubcommand>) -> Result<(), String> {
                     cfg.default_model = Some(v.to_string());
                 }
                 "connect_timeout_secs" => {
-                    let n: u64 = v.parse().map_err(|_| format!("invalid connect_timeout_secs `{v}`"))?;
+                    let n: u64 = v
+                        .parse()
+                        .map_err(|_| format!("invalid connect_timeout_secs `{v}`"))?;
                     cfg.connect_timeout_secs = if n == 0 { None } else { Some(n) };
                 }
                 "request_timeout_secs" => {
-                    let n: u64 = v.parse().map_err(|_| format!("invalid request_timeout_secs `{v}`"))?;
+                    let n: u64 = v
+                        .parse()
+                        .map_err(|_| format!("invalid request_timeout_secs `{v}`"))?;
                     cfg.request_timeout_secs = if n == 0 { None } else { Some(n) };
                 }
                 "verbose" => {
-                    cfg.verbose = Some(matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+                    cfg.verbose = Some(matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    ));
                 }
                 other => {
                     return Err(format!(
@@ -1254,7 +1397,8 @@ pub fn cmd_config(action: Option<ConfigSubcommand>) -> Result<(), String> {
                     ));
                 }
             }
-            config::save_config(&cfg).map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
+            config::save_config(&cfg)
+                .map_err(|e| format!("failed to save ~/.nk/config.json: {e}"))?;
             println!("{}", theme::ok_msg(&format!("Set {k} = {v}")));
             Ok(())
         }

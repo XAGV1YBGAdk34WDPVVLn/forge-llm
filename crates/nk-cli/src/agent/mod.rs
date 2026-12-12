@@ -11,6 +11,7 @@ pub mod session;
 pub mod theme;
 pub mod tools;
 pub mod typeahead;
+pub mod workspace;
 
 use clap::Args;
 
@@ -29,7 +30,7 @@ pub struct AgentArgs {
     #[arg(short = 'm', long)]
     pub model: Option<String>,
 
-    /// Agent mode: `agent` (workspace tools enabled) or `ask` (chat only)
+    /// Agent mode: `agent` (full tools), `plan` (read-only research & planning), or `ask` (chat only)
     #[arg(long)]
     pub mode: Option<String>,
 

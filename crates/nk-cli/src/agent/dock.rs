@@ -297,7 +297,11 @@ pub fn wrap_input_buffer(
         if ltext.is_empty() {
             let line_start = offset;
             let is_first = vlines.is_empty();
-            let plen = if is_first { first_prefix_len } else { cont_prefix_len };
+            let plen = if is_first {
+                first_prefix_len
+            } else {
+                cont_prefix_len
+            };
             if !found && cursor == line_start {
                 cur_row = vlines.len();
                 cur_col = plen;
@@ -314,13 +318,19 @@ pub fn wrap_input_buffer(
             let mut pos = 0usize;
             while pos < line_len {
                 let is_first = vlines.is_empty();
-                let plen = if is_first { first_prefix_len } else { cont_prefix_len };
+                let plen = if is_first {
+                    first_prefix_len
+                } else {
+                    cont_prefix_len
+                };
                 let avail = if is_first { avail_first } else { avail_cont };
                 let end = (pos + avail).min(line_len);
                 let c_start = line_start + pos;
                 let c_end = line_start + end;
                 let is_last_chunk = end >= line_len;
-                if !found && ((c_start <= cursor && cursor < c_end) || (is_last_chunk && cursor == c_end)) {
+                if !found
+                    && ((c_start <= cursor && cursor < c_end) || (is_last_chunk && cursor == c_end))
+                {
                     cur_row = vlines.len();
                     cur_col = plen + (cursor - c_start);
                     found = true;
@@ -337,14 +347,20 @@ pub fn wrap_input_buffer(
         let mut pos = 0usize;
         while pos < chars.len() {
             let is_first = vlines.is_empty();
-            let plen = if is_first { first_prefix_len } else { cont_prefix_len };
+            let plen = if is_first {
+                first_prefix_len
+            } else {
+                cont_prefix_len
+            };
             let avail = if is_first { avail_first } else { avail_cont };
             let end = (pos + avail).min(chars.len());
             let chunk: String = chars[pos..end].iter().collect();
             let c_start = line_start + pos;
             let c_end = line_start + end;
             let is_last_chunk = end >= chars.len();
-            if !found && ((c_start <= cursor && cursor < c_end) || (is_last_chunk && cursor == c_end)) {
+            if !found
+                && ((c_start <= cursor && cursor < c_end) || (is_last_chunk && cursor == c_end))
+            {
                 cur_row = vlines.len();
                 cur_col = plen + (cursor - c_start);
                 found = true;
@@ -361,7 +377,141 @@ pub fn wrap_input_buffer(
 }
 
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
-    s.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(s.len())
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn is_word_boundary_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '/' | '\\' | ':' | '.' | '-' | ',' | ';' | '(' | ')' | '[' | ']'
+        )
+}
+
+/// Delete one word (or path segment) backward from `cursor` (`Ctrl-W` / `Alt-Backspace`).
+pub fn delete_prev_word(buf: &mut String, cursor: &mut usize) -> bool {
+    if *cursor == 0 || buf.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = buf.chars().collect();
+    let cur = (*cursor).min(chars.len());
+    let mut i = cur;
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    if i > 0 && is_word_boundary_char(chars[i - 1]) {
+        i -= 1;
+    } else {
+        while i > 0 && !is_word_boundary_char(chars[i - 1]) {
+            i -= 1;
+        }
+    }
+    if i == cur {
+        return false;
+    }
+    let start_b = char_to_byte_idx(buf, i);
+    let end_b = char_to_byte_idx(buf, cur);
+    buf.replace_range(start_b..end_b, "");
+    *cursor = i;
+    true
+}
+
+/// Kill from `cursor` to end of current line (or join next line if already at `\n`) (`Ctrl-K`).
+pub fn kill_to_eol(buf: &mut String, cursor: usize) -> bool {
+    let chars: Vec<char> = buf.chars().collect();
+    let cur = cursor.min(chars.len());
+    if cur >= chars.len() {
+        return false;
+    }
+    let end = if chars[cur] == '\n' {
+        cur + 1
+    } else {
+        chars[cur..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map(|rel| cur + rel)
+            .unwrap_or(chars.len())
+    };
+    let start_b = char_to_byte_idx(buf, cur);
+    let end_b = char_to_byte_idx(buf, end);
+    buf.replace_range(start_b..end_b, "");
+    true
+}
+
+pub fn word_left(buf: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = buf.chars().collect();
+    let mut i = cursor.min(chars.len());
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    if i > 0 && is_word_boundary_char(chars[i - 1]) {
+        i -= 1;
+    } else {
+        while i > 0 && !is_word_boundary_char(chars[i - 1]) {
+            i -= 1;
+        }
+    }
+    i
+}
+
+pub fn word_right(buf: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = buf.chars().collect();
+    let len = chars.len();
+    let mut i = cursor.min(len);
+    while i < len && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i < len && is_word_boundary_char(chars[i]) {
+        i += 1;
+    } else {
+        while i < len && !is_word_boundary_char(chars[i]) {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn osc94_enabled() -> bool {
+    static OSC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OSC.get_or_init(|| {
+        if std::env::var("NULKAST_NO_STATUSBAR").ok().as_deref() == Some("1") {
+            return false;
+        }
+        if let Ok(v) = std::env::var("NULKAST_OSC94").or_else(|_| std::env::var("AGY_CLI_OSC94")) {
+            let low = v.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "1" | "on" | "true" | "yes") {
+                return true;
+            }
+            if matches!(low.as_str(), "0" | "off" | "false" | "no") {
+                return false;
+            }
+        }
+        if std::env::var_os("TMUX").is_some() {
+            return false;
+        }
+        if std::env::var_os("WT_SESSION").is_some() {
+            return true;
+        }
+        if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+            return matches!(tp.as_str(), "ghostty" | "WezTerm" | "iTerm.app");
+        }
+        false
+    })
+}
+
+fn osc94_seq(busy: bool, status_text: &str) -> &'static str {
+    if !osc94_enabled() {
+        return "";
+    }
+    if !busy {
+        return "\x1b]9;4;0;0\x07";
+    }
+    // Indeterminate native terminal progress indicator while thinking, prefilling, or running tools
+    let _ = status_text;
+    "\x1b]9;4;3;0\x07"
 }
 
 #[derive(Debug)]
@@ -371,6 +521,8 @@ struct DockState {
     input_rows: usize,
     reading_input: bool,
     busy: bool,
+    awaiting_approval: Option<String>,
+    completion_hint: String,
     status_text: String,
     model_short: String,
     mode: String,
@@ -473,8 +625,16 @@ impl DockState {
         let v_tag = if verbose { "verbose" } else { "compact" };
         let q_cnt = typeahead.queued_count();
         let s_cnt = typeahead.steer_count();
-        let q_tag = if q_cnt > 0 { format!(" │ queued:{q_cnt}") } else { String::new() };
-        let s_tag = if s_cnt > 0 { format!(" │ steer:{s_cnt}") } else { String::new() };
+        let q_tag = if q_cnt > 0 {
+            format!(" │ queued:{q_cnt}")
+        } else {
+            String::new()
+        };
+        let s_tag = if s_cnt > 0 {
+            format!(" │ steer:{s_cnt}")
+        } else {
+            String::new()
+        };
         let ctx_tag = if self.ctx_pct >= 1.0 {
             format!(" · ctx:{:.0}%", self.ctx_pct)
         } else {
@@ -482,7 +642,12 @@ impl DockState {
         };
         let elapsed = self.phase_started.elapsed().as_secs_f64();
 
-        let raw = if self.busy {
+        let raw = if let Some(ref tool) = self.awaiting_approval {
+            format!(
+                " ● approve `{tool}`? │ [y] approve · [a] always (session) · [n] decline │ {}",
+                self.model_short
+            )
+        } else if self.busy {
             let is_loading = self.status_text.starts_with("Loading");
             let is_queued = self.status_text.starts_with("Queued");
             if is_loading {
@@ -508,7 +673,7 @@ impl DockState {
             }
         } else {
             format!(
-                " ● ready │ {} · {} · eff:{} · ctx:{:.0}% · {v_tag}{s_tag}{q_tag} │ ^O verbose · Esc stops",
+                " ● ready │ {} · {} · eff:{} · ctx:{:.0}% · {v_tag}{s_tag}{q_tag} │ Shift-Tab mode · ^O verbose",
                 self.mode, self.model_short, self.effort, self.ctx_pct
             )
         };
@@ -537,11 +702,27 @@ impl DockState {
         let top_border = if s_cnt > 0 {
             let label = format!(" steering ({s_cnt}) — will inject after step ");
             let rem = rule_len.saturating_sub(label.chars().count() + 2);
-            format!("{MAGENTA}──{BOLD}{label}{RESET}{MAGENTA}{}{RESET}", "─".repeat(rem))
+            format!(
+                "{MAGENTA}──{BOLD}{label}{RESET}{MAGENTA}{}{RESET}",
+                "─".repeat(rem)
+            )
         } else if q_cnt > 0 {
             let label = format!(" queued ({q_cnt}) · ↑ recall · Alt-M steer ");
             let rem = rule_len.saturating_sub(label.chars().count() + 2);
-            format!("{YELLOW}──{BOLD}{label}{RESET}{YELLOW}{}{RESET}", "─".repeat(rem))
+            format!(
+                "{YELLOW}──{BOLD}{label}{RESET}{YELLOW}{}{RESET}",
+                "─".repeat(rem)
+            )
+        } else if !self.completion_hint.is_empty() {
+            let label = fit_plain(
+                &format!(" {} ", self.completion_hint),
+                rule_len.saturating_sub(4),
+            );
+            let rem = rule_len.saturating_sub(label.chars().count() + 2);
+            format!(
+                "{CYAN}──{BOLD}{label}{RESET}{CYAN}{}{RESET}",
+                "─".repeat(rem)
+            )
         } else {
             rule.clone()
         };
@@ -549,7 +730,9 @@ impl DockState {
         let status_plain = self.format_status_line(verbose, typeahead);
         let low = status_plain.to_ascii_lowercase();
         // High-contrast bold black text on bright color pill (WCAG AAA on #000000 black backgrounds).
-        let status_style = if self.busy {
+        let status_style = if self.awaiting_approval.is_some() {
+            "\x1b[1;30;103m"
+        } else if self.busy {
             if self.status_text.starts_with("Loading") || self.status_text.starts_with("Queued") {
                 "\x1b[1;30;103m"
             } else if low.contains("subagent") || low.contains("sub:") {
@@ -568,14 +751,13 @@ impl DockState {
             }
         } else if q_cnt > 0 {
             "\x1b[1;30;103m"
+        } else if self.mode == "plan" {
+            "\x1b[1;30;105m"
         } else {
             "\x1b[1;30;102m"
         };
         let pad_len = rule_len.saturating_sub(status_plain.chars().count());
-        let status_bar = format!(
-            "{status_style}{status_plain}{}{RESET}",
-            " ".repeat(pad_len)
-        );
+        let status_bar = format!("{status_style}{status_plain}{}{RESET}", " ".repeat(pad_len));
 
         let inp_row_content = if self.reading_input {
             String::new()
@@ -623,6 +805,7 @@ const MAX_HISTORY_CHARS: usize = 4096;
 /// Thread-safe handle to the pinned DECSTBM bottom dock.
 pub struct DockTerminal {
     is_tty: bool,
+    workspace: std::path::PathBuf,
     active: Arc<AtomicBool>,
     state: Arc<Mutex<DockState>>,
     typeahead: TypeaheadQueue,
@@ -655,6 +838,7 @@ impl DockTerminal {
         let now = Instant::now();
         Self {
             is_tty,
+            workspace: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             active: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(DockState {
                 rows,
@@ -662,6 +846,8 @@ impl DockTerminal {
                 input_rows: 1,
                 reading_input: false,
                 busy: false,
+                awaiting_approval: None,
+                completion_hint: String::new(),
                 status_text: "Ready".into(),
                 model_short,
                 mode,
@@ -690,6 +876,17 @@ impl DockTerminal {
 
     pub fn is_dock_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_workspace(&mut self, ws: std::path::PathBuf) {
+        self.workspace = ws;
+    }
+
+    pub fn current_mode(&self) -> String {
+        self.state
+            .lock()
+            .map(|s| s.mode.clone())
+            .unwrap_or_else(|_| "agent".to_string())
     }
 
     /// Activate the pinned DECSTBM bottom dock (top border + input box + bottom border + status bar)
@@ -778,9 +975,11 @@ impl DockTerminal {
         }
         if let Ok(mut st) = self.state.lock() {
             st.reading_input = false;
+            st.busy = false;
+            st.awaiting_approval = None;
             let div = st.divider_row();
             let sr = st.status_row();
-            let mut seq = String::from("\x1b[r");
+            let mut seq = format!("{}\x1b[r", osc94_seq(false, ""));
             for r in div..=sr {
                 seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
             }
@@ -824,7 +1023,13 @@ impl DockTerminal {
     }
 
     pub fn refresh_force(&self) {
-        Self::refresh_shared(&self.active, &self.state, &self.typeahead, &self.verbose, true);
+        Self::refresh_shared(
+            &self.active,
+            &self.state,
+            &self.typeahead,
+            &self.verbose,
+            true,
+        );
     }
 
     pub fn set_meta(&mut self, model_short: String, mode: String) {
@@ -850,8 +1055,13 @@ impl DockTerminal {
     }
 
     pub fn set_status(&mut self, status: &str) {
+        let mut emit_busy_osc = false;
         if let Ok(mut st) = self.state.lock() {
+            if !st.busy {
+                emit_busy_osc = true;
+            }
             st.busy = true;
+            st.awaiting_approval = None;
             if st.status_text != status {
                 let old_key = st.status_text.split_whitespace().next().unwrap_or("");
                 let new_key = status.split_whitespace().next().unwrap_or("");
@@ -861,12 +1071,40 @@ impl DockTerminal {
                 st.status_text = status.to_string();
             }
         }
+        if emit_busy_osc && self.is_tty {
+            let osc = osc94_seq(true, status);
+            if !osc.is_empty() {
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(osc.as_bytes());
+                let _ = out.flush();
+            }
+        }
+    }
+
+    pub fn set_awaiting_approval(&mut self, tool_name: &str) {
+        if let Ok(mut st) = self.state.lock() {
+            st.busy = false;
+            st.awaiting_approval = Some(tool_name.to_string());
+        }
+        self.refresh_force();
     }
 
     pub fn set_idle(&mut self) {
+        let mut was_busy = false;
         if let Ok(mut st) = self.state.lock() {
+            was_busy = st.busy || st.awaiting_approval.is_some();
             st.busy = false;
+            st.awaiting_approval = None;
+            st.completion_hint.clear();
             st.status_text = "Ready".into();
+        }
+        if was_busy && self.is_tty {
+            let osc = osc94_seq(false, "");
+            if !osc.is_empty() {
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(osc.as_bytes());
+                let _ = out.flush();
+            }
         }
         self.refresh_force();
     }
@@ -1011,10 +1249,14 @@ impl DockTerminal {
             if !submitted.trim().is_empty() {
                 let mut lines = submitted.lines();
                 if let Some(first) = lines.next() {
-                    seq.push_str(&format!("\n{BOLD}{CYAN}you ›{RESET} {WHITE}{first}{RESET}\n"));
+                    seq.push_str(&format!(
+                        "\n{BOLD}{CYAN}you ›{RESET} {WHITE}{first}{RESET}\n"
+                    ));
                 }
                 for extra in lines {
-                    seq.push_str(&format!("{BORDER_GRAY}    │{RESET} {WHITE}{extra}{RESET}\n"));
+                    seq.push_str(&format!(
+                        "{BORDER_GRAY}    │{RESET} {WHITE}{extra}{RESET}\n"
+                    ));
                 }
             }
             let mut out = io::stdout().lock();
@@ -1026,7 +1268,11 @@ impl DockTerminal {
 
     /// Read a user prompt inside the pinned auto-expanding bottom input box (with history, cursor editing,
     /// multi-line wrap, bracketed paste, `Ctrl-J` newline, `Ctrl-U` clear, and `Ctrl-O` live verbose toggle).
-    pub fn read_prompt(&mut self, verbose: &Arc<AtomicBool>, prefill: &str) -> io::Result<Option<String>> {
+    pub fn read_prompt(
+        &mut self,
+        verbose: &Arc<AtomicBool>,
+        prefill: &str,
+    ) -> io::Result<Option<String>> {
         if !self.is_tty {
             let mut line = String::new();
             let n = io::stdin().lock().read_line(&mut line)?;
@@ -1052,25 +1298,40 @@ impl DockTerminal {
             if n == 0 {
                 return Ok(None);
             }
-            Ok(Some(format!("{prefill}{}", line.trim_end_matches(['\r', '\n']))))
+            Ok(Some(format!(
+                "{prefill}{}",
+                line.trim_end_matches(['\r', '\n'])
+            )))
         }
         #[cfg(not(unix))]
         {
             let _ = (verbose, prefill);
             let mut line = String::new();
             let n = io::stdin().lock().read_line(&mut line)?;
-            Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) })
+            Ok(if n == 0 {
+                None
+            } else {
+                Some(line.trim_end_matches(['\r', '\n']).to_string())
+            })
         }
     }
 
     #[cfg(unix)]
-    fn read_prompt_docked(&mut self, verbose: &Arc<AtomicBool>, prefill: &str) -> io::Result<Option<String>> {
+    fn read_prompt_docked(
+        &mut self,
+        verbose: &Arc<AtomicBool>,
+        prefill: &str,
+    ) -> io::Result<Option<String>> {
         self.begin_input_prompt();
         let Some(_guard) = tty_ffi::RawModeGuard::enter(true) else {
             self.end_input_prompt("");
             let mut line = String::new();
             let n = io::stdin().lock().read_line(&mut line)?;
-            return Ok(if n == 0 { None } else { Some(line.trim_end_matches(['\r', '\n']).to_string()) });
+            return Ok(if n == 0 {
+                None
+            } else {
+                Some(line.trim_end_matches(['\r', '\n']).to_string())
+            });
         };
 
         let prompt_ansi = format!("{BOLD}{CYAN} › {RESET}{WHITE}");
@@ -1084,6 +1345,9 @@ impl DockTerminal {
         let mut in_paste = false;
         let mut hist_idx = self.history.len();
         let mut saved_draft = String::new();
+        // Tab completion cycle state: `(token_start_chars, last_end_chars, candidates, next_idx)`
+        let mut tab_cycle: Option<(usize, usize, Vec<String>, usize)> = None;
+        let mut raw_guard = Some(_guard);
 
         // Enable bracketed paste so multi-line pastes insert newlines instead of submitting immediately
         {
@@ -1093,7 +1357,11 @@ impl DockTerminal {
         }
 
         let mut last_box_seq = String::new();
-        let render_box = |this: &Self, buf: &str, cursor: usize, scroll_top: &mut usize, last_seq: &mut String| {
+        let render_box = |this: &Self,
+                          buf: &str,
+                          cursor: usize,
+                          scroll_top: &mut usize,
+                          last_seq: &mut String| {
             let cols = this.state.lock().map(|s| s.cols).unwrap_or(100).max(20);
             let (vlines, cur_row, cur_col) =
                 wrap_input_buffer(buf, cursor, cols, prompt_plain_len, cont_plain_len);
@@ -1123,7 +1391,8 @@ impl DockTerminal {
                         seq.push_str(slice);
                     }
                 }
-                let park_r = (top_r + cur_row.saturating_sub(*scroll_top)).min(bot_r.saturating_sub(1));
+                let park_r =
+                    (top_r + cur_row.saturating_sub(*scroll_top)).min(bot_r.saturating_sub(1));
                 let park_c = (cur_col + 1).min(cols);
                 seq.push_str(&format!("\x1b[{park_r};{park_c}H"));
                 if seq != *last_seq {
@@ -1150,6 +1419,15 @@ impl DockTerminal {
             let mut cur_opt = Some(first_b);
             let mut burst_count = 0usize;
             while let Some(b) = cur_opt {
+                if b != b'\t' && tab_cycle.is_some() {
+                    tab_cycle = None;
+                    if let Ok(mut st) = self.state.lock()
+                        && !st.completion_hint.is_empty()
+                    {
+                        st.completion_hint.clear();
+                    }
+                    self.refresh_force();
+                }
                 match b {
                     0x03 => {
                         done = Some(None);
@@ -1165,6 +1443,51 @@ impl DockTerminal {
                             let start_b = char_to_byte_idx(&buf, cursor);
                             let end_b = char_to_byte_idx(&buf, cursor + 1);
                             buf.replace_range(start_b..end_b, "");
+                            dirty = true;
+                        }
+                    }
+                    0x07 => {
+                        // Ctrl-G: Hand off current prompt buffer to external `$VISUAL` / `$EDITOR` (like `agy`!)
+                        let editor = std::env::var("VISUAL")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                std::env::var("EDITOR")
+                                    .ok()
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .unwrap_or_else(|| "nano".to_string());
+                        let tmp_file = std::env::temp_dir()
+                            .join(format!("nk_prompt_{}.md", std::process::id()));
+                        if std::fs::write(&tmp_file, &buf).is_ok() {
+                            drop(raw_guard.take());
+                            {
+                                let mut out = io::stdout().lock();
+                                let _ = out.write_all(b"\x1b[?2004l\x1b[r");
+                                let _ = out.flush();
+                            }
+                            let _ = std::process::Command::new("sh")
+                                .arg("-c")
+                                .arg(format!("{editor} \"{}\"", tmp_file.display()))
+                                .status();
+                            if let Ok(edited) = std::fs::read_to_string(&tmp_file) {
+                                buf = edited.trim_end_matches(['\r', '\n']).to_string();
+                                cursor = buf.chars().count();
+                            }
+                            let _ = std::fs::remove_file(&tmp_file);
+                            raw_guard = tty_ffi::RawModeGuard::enter(true);
+                            if let Ok(mut st) = self.state.lock() {
+                                let (cols, rows) = tty_ffi::terminal_size();
+                                st.cols = cols;
+                                st.rows = rows;
+                                st.invalidate_frame();
+                                let tb = st.transcript_bottom_row();
+                                let mut out = io::stdout().lock();
+                                let _ = write!(out, "\x1b[2J\x1b[1;{tb}r\x1b[?2004h");
+                                let _ = out.flush();
+                            }
+                            last_box_seq.clear();
+                            self.refresh_force();
                             dirty = true;
                         }
                     }
@@ -1192,10 +1515,35 @@ impl DockTerminal {
                         cursor = buf.chars().count();
                         dirty = true;
                     }
+                    0x0B => {
+                        // Ctrl-K: kill to end of line
+                        if kill_to_eol(&mut buf, cursor) {
+                            dirty = true;
+                        }
+                    }
+                    0x0C => {
+                        // Ctrl-L: clear visible transcript & redraw dock cleanly
+                        if let Ok(mut st) = self.state.lock() {
+                            st.invalidate_frame();
+                            let tb = st.transcript_bottom_row();
+                            let mut out = io::stdout().lock();
+                            let _ = write!(out, "\x1b[2J\x1b[1;{tb}r\x1b[1;1H");
+                            let _ = out.flush();
+                        }
+                        last_box_seq.clear();
+                        self.refresh_force();
+                        dirty = true;
+                    }
                     0x15 => {
                         buf.clear();
                         cursor = 0;
                         dirty = true;
+                    }
+                    0x17 => {
+                        // Ctrl-W: delete previous word / path segment
+                        if delete_prev_word(&mut buf, &mut cursor) {
+                            dirty = true;
+                        }
                     }
                     0x0F => {
                         let next = !verbose.load(Ordering::Relaxed);
@@ -1219,6 +1567,40 @@ impl DockTerminal {
                             b"[201~" => {
                                 in_paste = false;
                                 dirty = true;
+                            }
+                            b"[Z" => {
+                                // Shift+Tab: cycle execution mode live (`agent` -> `plan` -> `ask` -> `agent`)
+                                if let Ok(mut st) = self.state.lock() {
+                                    st.mode = match st.mode.as_str() {
+                                        "agent" => "plan".to_string(),
+                                        "plan" => "ask".to_string(),
+                                        _ => "agent".to_string(),
+                                    };
+                                }
+                                self.refresh_force();
+                                dirty = true;
+                            }
+                            b"\x7f" | b"\x08" => {
+                                // Alt+Backspace: delete previous word
+                                if delete_prev_word(&mut buf, &mut cursor) {
+                                    dirty = true;
+                                }
+                            }
+                            b"b" | b"B" | b"[1;5D" | b"[1;3D" => {
+                                // Alt-B / Ctrl-Left / Alt-Left: word jump left
+                                let next = word_left(&buf, cursor);
+                                if next != cursor {
+                                    cursor = next;
+                                    dirty = true;
+                                }
+                            }
+                            b"f" | b"F" | b"[1;5C" | b"[1;3C" => {
+                                // Alt-F / Ctrl-Right / Alt-Right: word jump right
+                                let next = word_right(&buf, cursor);
+                                if next != cursor {
+                                    cursor = next;
+                                    dirty = true;
+                                }
                             }
                             b"\r" | b"\n" | b"[13;2u" | b"[27;2;13~" => {
                                 let idx = char_to_byte_idx(&buf, cursor);
@@ -1283,9 +1665,79 @@ impl DockTerminal {
                         }
                     }
                     b'\t' => {
-                        let idx = char_to_byte_idx(&buf, cursor);
-                        buf.insert(idx, ' ');
-                        cursor += 1;
+                        // Contextual `<Tab>` autocomplete for `/slash` commands and `@workspace/paths`!
+                        let cycled =
+                            if let Some((t_start, ref mut t_end, ref cands, ref mut next_idx)) =
+                                tab_cycle
+                                && cursor == *t_end
+                                && !cands.is_empty()
+                            {
+                                let pick_idx = *next_idx % cands.len();
+                                *next_idx = (*next_idx + 1) % cands.len();
+                                let replacement = &cands[pick_idx];
+                                let sb = char_to_byte_idx(&buf, t_start);
+                                let eb = char_to_byte_idx(&buf, *t_end);
+                                buf.replace_range(sb..eb, replacement);
+                                let new_end = t_start + replacement.chars().count();
+                                *t_end = new_end;
+                                cursor = new_end;
+                                let preview = cands
+                                    .iter()
+                                    .take(5)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                if let Ok(mut st) = self.state.lock() {
+                                    st.completion_hint = format!(
+                                        "tab ({}/{}): {preview}",
+                                        pick_idx + 1,
+                                        cands.len()
+                                    );
+                                }
+                                self.refresh_force();
+                                true
+                            } else {
+                                false
+                            };
+                        if !cycled {
+                            if let Some((t_start, t_end, cands)) =
+                                super::workspace::complete_token_at_cursor(
+                                    &self.workspace,
+                                    &buf,
+                                    cursor,
+                                )
+                            {
+                                let first = &cands[0];
+                                let single_final = if cands.len() == 1 && !first.ends_with('/') {
+                                    format!("{first} ")
+                                } else {
+                                    first.clone()
+                                };
+                                let sb = char_to_byte_idx(&buf, t_start);
+                                let eb = char_to_byte_idx(&buf, t_end);
+                                buf.replace_range(sb..eb, &single_final);
+                                let new_end = t_start + single_final.chars().count();
+                                cursor = new_end;
+                                if cands.len() > 1 {
+                                    let preview = cands
+                                        .iter()
+                                        .take(5)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(" · ");
+                                    if let Ok(mut st) = self.state.lock() {
+                                        st.completion_hint =
+                                            format!("tab (1/{}): {preview}", cands.len());
+                                    }
+                                    tab_cycle = Some((t_start, new_end, cands, 1));
+                                    self.refresh_force();
+                                }
+                            } else {
+                                let idx = char_to_byte_idx(&buf, cursor);
+                                buf.insert(idx, ' ');
+                                cursor += 1;
+                            }
+                        }
                         dirty = true;
                     }
                     c if c >= 0x20 => {
@@ -1420,7 +1872,10 @@ impl DockTerminal {
                                     && let Ok(d) = active_detail.lock()
                                     && !d.is_empty()
                                 {
-                                    println!("\n{}", theme::paint(YELLOW, &format!("▸ [running] {d}")));
+                                    println!(
+                                        "\n{}",
+                                        theme::paint(YELLOW, &format!("▸ [running] {d}"))
+                                    );
                                 }
                             }
                             other => {
@@ -1499,6 +1954,8 @@ mod tests {
             input_rows: 1,
             reading_input: false,
             busy: true,
+            awaiting_approval: None,
+            completion_hint: String::new(),
             status_text: "Loading model into GPU...".into(),
             model_short: "Qwen4-35B-A3B".into(),
             mode: "agent".into(),
@@ -1522,11 +1979,45 @@ mod tests {
 
         // Row-level diffing: first draw emits all 4 dock rows; spinner tick emits ONLY Row 30!
         let first = st.build_dock_diff(false, &ta).expect("initial draw");
-        assert!(first.contains("\x1b[27;1H") && first.contains("\x1b[28;1H") && first.contains("\x1b[29;1H") && first.contains("\x1b[30;1H"));
-        assert!(st.build_dock_diff(false, &ta).is_none(), "unchanged frame must emit nothing");
+        assert!(
+            first.contains("\x1b[27;1H")
+                && first.contains("\x1b[28;1H")
+                && first.contains("\x1b[29;1H")
+                && first.contains("\x1b[30;1H")
+        );
+        assert!(
+            st.build_dock_diff(false, &ta).is_none(),
+            "unchanged frame must emit nothing"
+        );
         st.spinner_idx += 1;
         let tick = st.build_dock_diff(false, &ta).expect("spinner tick diff");
-        assert!(tick.contains("\x1b[30;1H"), "status row must update on spinner tick");
-        assert!(!tick.contains("\x1b[27;1H") && !tick.contains("\x1b[28;1H") && !tick.contains("\x1b[29;1H"), "unchanged borders/input must not redraw on spinner tick");
+        assert!(
+            tick.contains("\x1b[30;1H"),
+            "status row must update on spinner tick"
+        );
+        assert!(
+            !tick.contains("\x1b[27;1H")
+                && !tick.contains("\x1b[28;1H")
+                && !tick.contains("\x1b[29;1H"),
+            "unchanged borders/input must not redraw on spinner tick"
+        );
+    }
+
+    #[test]
+    fn word_editing_helpers_handle_paths_and_multiline_cleanly() {
+        let mut s = "inspect @crates/nk-cli/src/main.rs".to_string();
+        let mut cur = s.chars().count();
+        assert!(delete_prev_word(&mut s, &mut cur));
+        assert_eq!(s, "inspect @crates/nk-cli/src/main.");
+        assert!(delete_prev_word(&mut s, &mut cur));
+        assert_eq!(s, "inspect @crates/nk-cli/src/main");
+        assert!(delete_prev_word(&mut s, &mut cur));
+        assert_eq!(s, "inspect @crates/nk-cli/src/");
+
+        let mut ml = "first line\nsecond line".to_string();
+        assert!(kill_to_eol(&mut ml, 6));
+        assert_eq!(ml, "first \nsecond line");
+        assert_eq!(word_right(&ml, 0), 5);
+        assert_eq!(word_left(&ml, 5), 0);
     }
 }

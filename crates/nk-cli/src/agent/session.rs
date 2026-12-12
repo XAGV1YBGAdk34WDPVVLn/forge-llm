@@ -107,7 +107,11 @@ impl SessionStore {
     /// Return the most recent **non-empty** session ID (contains at least one user/assistant/tool
     /// message beyond the system prompt), preferring `cwd` and optionally excluding `exclude_id`
     /// (so `/continue` inside a fresh REPL never resumes its own empty session!).
-    pub fn latest_session_id(&self, cwd: Option<&Path>, exclude_id: Option<&str>) -> Option<String> {
+    pub fn latest_session_id(
+        &self,
+        cwd: Option<&Path>,
+        exclude_id: Option<&str>,
+    ) -> Option<String> {
         let excl = exclude_id.filter(|s| !s.is_empty());
         if let Some(dir) = cwd {
             let cwd_s = dir.display().to_string();
@@ -167,13 +171,13 @@ impl SessionStore {
     pub fn append_message(&self, session_id: &str, msg: &serde_json::Value) -> Result<(), String> {
         let now = Self::now_secs();
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-        let content = msg
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
         let raw_json = serde_json::to_string(msg).map_err(|e| e.to_string())?;
         // Single transaction combines message insert + session timestamp update (halves WAL write barriers!).
-        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
         tx.execute(
             "INSERT INTO messages(session_id, role, content, raw_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![session_id, role, content, raw_json, now],
@@ -197,7 +201,10 @@ impl SessionStore {
             return Ok(());
         }
         let now = Self::now_secs();
-        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
         {
             let mut stmt = tx
                 .prepare_cached(
@@ -279,18 +286,53 @@ impl SessionStore {
         Ok(out)
     }
 
-    pub fn search_history(&self, session_id: &str, query: &str, limit: usize) -> Result<Vec<TurnMatch>, String> {
+    pub fn search_history(
+        &self,
+        session_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<TurnMatch>, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let safe_q = sanitize_fts5_query(trimmed);
+        if !safe_q.is_empty()
+            && let Ok(mut stmt) = self.conn.prepare(
+                "SELECT rowid, role, substr(content, 1, 140)
+                 FROM messages_fts
+                 WHERE session_id = ?1 AND role != 'system' AND messages_fts MATCH ?2
+                 ORDER BY rowid DESC LIMIT ?3",
+            )
+            && let Ok(rows) = stmt.query_map(params![session_id, safe_q, limit as i64], |r| {
+                Ok(TurnMatch {
+                    id: r.get(0)?,
+                    role: r.get(1)?,
+                    snippet: r.get(2)?,
+                })
+            })
+        {
+            let mut out = Vec::new();
+            for row in rows.flatten() {
+                out.push(row);
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        // Fallback substring LIKE search when FTS5 tokenization misses punctuation/substrings (e.g. `foo.rs`, `::`).
+        let like_pat = format!("%{}%", trimmed.replace('%', "\\%").replace('_', "\\_"));
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT rowid, role, substr(content, 1, 140)
-                 FROM messages_fts
-                 WHERE session_id = ?1 AND messages_fts MATCH ?2
-                 ORDER BY rowid DESC LIMIT ?3",
+                "SELECT id, role, substr(content, 1, 140)
+                 FROM messages
+                 WHERE session_id = ?1 AND role != 'system' AND content LIKE ?2 ESCAPE '\\'
+                 ORDER BY id DESC LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![session_id, query, limit as i64], |r| {
+            .query_map(params![session_id, like_pat, limit as i64], |r| {
                 Ok(TurnMatch {
                     id: r.get(0)?,
                     role: r.get(1)?,
@@ -316,6 +358,38 @@ impl SessionStore {
             Err(e) => Err(e.to_string()),
         }
     }
+
+    /// Read a turn by ID with `<think>...</think>` stripped so agent tool recall stays concise.
+    pub fn read_turn_clean(&self, id: i64) -> Result<Option<(String, String)>, String> {
+        Ok(self.read_turn(id)?.map(|(role, content)| {
+            let clean = if role == "assistant" {
+                strip_think_blocks(&content)
+            } else {
+                content
+            };
+            (role, clean)
+        }))
+    }
+}
+
+/// Sanitize free-form developer queries (`foo.rs`, `nk-cli`, `std::io`, `/api/scan`) into valid FTS5 phrase queries.
+fn sanitize_fts5_query(raw: &str) -> String {
+    let mut out = Vec::new();
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let has_neighbors = idx > 0 && idx + 1 < tokens.len();
+        if has_neighbors && matches!(*tok, "AND" | "OR" | "NOT") {
+            out.push((*tok).to_string());
+            continue;
+        }
+        let stripped = tok.trim_matches('"');
+        if stripped.is_empty() {
+            continue;
+        }
+        let escaped = stripped.replace('"', "\"\"");
+        out.push(format!("\"{escaped}\""));
+    }
+    out.join(" ")
 }
 
 /// Strip `<think>...</think>` and `[THINK]...[/THINK]` reasoning blocks from completed assistant text
@@ -359,23 +433,30 @@ pub fn strip_completed_turn_thinking(messages: &mut [serde_json::Value]) -> usiz
 }
 
 /// Supersede stale `read_file` tool outputs for `path` after a mutating `edit_file` / `write_file`.
+/// Matches exact `[file:<path> ` or `[file:<path>]` headers so editing `a.rs` NEVER wipes `beta_a.rs`!
 pub fn supersede_file_reads(messages: &mut [serde_json::Value], path: &str) -> usize {
-    if path.is_empty() {
+    let clean_path = path.trim().trim_start_matches("./");
+    if clean_path.is_empty() {
         return 0;
     }
-    let needle = format!("{path} ");
+    let hdr_space = format!("[file:{clean_path} ");
+    let hdr_bracket = format!("[file:{clean_path}]");
+    let hdr_dot_space = format!("[file:./{clean_path} ");
+    let hdr_dot_bracket = format!("[file:./{clean_path}]");
     let mut count = 0usize;
-    // Keep the last 2 messages intact (just in case) and scan older tool outputs.
     let limit = messages.len().saturating_sub(1);
     for msg in messages.iter_mut().take(limit) {
         if msg.get("role").and_then(|v| v.as_str()) == Some("tool")
             && msg.get("name").and_then(|v| v.as_str()) == Some("read_file")
             && let Some(content) = msg.get("content").and_then(|v| v.as_str())
             && content.len() > 240
-            && (content.contains(&needle) || content.starts_with(&format!("[file:{path}]")))
+            && (content.starts_with(&hdr_space)
+                || content.starts_with(&hdr_bracket)
+                || content.starts_with(&hdr_dot_space)
+                || content.starts_with(&hdr_dot_bracket))
         {
             msg["content"] = serde_json::Value::String(format!(
-                "[superseded read_file({path}): file was subsequently modified; re-read if needed]"
+                "[superseded read_file({clean_path}): file was subsequently modified; re-read if needed]"
             ));
             count += 1;
         }
@@ -383,7 +464,8 @@ pub fn supersede_file_reads(messages: &mut [serde_json::Value], path: &str) -> u
     count
 }
 
-/// Tier-1 observation masking (`/shake`): masks bulky old tool outputs while keeping recent turns intact.
+/// Tier-1 observation masking (`/shake`): masks bulky old tool outputs while preserving error signatures
+/// on failed commands and keeping recent turns intact.
 pub fn shake_messages(messages: &mut [serde_json::Value], keep_tail: usize) -> usize {
     let cutoff = messages.len().saturating_sub(keep_tail);
     let mut masked = 0usize;
@@ -391,15 +473,34 @@ pub fn shake_messages(messages: &mut [serde_json::Value], keep_tail: usize) -> u
         if msg.get("role").and_then(|v| v.as_str()) == Some("tool")
             && let Some(content) = msg.get("content").and_then(|v| v.as_str())
             && content.len() > 240
+            && !content.starts_with("[shaken ")
+            && !content.starts_with("[superseded ")
         {
-            let name = msg
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool");
-            let summary = format!(
-                "[shaken {name} output: {} bytes omitted; use /history to inspect]",
-                content.len()
-            );
+            let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+            let is_err = content.starts_with("ERROR:")
+                || (content.starts_with("exit_code=") && !content.starts_with("exit_code=0\n"));
+            let summary = if is_err && content.len() > 360 {
+                let head: String = content.chars().take(140).collect();
+                let tail: String = content
+                    .chars()
+                    .rev()
+                    .take(120)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                format!(
+                    "[shaken {name} error ({} bytes; call search_history / /history for full log): {} … {}]",
+                    content.len(),
+                    head.replace('\n', " "),
+                    tail.replace('\n', " ")
+                )
+            } else {
+                format!(
+                    "[shaken {name} output: {} bytes omitted; call search_history or /history to inspect]",
+                    content.len()
+                )
+            };
             msg["content"] = serde_json::Value::String(summary);
             masked += 1;
         }
@@ -424,35 +525,137 @@ pub fn compact_messages(messages: &mut Vec<serde_json::Value>, keep_tail: usize)
     // burst is NEVER split apart AND `split` can NEVER walk to `messages.len()` leaving a trailing
     // synthetic `summary_ack` (`role: "assistant"`) that Gemini rejects with 400 INVALID_ARGUMENT!
     let mut split = messages.len().saturating_sub(keep_tail).max(start);
-    while split > start
-        && messages[split].get("role").and_then(|r| r.as_str()) == Some("tool")
-    {
+    while split > start && messages[split].get("role").and_then(|r| r.as_str()) == Some("tool") {
         split -= 1;
     }
     if split <= start {
         return 0;
     }
     let dropped = split - start;
-    let mut bullets = Vec::new();
+
+    let mut prior_compaction = String::new();
+    let mut user_requests = Vec::new();
+    let mut tool_actions = Vec::new();
+    let mut errors_seen = Vec::new();
+    let mut latest_findings = String::new();
+
     for m in &messages[start..split] {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("msg");
         let raw = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
-        let clean = if role == "assistant" {
-            strip_think_blocks(raw)
-        } else {
-            raw.to_string()
-        };
-        let preview: String = clean.chars().take(140).collect();
-        if !preview.trim().is_empty() {
-            bullets.push(format!("- [{role}] {}", preview.replace('\n', " ")));
+        match role {
+            "user" => {
+                if raw.starts_with("[Compacted earlier conversation") {
+                    // Carry forward earlier compaction summary cleanly instead of truncating it to 140 chars!
+                    prior_compaction = raw.chars().take(1000).collect();
+                } else {
+                    let preview: String = raw
+                        .lines()
+                        .next()
+                        .unwrap_or(raw)
+                        .chars()
+                        .take(160)
+                        .collect();
+                    if !preview.trim().is_empty() {
+                        user_requests.push(format!("- {}", preview.trim()));
+                    }
+                }
+            }
+            "assistant" => {
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let tname = tc
+                            .pointer("/function/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool");
+                        let targs = tc
+                            .pointer("/function/arguments")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let short_arg: String =
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(targs) {
+                                v.get("path")
+                                    .or_else(|| v.get("command"))
+                                    .or_else(|| v.get("query"))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(72)
+                                    .collect()
+                            } else {
+                                targs.chars().take(72).collect()
+                            };
+                        let action = if short_arg.is_empty() {
+                            tname.to_string()
+                        } else {
+                            format!("{tname}({short_arg})")
+                        };
+                        if !tool_actions.contains(&action) {
+                            tool_actions.push(action);
+                        }
+                    }
+                }
+                let clean = strip_think_blocks(raw);
+                if !clean.is_empty()
+                    && clean != "Understood — continuing from the compacted context above."
+                {
+                    latest_findings = clean.chars().take(1200).collect();
+                }
+            }
+            "tool"
+                if raw.starts_with("ERROR:")
+                    || (raw.starts_with("exit_code=") && !raw.starts_with("exit_code=0")) =>
+            {
+                let tname = m.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                let first_ln: String = raw
+                    .lines()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(140)
+                    .collect();
+                errors_seen.push(format!("- {tname}: {first_ln}"));
+            }
+            _ => {}
         }
     }
+
+    let mut sections = Vec::new();
+    sections.push(format!(
+        "[Compacted earlier conversation ({dropped} messages; full verbatim log in SQLite — call search_history(query) / read_turn(id) or user /history)]:"
+    ));
+    if !prior_compaction.is_empty() {
+        let body = prior_compaction
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !body.trim().is_empty() {
+            sections.push(format!("0. Earlier Summary:\n{}", body.trim()));
+        }
+    }
+    if !user_requests.is_empty() {
+        let tail_reqs: Vec<_> = user_requests.iter().rev().take(8).rev().cloned().collect();
+        sections.push(format!("1. User Requests:\n{}", tail_reqs.join("\n")));
+    }
+    if !tool_actions.is_empty() {
+        let tail_tools: Vec<_> = tool_actions.iter().rev().take(16).rev().cloned().collect();
+        sections.push(format!(
+            "2. Actions & Files Touched: {}",
+            tail_tools.join(", ")
+        ));
+    }
+    if !errors_seen.is_empty() {
+        let tail_errs: Vec<_> = errors_seen.iter().rev().take(4).rev().cloned().collect();
+        sections.push(format!("3. Errors Seen:\n{}", tail_errs.join("\n")));
+    }
+    if !latest_findings.is_empty() {
+        sections.push(format!("4. Latest Findings / Plan:\n{latest_findings}"));
+    }
+
     let summary_user = serde_json::json!({
         "role": "user",
-        "content": format!(
-            "[Compacted earlier conversation ({dropped} messages; full verbatim log in SQLite /history)]:\n{}",
-            bullets.into_iter().take(28).collect::<Vec<_>>().join("\n")
-        )
+        "content": sections.join("\n")
     });
     let summary_ack = serde_json::json!({
         "role": "assistant",
@@ -479,7 +682,10 @@ pub fn compact_messages(messages: &mut Vec<serde_json::Value>, keep_tail: usize)
 }
 
 /// Conservative char-based token estimator (~3.0 chars/tok for code/JSON + optional tool schema overhead).
-pub fn estimate_messages_tokens_with_tools(messages: &[serde_json::Value], tool_schema_tokens: usize) -> usize {
+pub fn estimate_messages_tokens_with_tools(
+    messages: &[serde_json::Value],
+    tool_schema_tokens: usize,
+) -> usize {
     let chars: usize = messages
         .iter()
         .map(|m| {
@@ -536,7 +742,13 @@ pub fn auto_enforce_budget(
     last_prompt_tokens: Option<usize>,
     tool_schema_tokens: usize,
 ) -> Option<String> {
-    auto_enforce_budget_pct(messages, max_ctx, last_prompt_tokens, tool_schema_tokens, 80)
+    auto_enforce_budget_pct(
+        messages,
+        max_ctx,
+        last_prompt_tokens,
+        tool_schema_tokens,
+        80,
+    )
 }
 
 pub fn auto_enforce_budget_pct(
@@ -584,6 +796,73 @@ pub fn auto_enforce_budget_pct(
     ))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ContextBreakdown {
+    pub system_tokens: usize,
+    pub tool_schema_tokens: usize,
+    pub user_tokens: usize,
+    pub assistant_tokens: usize,
+    pub tool_output_tokens: usize,
+    pub total_tokens: usize,
+    pub user_msgs: usize,
+    pub assistant_msgs: usize,
+    pub tool_msgs: usize,
+    pub shaken_or_superseded: usize,
+}
+
+pub fn compute_context_breakdown(
+    messages: &[serde_json::Value],
+    tool_schema_tokens: usize,
+) -> ContextBreakdown {
+    let mut b = ContextBreakdown {
+        tool_schema_tokens,
+        ..ContextBreakdown::default()
+    };
+    for m in messages {
+        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let content_str = match m.get("content") {
+            Some(serde_json::Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        let content_len = match m.get("content") {
+            Some(serde_json::Value::String(s)) => s.len(),
+            Some(other) => other.to_string().len(),
+            None => 0,
+        };
+        let tc_len = m
+            .get("tool_calls")
+            .map(|tc| tc.to_string().len())
+            .unwrap_or(0);
+        let toks = (content_len + tc_len + 24) / 3;
+        match role {
+            "system" => b.system_tokens += toks,
+            "user" => {
+                b.user_tokens += toks;
+                b.user_msgs += 1;
+            }
+            "assistant" => {
+                b.assistant_tokens += toks;
+                b.assistant_msgs += 1;
+            }
+            "tool" => {
+                b.tool_output_tokens += toks;
+                b.tool_msgs += 1;
+                if content_str.starts_with("[shaken ") || content_str.starts_with("[superseded ") {
+                    b.shaken_or_superseded += 1;
+                }
+            }
+            _ => b.user_tokens += toks,
+        }
+    }
+    b.total_tokens = (b.system_tokens
+        + b.tool_schema_tokens
+        + b.user_tokens
+        + b.assistant_tokens
+        + b.tool_output_tokens)
+        .max(1);
+    b
+}
+
 #[allow(dead_code)]
 pub fn default_db_path() -> PathBuf {
     nk_home_dir().join("sessions.db")
@@ -600,18 +879,66 @@ mod tests {
         let store = SessionStore::open(&p).unwrap();
         let sid = store.create_session("qwen4", Path::new("/tmp")).unwrap();
         store
-            .append_message(&sid, &serde_json::json!({"role":"user","content":"fix cuda allocator"}))
+            .append_message(
+                &sid,
+                &serde_json::json!({"role":"user","content":"fix cuda allocator"}),
+            )
             .unwrap();
         store
-            .append_message(&sid, &serde_json::json!({"role":"tool","name":"read_file","content":"x".repeat(500)}))
+            .append_message(
+                &sid,
+                &serde_json::json!({"role":"tool","name":"read_file","content":"x".repeat(500)}),
+            )
             .unwrap();
 
         let hits = store.search_history(&sid, "cuda", 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("cuda"));
 
+        // Verify punctuation queries (`foo.rs`, `nk-cli`, `std::io`, `/api/scan`) never throw FTS5 syntax errors!
+        store
+            .append_message(
+                &sid,
+                &serde_json::json!({"role":"user","content":"inspect crates/nk-cli/src/main.rs and std::io::Write"}),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .search_history(&sid, "crates/nk-cli/src/main.rs", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_history(&sid, "std::io::Write", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Verify supersede_file_reads only matches exact file header (`a.rs` must NEVER wipe `beta_a.rs`)
+        let mut sup_msgs = vec![
+            serde_json::json!({"role":"tool","name":"read_file","content": format!("[file:beta_a.rs L1-L10/10]\n{}", "x".repeat(300))}),
+            serde_json::json!({"role":"tool","name":"read_file","content": format!("[file:a.rs L1-L10/10]\n{}", "y".repeat(300))}),
+            serde_json::json!({"role":"user","content":"latest"}),
+        ];
+        assert_eq!(supersede_file_reads(&mut sup_msgs, "a.rs"), 1);
+        assert!(
+            sup_msgs[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[file:beta_a.rs ")
+        );
+        assert!(
+            sup_msgs[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[superseded read_file(a.rs)")
+        );
+
         let mut msgs = store.load_messages(&sid).unwrap();
-        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs.len(), 3);
         assert_eq!(shake_messages(&mut msgs, 0), 1);
         assert!(msgs[1]["content"].as_str().unwrap().contains("shaken"));
 
@@ -620,10 +947,15 @@ mod tests {
         for i in 0..12 {
             big_msgs.push(serde_json::json!({"role":"user","content": format!("u{i}")}));
             big_msgs.push(serde_json::json!({"role":"assistant","content": format!("<think>{}</think>answer {i}", "t".repeat(400))}));
-            big_msgs.push(serde_json::json!({"role":"tool","name":"read_file","content":"y".repeat(600)}));
+            big_msgs.push(
+                serde_json::json!({"role":"tool","name":"read_file","content":"y".repeat(600)}),
+            );
         }
         let note = auto_enforce_budget(&mut big_msgs, 2048, Some(1900), 256);
-        assert!(note.is_some(), "expected auto_enforce_budget to compact near threshold");
+        assert!(
+            note.is_some(),
+            "expected auto_enforce_budget to compact near threshold"
+        );
         assert!(estimate_messages_tokens_with_tools(&big_msgs, 256) < 1600);
         // Verify Stage-3 trims giant single-turn burst even when messages.len() <= 5
         let mut burst = vec![
@@ -632,18 +964,29 @@ mod tests {
             serde_json::json!({"role":"tool","name":"read_file","content":"z".repeat(12000)}),
         ];
         let bnote = auto_enforce_budget(&mut burst, 2048, None, 256);
-        assert!(bnote.is_some(), "expected Stage-3 trim on giant single-turn tool output");
+        assert!(
+            bnote.is_some(),
+            "expected Stage-3 trim on giant single-turn tool output"
+        );
         assert!(burst[2]["content"].as_str().unwrap().len() < 4000);
         // Verify strip_think_blocks preserves visible answer
-        assert_eq!(strip_think_blocks("<think>long chain</think>\nFinal answer."), "Final answer.");
+        assert_eq!(
+            strip_think_blocks("<think>long chain</think>\nFinal answer."),
+            "Final answer."
+        );
 
         // Verify latest_session_id skips empty system-only sessions and honors exclude_id!
         let empty_sid = store.create_session("qwen4", Path::new("/tmp")).unwrap();
         store
-            .append_message(&empty_sid, &serde_json::json!({"role":"system","content":"sys only"}))
+            .append_message(
+                &empty_sid,
+                &serde_json::json!({"role":"system","content":"sys only"}),
+            )
             .unwrap();
         assert_eq!(
-            store.latest_session_id(Some(Path::new("/tmp")), None).as_deref(),
+            store
+                .latest_session_id(Some(Path::new("/tmp")), None)
+                .as_deref(),
             Some(sid.as_str()),
             "latest_session_id must skip system-only empty sessions"
         );
@@ -653,17 +996,27 @@ mod tests {
             "latest_session_id must honor exclude_id"
         );
         let listed = store.list_sessions(10).unwrap();
-        assert_eq!(listed.len(), 1, "list_sessions must filter out empty system-only sessions");
+        assert_eq!(
+            listed.len(),
+            1,
+            "list_sessions must filter out empty system-only sessions"
+        );
         assert_eq!(listed[0].id, sid);
 
         // Verify >120-message resume never leaves an orphaned leading `tool` message at index 1!
         let big_sid = store.create_session("qwen4", Path::new("/tmp")).unwrap();
         store
-            .append_message(&big_sid, &serde_json::json!({"role":"system","content":"sys"}))
+            .append_message(
+                &big_sid,
+                &serde_json::json!({"role":"system","content":"sys"}),
+            )
             .unwrap();
         for i in 0..70 {
             store
-                .append_message(&big_sid, &serde_json::json!({"role":"user","content": format!("q{i}")}))
+                .append_message(
+                    &big_sid,
+                    &serde_json::json!({"role":"user","content": format!("q{i}")}),
+                )
                 .unwrap();
             store
                 .append_message(&big_sid, &serde_json::json!({"role":"tool","tool_call_id": format!("c{i}"),"name":"read_file","content":"ok"}))
@@ -671,13 +1024,18 @@ mod tests {
         }
         let loaded_big = store.load_messages(&big_sid).unwrap();
         assert_eq!(loaded_big[0]["role"], "system");
-        assert_ne!(loaded_big[1]["role"], "tool", "resumed history must not start with orphaned tool msg");
+        assert_ne!(
+            loaded_big[1]["role"], "tool",
+            "resumed history must not start with orphaned tool msg"
+        );
 
         // Verify customizable auto_enforce_budget_pct threshold (e.g. 60% triggers where 90% does not)
         let mut mid_msgs = vec![serde_json::json!({"role":"system","content":"sys"})];
         for i in 0..8 {
             mid_msgs.push(serde_json::json!({"role":"user","content": format!("u{i}")}));
-            mid_msgs.push(serde_json::json!({"role":"tool","name":"read_file","content":"a".repeat(450)}));
+            mid_msgs.push(
+                serde_json::json!({"role":"tool","name":"read_file","content":"a".repeat(450)}),
+            );
         }
         let mut mid_90 = mid_msgs.clone();
         assert!(
@@ -717,7 +1075,10 @@ mod tests {
         let dropped = compact_messages(&mut tool_burst, 4);
         assert!(dropped > 0, "expected older turns to be compacted");
         assert_eq!(
-            tool_burst.last().and_then(|m| m.get("role")).and_then(|v| v.as_str()),
+            tool_burst
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str()),
             Some("tool"),
             "compacted tool burst MUST end on `tool`, never `assistant`: {tool_burst:?}"
         );
@@ -725,7 +1086,10 @@ mod tests {
             .iter()
             .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("tool"))
             .count();
-        assert_eq!(kept_tool_count, 5, "all 5 active tool responses must stay intact");
+        assert_eq!(
+            kept_tool_count, 5,
+            "all 5 active tool responses must stay intact"
+        );
 
         let _ = std::fs::remove_file(&p);
     }

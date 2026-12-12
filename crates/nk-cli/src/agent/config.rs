@@ -156,7 +156,8 @@ impl ProviderConfig {
             format!("Google Cloud (Gemini API · {name})")
         } else if hay.contains("amazonaws.com") || hay.contains("bedrock") || hay.contains("aws") {
             format!("AWS Gateway ({name})")
-        } else if hay.contains("openai.azure.com") || hay.contains("azure") || hay.contains("apim") {
+        } else if hay.contains("openai.azure.com") || hay.contains("azure") || hay.contains("apim")
+        {
             format!("Azure OpenAI ({name})")
         } else if hay.contains("anthropic.com") {
             format!("Anthropic ({name})")
@@ -218,11 +219,22 @@ impl ProviderConfig {
     pub fn auth_summary(&self) -> String {
         let mut parts = Vec::new();
         if let Some(ref cmd) = self.auth_cmd {
-            parts.push(format!("cmd:`{}`", cmd.chars().take(24).collect::<String>()));
+            let bin = cmd
+                .split_whitespace()
+                .next()
+                .unwrap_or("cmd")
+                .rsplit('/')
+                .next()
+                .unwrap_or("cmd");
+            let safe_bin: String = bin.chars().take(20).collect();
+            parts.push(format!("cmd:`{safe_bin}`"));
         }
         if let Some(ref env_k) = self.api_key_env {
             let present = std::env::var(env_k).ok().is_some_and(|v| !v.is_empty());
-            parts.push(format!("env:${env_k}({})", if present { "set" } else { "unset" }));
+            parts.push(format!(
+                "env:${env_k}({})",
+                if present { "set" } else { "unset" }
+            ));
         }
         if self.api_key.as_deref().is_some_and(|s| !s.is_empty()) {
             parts.push("static-key".to_string());
@@ -239,6 +251,36 @@ impl ProviderConfig {
             parts.join(", ")
         }
     }
+}
+
+/// Mask sensitive URL query parameters (`key=`, `api_key=`, `token=`, `secret=`, etc.) before printing.
+pub fn redact_url_secrets(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let masked: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _v)) = pair.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "key"
+                        | "api_key"
+                        | "apikey"
+                        | "token"
+                        | "access_token"
+                        | "secret"
+                        | "password"
+                        | "sig"
+                ) {
+                    return format!("{k}=***");
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    format!("{base}?{}", masked.join("&"))
 }
 
 fn append_query_params(mut url: String, params: &BTreeMap<String, String>) -> String {
@@ -377,7 +419,8 @@ impl AgentConfig {
         cli_url: &str,
         url_override: bool,
     ) -> Result<(String, ProviderConfig), String> {
-        let (name, mut pcfg) = if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let (name, mut pcfg) = if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
+        {
             if let Some(p) = self.providers.get(req) {
                 (req.to_string(), p.clone())
             } else if req.eq_ignore_ascii_case("local") || req.eq_ignore_ascii_case("nulkast") {
@@ -583,11 +626,13 @@ mod tests {
         assert_eq!(format_ctx_short(512), "512");
 
         // Legacy Python config.json stored `ctx` as an integer (e.g. 65536)
-        let legacy: AgentConfig = serde_json::from_str(
-            r#"{"ctx": 65536, "default_model": "qwen4-35b-a3b:q4_k_m"}"#,
-        )
-        .unwrap();
-        assert_eq!(legacy.default_model.as_deref(), Some("qwen4-35b-a3b:q4_k_m"));
+        let legacy: AgentConfig =
+            serde_json::from_str(r#"{"ctx": 65536, "default_model": "qwen4-35b-a3b:q4_k_m"}"#)
+                .unwrap();
+        assert_eq!(
+            legacy.default_model.as_deref(),
+            Some("qwen4-35b-a3b:q4_k_m")
+        );
         assert_eq!(legacy.ctx.as_deref(), Some("65536"));
         assert!(legacy.providers.is_empty());
     }
@@ -627,17 +672,27 @@ mod tests {
         let mut cfg = AgentConfig::default();
         cfg.providers.insert("corp".into(), corp);
         cfg.default_provider = Some("corp".into());
-        let (pname, pcfg) = cfg.resolve_provider(None, "http://127.0.0.1:8205", false).unwrap();
+        let (pname, pcfg) = cfg
+            .resolve_provider(None, "http://127.0.0.1:8205", false)
+            .unwrap();
         assert_eq!(pname, "corp");
         assert!(!pcfg.is_local_nulkast());
 
         // Explicit --url overrides default_provider to preserve scripts & mock tests
-        let (pname2, pcfg2) = cfg.resolve_provider(None, "http://127.0.0.1:9999", true).unwrap();
+        let (pname2, pcfg2) = cfg
+            .resolve_provider(None, "http://127.0.0.1:9999", true)
+            .unwrap();
         assert_eq!(pname2, "local");
         assert!(pcfg2.is_local_nulkast());
 
-        assert_eq!(cfg.split_provider_model("corp/gpt-4.1"), Some(("corp", "gpt-4.1")));
-        assert_eq!(cfg.split_provider_model("hf:unsloth/Qwen4-35B-A3B-GGUF:file.gguf"), None);
+        assert_eq!(
+            cfg.split_provider_model("corp/gpt-4.1"),
+            Some(("corp", "gpt-4.1"))
+        );
+        assert_eq!(
+            cfg.split_provider_model("hf:unsloth/Qwen4-35B-A3B-GGUF:file.gguf"),
+            None
+        );
 
         assert_eq!(parse_temperature("0").unwrap(), Some(0.0));
         assert_eq!(parse_temperature("0.6").unwrap(), Some(0.6));
@@ -669,7 +724,10 @@ mod tests {
             base_url: "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/endpoints/openapi".into(),
             ..ProviderConfig::local_nulkast("https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/endpoints/openapi")
         };
-        assert_eq!(gcp_vertex.category_label("gcp"), "Google Cloud (Vertex AI · gcp)");
+        assert_eq!(
+            gcp_vertex.category_label("gcp"),
+            "Google Cloud (Vertex AI · gcp)"
+        );
         assert_eq!(
             gcp_vertex.endpoint_url("/v1/chat/completions", None),
             "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/endpoints/openapi/chat/completions"
@@ -678,9 +736,14 @@ mod tests {
         let gemini_api = ProviderConfig {
             kind: "openai-compat".into(),
             base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
-            ..ProviderConfig::local_nulkast("https://generativelanguage.googleapis.com/v1beta/openai")
+            ..ProviderConfig::local_nulkast(
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+            )
         };
-        assert_eq!(gemini_api.category_label("gemini"), "Google Cloud (Gemini API · gemini)");
+        assert_eq!(
+            gemini_api.category_label("gemini"),
+            "Google Cloud (Gemini API · gemini)"
+        );
         assert_eq!(
             gemini_api.endpoint_url("/v1/chat/completions", None),
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
@@ -708,7 +771,10 @@ mod tests {
         assert_eq!(base.auto_compact_pct, Some(75));
         assert!(base.check_provider_allowed("corp").is_ok());
         assert!(base.check_provider_allowed("gemini").is_err());
-        assert!(base.resolve_provider(Some("gemini"), "http://127.0.0.1:8205", false).is_err());
+        assert!(
+            base.resolve_provider(Some("gemini"), "http://127.0.0.1:8205", false)
+                .is_err()
+        );
         assert_eq!(format_ctx_short(1_048_576), "1M");
         assert_eq!(parse_ctx_value("1m").unwrap(), Some(1_048_576));
     }

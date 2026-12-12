@@ -1,11 +1,12 @@
-//! Sandboxed workspace tools (`list_dir`, `read_file`, `grep_search`, `edit_file`, `write_file`, `run_command`).
+//! Sandboxed workspace tools (`list_dir`, `read_file`, `grep_search`, `repo_map`,
+//! `search_history`, `read_turn`, `edit_file`, `write_file`, `run_command`) + pre-approval diff preview.
 
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -51,8 +52,8 @@ impl ActiveCommandHandle {
     }
 }
 
-/// OpenAI `tools` JSON schema array advertised to the model in `agent` mode.
-pub fn builtin_tool_schemas() -> Vec<serde_json::Value> {
+/// Read-only exploration & recall tool schemas available in BOTH `agent` and `plan` modes.
+pub fn readonly_tool_schemas() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({
             "type": "function",
@@ -85,12 +86,14 @@ pub fn builtin_tool_schemas() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "grep_search",
-                "description": "Search workspace text files for a substring pattern (case-insensitive option).",
+                "description": "Search workspace text files for a substring pattern (with optional case_insensitive and file filter).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string" },
-                        "path": { "type": "string" }
+                        "path": { "type": "string" },
+                        "case_insensitive": { "type": "boolean" },
+                        "include": { "type": "string", "description": "Optional filename suffix or glob, e.g. '*.rs'" }
                     },
                     "required": ["query"]
                 }
@@ -99,14 +102,63 @@ pub fn builtin_tool_schemas() -> Vec<serde_json::Value> {
         serde_json::json!({
             "type": "function",
             "function": {
+                "name": "repo_map",
+                "description": "Get a structural overview of source files and top-level symbols (structs, traits, functions, classes) in the workspace or subdirectory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional relative directory (default '.')" }
+                    }
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "search_history",
+                "description": "Search full verbatim session history in SQLite (including shaken or compacted tool outputs).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read_turn",
+                "description": "Read a specific verbatim turn from SQLite session history by numeric turn_id.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "turn_id": { "type": "integer" }
+                    },
+                    "required": ["turn_id"]
+                }
+            }
+        }),
+    ]
+}
+
+/// Full OpenAI `tools` JSON schema array advertised to the model in `agent` mode.
+pub fn builtin_tool_schemas() -> Vec<serde_json::Value> {
+    let mut tools = readonly_tool_schemas();
+    tools.extend([
+        serde_json::json!({
+            "type": "function",
+            "function": {
                 "name": "edit_file",
-                "description": "Replace an exact target snippet in a workspace file.",
+                "description": "Replace an exact target snippet in a workspace file (must match uniquely unless replace_all is true).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
                         "target": { "type": "string" },
-                        "replacement": { "type": "string" }
+                        "replacement": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
                     },
                     "required": ["path", "target", "replacement"]
                 }
@@ -139,7 +191,8 @@ pub fn builtin_tool_schemas() -> Vec<serde_json::Value> {
                 }
             }
         }),
-    ]
+    ]);
+    tools
 }
 
 /// Resolve `rel` safely inside `root`, blocking `..` escapes outside the workspace.
@@ -186,6 +239,63 @@ pub fn resolve_sandboxed(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Err(format!("sandbox blocked path outside workspace: {rel}"));
     }
     Ok(resolved)
+}
+
+/// Build a compact unified diff preview (up to 24 lines) before executing `edit_file` or `write_file`.
+pub fn preview_tool_diff(root: &Path, name: &str, args: &serde_json::Value) -> Option<String> {
+    match name {
+        "edit_file" => {
+            let rel = args.get("path")?.as_str()?;
+            let target = args.get("target")?.as_str()?;
+            let repl = args.get("replacement")?.as_str()?;
+            if target.is_empty() {
+                return None;
+            }
+            let mut out = format!("--- a/{rel}\n+++ b/{rel}\n");
+            for (lines_shown, ln) in target.lines().enumerate() {
+                if lines_shown >= 12 {
+                    out.push_str("- ... (truncated)\n");
+                    break;
+                }
+                out.push_str(&format!("-{ln}\n"));
+            }
+            for (added_shown, ln) in repl.lines().enumerate() {
+                if added_shown >= 12 {
+                    out.push_str("+ ... (truncated)\n");
+                    break;
+                }
+                out.push_str(&format!("+{ln}\n"));
+            }
+            Some(out)
+        }
+        "write_file" => {
+            let rel = args.get("path")?.as_str()?;
+            let content = args.get("content")?.as_str()?;
+            let exists = resolve_sandboxed(root, rel)
+                .ok()
+                .is_some_and(|p| p.is_file());
+            let mut out = if exists {
+                format!("--- a/{rel} (overwrite)\n+++ b/{rel}\n")
+            } else {
+                format!(
+                    "--- /dev/null\n+++ b/{rel} (new file, {} bytes)\n",
+                    content.len()
+                )
+            };
+            for (idx, ln) in content.lines().enumerate() {
+                if idx >= 14 {
+                    out.push_str(&format!(
+                        "+ ... (+{} more lines)\n",
+                        content.lines().count().saturating_sub(14)
+                    ));
+                    break;
+                }
+                out.push_str(&format!("+{ln}\n"));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Execute a built-in workspace tool and return `(compact_summary, full_output)`.
@@ -266,10 +376,35 @@ pub fn execute_tool(
                 .get("query")
                 .and_then(|v| v.as_str())
                 .ok_or("missing `query`")?;
+            if query.is_empty() {
+                return Err("`query` cannot be empty".into());
+            }
             let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let case_insensitive = args
+                .get("case_insensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let include_filter = args
+                .get("include")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().trim_start_matches('*').to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
             let target = resolve_sandboxed(root, rel)?;
             let mut hits = Vec::new();
-            grep_walk(&target, root, query, &mut hits, 80);
+            let needle = if case_insensitive {
+                query.to_ascii_lowercase()
+            } else {
+                query.to_string()
+            };
+            grep_walk(
+                &target,
+                root,
+                &needle,
+                case_insensitive,
+                include_filter.as_deref(),
+                &mut hits,
+                80,
+            );
             let summary = format!("'{query}' ({} match(es))", hits.len());
             let mut joined = hits.join("\n");
             if joined.chars().count() > MAX_GREP_CHARS {
@@ -278,22 +413,88 @@ pub fn execute_tool(
             }
             Ok((summary, joined))
         }
+        "repo_map" => {
+            let rel = args.get("path").and_then(|v| v.as_str());
+            let map = super::workspace::build_repo_map(root, rel, 6000)?;
+            let line_cnt = map.lines().count();
+            let label = rel.unwrap_or(".");
+            Ok((format!("{label} ({line_cnt} lines)"), map))
+        }
         "edit_file" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).ok_or("missing `path`")?;
-            let target = args.get("target").and_then(|v| v.as_str()).ok_or("missing `target`")?;
-            let repl = args.get("replacement").and_then(|v| v.as_str()).ok_or("missing `replacement`")?;
+            let rel = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `path`")?;
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `target`")?;
+            let repl = args
+                .get("replacement")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `replacement`")?;
+            let replace_all = args
+                .get("replace_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if target.is_empty() {
+                return Err("`target` snippet cannot be empty".into());
+            }
             let path = resolve_sandboxed(root, rel)?;
             let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            if !raw.contains(target) {
+
+            // Support CRLF files transparently when the model sends LF `\n` snippets
+            let (eff_target, eff_repl) = if raw.contains(target) {
+                (target.to_string(), repl.to_string())
+            } else if raw.contains("\r\n") && !target.contains("\r\n") {
+                let crlf_t = target.replace('\n', "\r\n");
+                if raw.contains(&crlf_t) {
+                    let crlf_r = repl.replace("\r\n", "\n").replace('\n', "\r\n");
+                    (crlf_t, crlf_r)
+                } else {
+                    return Err(format!("target snippet not found in {rel}"));
+                }
+            } else {
                 return Err(format!("target snippet not found in {rel}"));
+            };
+
+            let matches = raw.matches(&eff_target).count();
+            if matches > 1 && !replace_all {
+                return Err(format!(
+                    "target snippet matched {matches} locations in {rel}; include 2-3 surrounding lines for a unique match or pass `replace_all: true`"
+                ));
             }
-            let updated = raw.replacen(target, repl, 1);
-            fs::write(&path, updated).map_err(|e| e.to_string())?;
-            Ok((format!("edited {rel}"), format!("Successfully edited {rel}")))
+            let updated = if replace_all {
+                raw.replace(&eff_target, &eff_repl)
+            } else {
+                raw.replacen(&eff_target, &eff_repl, 1)
+            };
+            fs::write(&path, &updated).map_err(|e| e.to_string())?;
+            let old_lines = eff_target.lines().count().max(1);
+            let new_lines = eff_repl.lines().count();
+            let rep_cnt = if replace_all { matches } else { 1 };
+            Ok((
+                format!(
+                    "edited {rel} (+{}/-{})",
+                    new_lines * rep_cnt,
+                    old_lines * rep_cnt
+                ),
+                format!(
+                    "Successfully edited {rel} ({rep_cnt} replacement(s), +{} / -{} lines)",
+                    new_lines * rep_cnt,
+                    old_lines * rep_cnt
+                ),
+            ))
         }
         "write_file" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).ok_or("missing `path`")?;
-            let content = args.get("content").and_then(|v| v.as_str()).ok_or("missing `content`")?;
+            let rel = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `path`")?;
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `content`")?;
             let path = resolve_sandboxed(root, rel)?;
             if let Some(p) = path.parent() {
                 fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -305,7 +506,10 @@ pub fn execute_tool(
             ))
         }
         "run_command" => {
-            let cmd = args.get("command").and_then(|v| v.as_str()).ok_or("missing `command`")?;
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `command`")?;
             let mut command = Command::new("bash");
             command
                 .args(["-lc", cmd])
@@ -397,18 +601,37 @@ pub fn execute_tool(
                 combined = combined.chars().take(8000).collect();
                 combined.push_str("\n...[truncated]");
             }
-            Ok((format!("exit {code}"), format!("exit_code={code}\n{combined}")))
+            Ok((
+                format!("exit {code}"),
+                format!("exit_code={code}\n{combined}"),
+            ))
         }
         other => Err(format!("unknown tool: {other}")),
     }
 }
 
-fn grep_walk(dir: &Path, root: &Path, query: &str, hits: &mut Vec<String>, max_hits: usize) {
+fn grep_walk(
+    dir: &Path,
+    root: &Path,
+    needle: &str,
+    case_insensitive: bool,
+    include_suffix: Option<&str>,
+    hits: &mut Vec<String>,
+    max_hits: usize,
+) {
     if hits.len() >= max_hits {
         return;
     }
     if dir.is_file() {
-        grep_file(dir, root, query, hits, max_hits);
+        grep_file(
+            dir,
+            root,
+            needle,
+            case_insensitive,
+            include_suffix,
+            hits,
+            max_hits,
+        );
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -419,19 +642,56 @@ fn grep_walk(dir: &Path, root: &Path, query: &str, hits: &mut Vec<String>, max_h
             break;
         }
         let name = e.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), ".git" | "target" | "node_modules" | "__pycache__") {
+        if matches!(
+            name.as_str(),
+            ".git" | "target" | "node_modules" | "__pycache__" | ".venv"
+        ) {
             continue;
         }
         let p = e.path();
         if p.is_dir() {
-            grep_walk(&p, root, query, hits, max_hits);
+            grep_walk(
+                &p,
+                root,
+                needle,
+                case_insensitive,
+                include_suffix,
+                hits,
+                max_hits,
+            );
         } else if p.is_file() {
-            grep_file(&p, root, query, hits, max_hits);
+            grep_file(
+                &p,
+                root,
+                needle,
+                case_insensitive,
+                include_suffix,
+                hits,
+                max_hits,
+            );
         }
     }
 }
 
-fn grep_file(path: &Path, root: &Path, query: &str, hits: &mut Vec<String>, max_hits: usize) {
+fn grep_file(
+    path: &Path,
+    root: &Path,
+    needle: &str,
+    case_insensitive: bool,
+    include_suffix: Option<&str>,
+    hits: &mut Vec<String>,
+    max_hits: usize,
+) {
+    if let Some(suf) = include_suffix {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !fname.ends_with(suf) {
+            return;
+        }
+    }
     let Ok(meta) = fs::metadata(path) else {
         return;
     };
@@ -443,7 +703,12 @@ fn grep_file(path: &Path, root: &Path, query: &str, hits: &mut Vec<String>, max_
     };
     let rel = path.strip_prefix(root).unwrap_or(path).display();
     for (idx, line) in txt.lines().enumerate() {
-        if line.contains(query) {
+        let matched = if case_insensitive {
+            line.to_ascii_lowercase().contains(needle)
+        } else {
+            line.contains(needle)
+        };
+        if matched {
             let trimmed = line.trim();
             let clipped: String = if trimmed.chars().count() > 240 {
                 let h: String = trimmed.chars().take(240).collect();
@@ -471,19 +736,110 @@ mod tests {
 
         assert!(resolve_sandboxed(&dir, "../../etc/passwd").is_err());
 
-        execute_tool(&dir, "write_file", &serde_json::json!({"path": "demo.txt", "content": "alpha\nbeta\n"}), None).unwrap();
-        execute_tool(&dir, "edit_file", &serde_json::json!({"path": "demo.txt", "target": "beta", "replacement": "gamma"}), None).unwrap();
-        let (_, grep_out) = execute_tool(&dir, "grep_search", &serde_json::json!({"query": "gamma"}), None).unwrap();
+        execute_tool(
+            &dir,
+            "write_file",
+            &serde_json::json!({"path": "demo.txt", "content": "alpha\nbeta\n"}),
+            None,
+        )
+        .unwrap();
+        execute_tool(
+            &dir,
+            "edit_file",
+            &serde_json::json!({"path": "demo.txt", "target": "beta", "replacement": "gamma"}),
+            None,
+        )
+        .unwrap();
+        let (_, grep_out) = execute_tool(
+            &dir,
+            "grep_search",
+            &serde_json::json!({"query": "GAMMA", "case_insensitive": true}),
+            None,
+        )
+        .unwrap();
         assert!(grep_out.contains("demo.txt:2: gamma"));
+
+        // Verify edit_file rejects empty target and ambiguous duplicate targets unless replace_all=true
+        assert!(
+            execute_tool(
+                &dir,
+                "edit_file",
+                &serde_json::json!({"path": "demo.txt", "target": "", "replacement": "x"}),
+                None
+            )
+            .is_err()
+        );
+        execute_tool(
+            &dir,
+            "write_file",
+            &serde_json::json!({"path": "dup.txt", "content": "foo\nfoo\n"}),
+            None,
+        )
+        .unwrap();
+        assert!(
+            execute_tool(
+                &dir,
+                "edit_file",
+                &serde_json::json!({"path": "dup.txt", "target": "foo", "replacement": "bar"}),
+                None
+            )
+            .is_err()
+        );
+        execute_tool(&dir, "edit_file", &serde_json::json!({"path": "dup.txt", "target": "foo", "replacement": "bar", "replace_all": true}), None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("dup.txt")).unwrap(),
+            "bar\nbar\n"
+        );
+
+        // Verify CRLF tolerance in edit_file
+        execute_tool(
+            &dir,
+            "write_file",
+            &serde_json::json!({"path": "win.txt", "content": "one\r\ntwo\r\n"}),
+            None,
+        )
+        .unwrap();
+        execute_tool(&dir, "edit_file", &serde_json::json!({"path": "win.txt", "target": "one\ntwo", "replacement": "one\nthree"}), None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("win.txt")).unwrap(),
+            "one\r\nthree\r\n"
+        );
 
         // Verify read_file enforces 6000-char cap + minified line truncation cleanly
         let huge_line = "a".repeat(20_000);
-        let huge_file = (0..100).map(|i| format!("line{i}: {}", "x".repeat(120))).collect::<Vec<_>>().join("\n");
-        execute_tool(&dir, "write_file", &serde_json::json!({"path": "min.js", "content": huge_line}), None).unwrap();
-        execute_tool(&dir, "write_file", &serde_json::json!({"path": "big.txt", "content": huge_file}), None).unwrap();
-        let (_, min_out) = execute_tool(&dir, "read_file", &serde_json::json!({"path": "min.js"}), None).unwrap();
+        let huge_file = (0..100)
+            .map(|i| format!("line{i}: {}", "x".repeat(120)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        execute_tool(
+            &dir,
+            "write_file",
+            &serde_json::json!({"path": "min.js", "content": huge_line}),
+            None,
+        )
+        .unwrap();
+        execute_tool(
+            &dir,
+            "write_file",
+            &serde_json::json!({"path": "big.txt", "content": huge_file}),
+            None,
+        )
+        .unwrap();
+        let (_, min_out) = execute_tool(
+            &dir,
+            "read_file",
+            &serde_json::json!({"path": "min.js"}),
+            None,
+        )
+        .unwrap();
         assert!(min_out.len() < 800 && min_out.contains("line truncated"));
-        let (_, big_out) = execute_tool(&dir, "read_file", &serde_json::json!({"path": "big.txt"}), None).unwrap();
+        let (_, big_out) = execute_tool(
+            &dir,
+            "read_file",
+            &serde_json::json!({"path": "big.txt"}),
+            None,
+        )
+        .unwrap();
         assert!(big_out.len() < 6400 && big_out.contains("start_line="));
 
         // Verify instant process-group abort on a sleeping shell command
@@ -492,12 +848,21 @@ mod tests {
         let d_bg = dir.clone();
         let t0 = Instant::now();
         let th = std::thread::spawn(move || {
-            let _ = execute_tool(&d_bg, "run_command", &serde_json::json!({"command": "sleep 30"}), Some(&h_bg));
+            let _ = execute_tool(
+                &d_bg,
+                "run_command",
+                &serde_json::json!({"command": "sleep 30"}),
+                Some(&h_bg),
+            );
         });
         std::thread::sleep(Duration::from_millis(120));
         handle.abort();
         th.join().unwrap();
-        assert!(t0.elapsed() < Duration::from_secs(2), "abort took too long: {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "abort took too long: {:?}",
+            t0.elapsed()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -195,51 +195,53 @@ nk opencode-config          # Print ready-to-paste OpenCode provider JSON
 
 Run `nk` in any project directory to start an interactive coding/chat session:
 
-### Slash Commands
+### Slash Commands & Developer Shorthands
 
-| Command | Description |
+| Command / Shorthand | Description |
 |---|---|
-| `/mode code \| ask` | Switch between tool-using coding/doc agent (`code`) and pure chat (`ask`) |
+| `@path/to/file[:10-50]` | Inline-attach a workspace file, line range, or directory listing right in your prompt (`<Tab>` autocompletes paths) |
+| `!<cmd>` / `!!<cmd>` | `!<cmd>` runs a local shell command and attaches its output to your next prompt; `!!<cmd>` runs locally with zero LLM token cost |
+| `/mode [agent \| plan \| ask]` | Switch between full coding agent (`agent`), read-only research & planning (`plan`), and chat (`ask`) — or cycle live with **`Shift-Tab`** |
+| `/plan [task]` | Enter read-only `plan` mode (or immediately research & plan `<task>` without modifying files) |
+| `/context` | Visual context window progress bar & token breakdown (System/Rules, Tool Schemas, User, Assistant, Tool Outputs, Auto-Compact %) |
+| `/map [path]` | Generate and print an Aider-style compact structural repository symbol map (Rust, Python, TS/JS, Go, C/C++/CUDA) |
+| `/rules [reload]`, `/init [force]` | Auto-loads workspace `AGENTS.md` / `CLAUDE.md` / `.nk/instructions.md`; `/init` scaffolds a tailored `AGENTS.md` |
+| `/diff`, `/undo`, `/redo`, `/rewind [N]` | Colored diff, surgical per-turn undo (protects pre-existing uncommitted user work!), redo, or rewind last `N` chat+file turns |
+| `/export [path.html \| .md \| .json]` | Export session transcript to standalone zero-CDN dark-theme HTML, Markdown, or JSON (alias: `/share`) |
 | `/model <name \| # \| prov/m>` | Switch active model (or `provider/model`) and save it as the persistent default in `~/.nk/config.json` |
-| `/provider [name \| discover]` | List configured gateways, live-switch provider (`local`, `corp`, ...), or auto-discover `/v1/models` into config |
-| `/list`, `/pull <spec>`, `/rm <#|name>` | List, pull (Ollama/HF, incl. multi-shard GGUFs), or delete installed models (immediately unloads VRAM) |
-| `/skills`, `/skill <name \| new>` | List, inspect, or scaffold lazy-loaded `SKILL.md` skills (`.nk/skills/` or `--global` `~/.nk/skills/`) |
-| `/agents`, `/agent <role> <task>` | List, scaffold (`/agent new`), or run isolated subagents (`research`, `worker`, or custom `.nk/agents/*.md`) |
-| `/info` | Inspect the active model's GGUF metadata, architecture, and tensors |
-| `/map` | Generate and print an Aider-style compact structural repository symbol map |
-| `/shake` | Tier 1 salience-aware observation masking (zero LLM cost, leaves `turn_id` pointers) |
-| `/compact [--llm]` | Tier 2 prefix-pinned 7-section handoff compaction (fast default or `--llm`; preserves full FTS5 history in SQLite) |
-| `/ctx [auto\|16k\|32k\|N]` | Inspect live context budget or change the server's runtime context limit without restarting Docker (saved in `~/.nk/config.json`) |
-| `/diff` | Show colored unified git diff of changes made during the current turn |
-| `/undo` | Revert the most recent turn's git changes (or last file edit) |
-| `/parallel <t1 ; t2 ; ...>` | Run multiple isolated subagents in parallel and print their summaries |
-| `/mcp [reload]` | List or reload stdio JSON-RPC 2.0 MCP servers configured in `~/.nk/mcp.json` |
-| `/image <path>` | Attach an image (`PNG`/`JPEG`/`BMP`/`PPM`) to your next multimodal prompt |
-| `/history <query>`, `/turn <id>` | Search or read exact verbatim turns from lossless SQLite FTS5 session history |
+| `/provider [name \| discover]` | List configured gateways, live-switch provider (`local`, `corp`, `gemini`, `gcp`, ...), or auto-discover `/v1/models` |
+| `/list`, `/pull <spec>`, `/rm <#|name>` | List categorized models across all providers, pull Ollama/HF GGUFs, or delete local models |
+| `/shake`, `/compact` | Tier-1 error-preserving observation masking (`/shake`) & Tier-2 structured handoff compaction (`/compact`) |
+| `/ctx [auto\|16k\|128k\|1M]` | Inspect or set runtime context window (`:8205` or gateway override, saved in `~/.nk/config.json`) |
+| `/parallel <t1 ; t2 ; ...>` | Run multiple isolated subagent workers in parallel and print their results |
+| `/mcp [reload]` | List or reload stdio JSON-RPC 2.0 MCP servers from `~/.nk/mcp.json` and workspace `.nk/mcp.json` |
+| `/image <path>` | Attach an image (`PNG`/`JPEG`/`BMP`) to your next multimodal prompt |
+| `/history <query>`, `/turn <id>` | Punctuation-safe SQLite FTS5 + substring recall over verbatim turns (also exposed to the agent as `search_history` / `read_turn`) |
 | `/btw <question>` | Ask an isolated side-question without polluting main conversation history |
-| `/sessions`, `/continue`, `/resume [#\|id]` | List, continue last, or pick a persisted SQLite WAL session (`~/.nk_sessions.db`) |
-| `/new`, `/export [path]` | Start a fresh session (retains recent workspace brief + cross-session FTS5 recall) or export Markdown |
+| `/sessions`, `/continue`, `/resume [id]` | List, continue last, or resume a persisted SQLite WAL session (`~/.nk/sessions.db`; alias `/switch`) |
+| `/clear`, `/new` | Reset current conversation context and staged attachments |
 | `/temp [0.0..2.0 \| default]` | Show, set, or reset sampling temperature (`0.0`=greedy, `0.2`=coding, `0.6`=thinking; default `0.4`, saved per provider) |
 | `/tokens [N \| auto]` | Show, cap, or reset max generation tokens per turn (CLI flag: `--max-tokens <N>`) |
-| `/config` | Print merged global `~/.nk/config.json` + repo `.nk/config.json` settings (API keys redacted) and live session overrides |
-| `/max-steps [N \| unlimited]` | Set max agent tool steps per turn (default `100`) |
-| `/system <prompt \| clear>` | Set a custom system prompt or reset to default (`clear`/`off`/`none`) |
-| `/yes`, `/yolo` | Toggle auto-approve for all shell & web tool calls mid-session (CLI flag: `nk -y`) |
-| `/verbose [on\|off]` | Toggle verbose reasoning/diffs/tool output vs. compact 1-line tool activity + final summary (saved in `~/.nk/config.json`; CLI: `nk -v` / `--compact`) |
-| `/doctor [model\|#]` | Full diagnostics, under-load GPU power/clock telemetry, benchmark, and bottleneck report |
-| `/diag`, `/recommend`, `/bench [N]` | Live server diagnostics, hardware-sized model recommendations, or speed benchmark |
+| `/config` (`/settings`) | Print merged global `~/.nk/config.json` + repo `.nk/config.json` settings (API keys & URL query tokens redacted) |
+| `/max-steps [N \| unlimited]` | Set max agent tool steps per turn (default `100`; alias `/steps`) |
+| `/system [prompt \| clear]` | Inspect, override, or reset the session system prompt |
+| `/yes`, `/yolo` | Toggle auto-approve for mutating tool calls mid-session (or press `a` at any `[y/N/a]` diff-preview prompt) |
+| `/verbose [on\|off]` | Toggle verbose `<think>` reasoning & tool output blocks vs. compact 1-line tool activity (`Ctrl-O`) |
+| `/doctor`, `/diag`, `/recommend`, `/bench` | Full health check, server diagnostics, hardware-sized model advisor, or speed benchmark |
 | `/opencode` | Print ready-to-paste `opencode.json` config for OpenCode |
-| `/serve` (`/web`), `/stop` | Start or stop the `:8205` server & Web UI from inside the REPL |
 | `/help` (`/?`), `/exit` (`/quit`, `/q`) | Show help or exit the REPL |
 
-### Keyboard Controls & Multi-Line Input
+### Keyboard Controls, Autocomplete & Unix Piping
 
-- **Type-ahead queue (`Enter` while busy):** Type your next prompt while the model or tools are running and press `Enter` to queue it in the pinned dock (`queued (N)`).
-- **Recall queued prompt to edit (`↑` / `Alt-↑`):** Press **Up Arrow** (when the input row is empty) while busy to pop your last queued message back into the editable input box.
-- **Live mid-turn steering (`Alt-M`):** Press **`Alt-M`** while streaming or running a tool call to inject your typed (or queued) guidance directly into the active turn right after the current tool finishes — without aborting or restarting what the agent is doing.
-- **Toggle verbose reasoning/diffs & expand active tool (`Ctrl-O`):** Press **`Ctrl-O`** at any time to switch between compact mode and verbose mode; pressing it while a tool is running immediately prints the full command/arguments of the running tool.
-- **Cancel a running turn (`Esc` or `Ctrl-C`):** Press `Esc` or `Ctrl-C` while prefilling, streaming, or running a tool to stop immediately and return cleanly to the `nk` prompt.
-- **Expandable multi-line input:** Long prompts wrap cleanly upward inside the bordered bottom dock; use trailing `\` or `"""..."""` blocks for explicit multi-line input.
+- **`<Tab>` Contextual Autocomplete:** Press **`Tab`** after `/...` or `@...` to autocomplete slash commands and fuzzy workspace file paths (press `Tab` repeatedly to cycle matches shown on the top dock border).
+- **`Shift-Tab` Live Mode Cycle:** Press **`Shift-Tab`** right inside the prompt box (even mid-draft!) to cycle `agent` ⇄ `plan` ⇄ `ask` without losing typed text or invalidating KV prefix cache.
+- **External Editor Handoff (`Ctrl-G`):** Press **`Ctrl-G`** to edit complex multi-line prompts in `$VISUAL` / `$EDITOR` and load them back into the docked input box.
+- **Emacs / Readline Word Editing:** **`Ctrl-W`** / **`Alt-Backspace`** deletes previous word or path segment (including in live typeahead while busy), **`Ctrl-K`** kills to end of line, **`Alt-B`/`Alt-F`** (or `Ctrl-Left`/`Ctrl-Right`) jumps by word, and **`Ctrl-L`** redraws the screen.
+- **Type-ahead queue (`Enter` while busy) & `↑` Recall:** Type your next prompt while the model or tools are running and press `Enter` to queue (`queued (N)`); press **Up Arrow** to recall a queued prompt back into the editor.
+- **Live mid-turn steering (`Alt-M`):** Press **`Alt-M`** while streaming or running a tool call to inject guidance directly after the current step without aborting work.
+- **Toggle verbose & expand active tool (`Ctrl-O`):** Switch compact/verbose live; while a tool is running, prints its full command/arguments.
+- **Cancel (`Esc` or `Ctrl-C`):** Immediately stops streaming or kills the active shell process group (`SIGKILL`).
+- **Piped `stdin` in `-p` mode:** Pipe diffs or logs straight into single-shot prompts, e.g. `git diff | nk -p "Review this diff for bugs"`.
 
 ---
 

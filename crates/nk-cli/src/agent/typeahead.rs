@@ -49,6 +49,18 @@ impl TypeaheadQueue {
                 g.draft.clear();
                 None
             }
+            '\x17' => {
+                // Ctrl-W deletes previous word in live typeahead draft
+                let trimmed_len = g.draft.trim_end().len();
+                g.draft.truncate(trimmed_len);
+                while let Some(last) = g.draft.chars().next_back() {
+                    if last.is_whitespace() {
+                        break;
+                    }
+                    g.draft.pop();
+                }
+                None
+            }
             '\t' => {
                 if g.draft.chars().count() < MAX_DRAFT_CHARS {
                     g.draft.push(' ');
@@ -156,7 +168,15 @@ impl TypeaheadQueue {
             let preview: String = if g.draft.chars().count() <= 24 {
                 g.draft.clone()
             } else {
-                let tail: String = g.draft.chars().rev().take(23).collect::<String>().chars().rev().collect();
+                let tail: String = g
+                    .draft
+                    .chars()
+                    .rev()
+                    .take(23)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
                 format!("…{tail}")
             };
             parts.push(format!("typing:\"{preview}\""));

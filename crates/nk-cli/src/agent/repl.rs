@@ -5,16 +5,19 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::AgentArgs;
 use super::checkpoints::TurnCheckpointer;
 use super::client::NkClient;
 use super::config::{self, format_ctx_short, parse_ctx_value};
 use super::dock::DockTerminal;
 use super::mcp::McpManager;
 use super::session::{self, SessionStore};
-use super::theme::{self, BOLD, BORDER_GRAY, CYAN, GRAY, GREEN, MAGENTA, StreamColorizer, WHITE, YELLOW};
+use super::theme::{
+    self, BOLD, BORDER_GRAY, CYAN, GRAY, GREEN, MAGENTA, StreamColorizer, WHITE, YELLOW,
+};
 use super::tools::{self, ActiveCommandHandle};
 use super::typeahead::TypeaheadQueue;
-use super::AgentArgs;
+use super::workspace::{self, ProjectRules};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are NulKast, a concise, accurate local coding assistant. \
 Use the available workspace tools to inspect files before editing them. Make clean, minimal changes.";
@@ -56,8 +59,16 @@ fn base64_encode(bytes: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((n >> 18) & 63) as usize] as char);
         out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -69,7 +80,69 @@ fn update_global_config(f: impl FnOnce(&mut config::AgentConfig)) {
 }
 
 fn is_parallel_readonly_tool(name: &str, mcp: &McpManager) -> bool {
-    !mcp.has_tool(name) && matches!(name, "read_file" | "list_dir" | "grep_search")
+    !mcp.has_tool(name) && matches!(name, "read_file" | "list_dir" | "grep_search" | "repo_map")
+}
+
+/// Non-blockingly drain piped `stdin` ONLY when `stdin` is not a TTY and already has readable bytes
+/// (e.g. `git diff | nk -p "review this"` or `nk -p "explain" < file.rs`). Never blocks on idle pipes
+/// and ignores 0-byte `/dev/null` EOF so automated harnesses behave identically.
+fn read_piped_stdin_nonblocking() -> Option<String> {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        const POLLIN: i16 = 0x0001;
+        unsafe extern "C" {
+            fn isatty(fd: i32) -> i32;
+            fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+            fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        }
+        // SAFETY: `isatty(0)` checks whether stdin fd 0 is a terminal.
+        if unsafe { isatty(0) } == 1 {
+            return None;
+        }
+        let mut pfd = PollFd {
+            fd: 0,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` inspects 1 stack-allocated `PollFd` for fd 0 with a 10ms timeout.
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, 10) };
+        if rc <= 0 || (pfd.revents & POLLIN) == 0 {
+            return None;
+        }
+        const MAX_STDIN_BYTES: usize = 64 * 1024;
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while captured.len() < MAX_STDIN_BYTES {
+            pfd.revents = 0;
+            // SAFETY: 2ms poll between chunks drains active producer pipes without hanging on open idle fds.
+            let ready = unsafe { poll(&mut pfd as *mut PollFd, 1, 2) };
+            if ready <= 0 || (pfd.revents & POLLIN) == 0 {
+                break;
+            }
+            let want = (MAX_STDIN_BYTES - captured.len()).min(chunk.len());
+            // SAFETY: `read(0, ...)` writes at most `want <= chunk.len()` bytes into `chunk`.
+            let n = unsafe { read(0, chunk.as_mut_ptr().cast::<std::ffi::c_void>(), want) };
+            if n <= 0 {
+                break;
+            }
+            captured.extend_from_slice(&chunk[..n as usize]);
+        }
+        if captured.is_empty() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&captured).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
@@ -105,10 +178,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     // Zero-RTT remote startup: when targeting a remote provider and we already know the model ID
     // (or have cached `models` in config), skip the startup `GET /v1/models` round-trip!
     let (installed, mut diag) = if client.is_local_nulkast() {
-        let (models_res, diag_res) = tokio::join!(
-            client.list_models(),
-            client.get_json("/api/diagnostics")
-        );
+        let (models_res, diag_res) =
+            tokio::join!(client.list_models(), client.get_json("/api/diagnostics"));
         (models_res.unwrap_or_default(), diag_res.ok())
     } else {
         let req_is_numeric = requested_model
@@ -168,7 +239,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         .mode
         .clone()
         .or_else(|| cfg.default_mode.clone())
-        .filter(|m| m == "agent" || m == "ask")
+        .map(|m| m.to_ascii_lowercase())
+        .filter(|m| matches!(m.as_str(), "agent" | "plan" | "ask"))
         .unwrap_or_else(|| "agent".to_string());
     let mut effort = args
         .effort
@@ -196,10 +268,15 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let verbose = Arc::new(AtomicBool::new(
         args.verbose || cfg.verbose.unwrap_or(false),
     ));
-    let system_prompt = args
-        .system
+    let custom_system = args.system.clone();
+    let mut project_rules: ProjectRules = if custom_system.is_none() {
+        workspace::load_project_rules(&workspace)
+    } else {
+        ProjectRules::default()
+    };
+    let system_prompt = custom_system
         .clone()
-        .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
+        .unwrap_or_else(|| workspace::compose_system_prompt(DEFAULT_SYSTEM_PROMPT, &project_rules));
 
     let store = SessionStore::open_default().ok();
     let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
@@ -218,7 +295,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 session_id = rid.clone();
                 resume_banner = Some(Ok(rid.clone()));
             } else {
-                resume_banner = Some(Err(format!("Session `{rid}` not found — starting a new session.")));
+                resume_banner = Some(Err(format!(
+                    "Session `{rid}` not found — starting a new session."
+                )));
             }
         } else if args.continue_last {
             if let Some(last) = st.latest_session_id(Some(&workspace), None)
@@ -229,15 +308,19 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 session_id = last.clone();
                 resume_banner = Some(Ok(last));
             } else {
-                resume_banner = Some(Err("No previous session found — starting a new session.".into()));
+                resume_banner = Some(Err(
+                    "No previous session found — starting a new session.".into()
+                ));
             }
         }
     }
 
     let mut ckpt = TurnCheckpointer::new(workspace.clone());
-    let mut mcp = McpManager::load_default();
+    let mut mcp = McpManager::load_for_workspace(&workspace);
     let mut pending_images: Vec<String> = Vec::new();
+    let mut pending_shell_context: Vec<String> = Vec::new();
     let mut dock = DockTerminal::new(short_model(&model), mode.clone(), effort.clone());
+    dock.set_workspace(workspace.clone());
     let typeahead = TypeaheadQueue::new();
     let active_cmd = ActiveCommandHandle::new();
 
@@ -262,24 +345,34 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let mut last_prompt_tokens: Option<usize> = None;
 
     let build_tools = |m: &str, mcp_mgr: &McpManager| -> (Vec<serde_json::Value>, usize) {
-        if m != "agent" {
-            return (Vec::new(), 0);
-        }
-        let mut defs = tools::builtin_tool_schemas();
-        defs.extend_from_slice(mcp_mgr.tool_schemas());
+        let defs = match m {
+            "agent" => {
+                let mut d = tools::builtin_tool_schemas();
+                d.extend_from_slice(mcp_mgr.tool_schemas());
+                d
+            }
+            "plan" => tools::readonly_tool_schemas(),
+            _ => return (Vec::new(), 0),
+        };
         let chars: usize = defs.iter().map(|t| t.to_string().len()).sum();
-        (defs, (chars / 3).max(400))
+        (defs, (chars / 3).max(250))
     };
     let (mut tool_defs, mut tool_schema_tokens) = build_tools(&mode, &mcp);
 
-    // Single-shot `-p` execution
-    if let Some(prompt) = args.prompt.clone() {
+    // Single-shot `-p` execution (supports piped stdin: `git diff | nk -p "review this"`)
+    if let Some(raw_prompt) = args.prompt.clone() {
+        let prompt = if let Some(piped) = read_piped_stdin_nonblocking() {
+            format!("{raw_prompt}\n\n<stdin>\n{piped}\n</stdin>")
+        } else {
+            raw_prompt
+        };
         run_agent_turn(
             &client,
             &model,
+            &mode,
             &tool_defs,
             tool_schema_tokens,
-            auto_yes,
+            &mut auto_yes,
             &verbose,
             &workspace,
             &store,
@@ -297,6 +390,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             max_steps,
             &prompt,
             &mut pending_images,
+            &mut pending_shell_context,
             &mut known_max_ctx,
             &mut last_prompt_tokens,
         )
@@ -312,15 +406,18 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let tier0 = diag
         .as_ref()
         .and_then(|d| d.pointer("/nkstream/tier0_layers").and_then(|v| v.as_u64()));
-    let tier1 = diag
-        .as_ref()
-        .and_then(|d| d.pointer("/nkstream/tier1_streamed_layers").and_then(|v| v.as_u64()));
+    let tier1 = diag.as_ref().and_then(|d| {
+        d.pointer("/nkstream/tier1_streamed_layers")
+            .and_then(|v| v.as_u64())
+    });
     let hw_badge = if !client.is_local_nulkast() {
         format!("GATEWAY:{active_provider}")
     } else {
         match (backend_raw, tier0, tier1) {
             ("offline", _, _) => "offline".to_string(),
-            (b, Some(t0), Some(t1)) if t1 > 0 => format!("{} GPU+RAM ({t0}/{t1})", b.to_ascii_uppercase()),
+            (b, Some(t0), Some(t1)) if t1 > 0 => {
+                format!("{} GPU+RAM ({t0}/{t1})", b.to_ascii_uppercase())
+            }
             (b, Some(_), Some(0)) => format!("{} GPU", b.to_ascii_uppercase()),
             (b, _, _) => b.to_ascii_uppercase(),
         }
@@ -374,11 +471,24 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             theme::paint(GRAY, &format!("repo policy: {}", wsp.display()))
         );
     }
+    if !project_rules.files.is_empty() {
+        println!(
+            "{bar} {}",
+            theme::paint(
+                GRAY,
+                &format!(
+                    "rules: {} (~{} tok)",
+                    project_rules.files.join(", "),
+                    project_rules.est_tokens
+                )
+            )
+        );
+    }
     println!(
         "{bar} {}\n",
         theme::paint(
             GRAY,
-            "/help · Enter queues while busy · ↑ recall · Alt-M steer · ^O verbose · Esc stop · ^D exit"
+            "/help · @file · !cmd / !!cmd · Tab complete · Shift-Tab mode · Alt-M steer · ^O verbose · Esc stop"
         )
     );
     if let Some(res) = resume_banner {
@@ -394,33 +504,96 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             queued
         } else {
             let draft = typeahead.take_draft();
-            let Some(line) = dock.read_prompt(&verbose, &draft).map_err(|e| e.to_string())? else {
+            let Some(line) = dock
+                .read_prompt(&verbose, &draft)
+                .map_err(|e| e.to_string())?
+            else {
                 break;
             };
             line
         };
+        // Sync live Shift-Tab mode cycle from DockTerminal before processing prompt or command!
+        let dock_mode = dock.current_mode();
+        if dock_mode != mode {
+            mode = dock_mode;
+            let (defs, toks) = build_tools(&mode, &mcp);
+            tool_defs = defs;
+            tool_schema_tokens = toks;
+        }
         let trimmed = input.trim();
         if trimmed.is_empty() {
             continue;
         }
+
+        // `pi.dev`-style shell shorthands:
+        // - `!!<cmd>` : run locally right in the terminal (zero tokens added to LLM context!)
+        // - `!<cmd>`  : run locally, display output, AND attach output to next prompt's context!
+        if let Some(local_only_cmd) = trimmed.strip_prefix("!!") {
+            let sh_cmd = local_only_cmd.trim();
+            if sh_cmd.is_empty() {
+                println!(
+                    "{}",
+                    theme::warn_msg(
+                        "Usage: !!<shell command> (runs locally without adding to LLM context)"
+                    )
+                );
+            } else {
+                run_interactive_shell_escape(
+                    &workspace,
+                    sh_cmd,
+                    &active_cmd,
+                    &dock,
+                    &verbose,
+                    &typeahead,
+                    None,
+                );
+            }
+            continue;
+        }
+        if let Some(ctx_cmd) = trimmed.strip_prefix('!') {
+            let sh_cmd = ctx_cmd.trim();
+            if sh_cmd.is_empty() {
+                println!(
+                    "{}",
+                    theme::warn_msg(
+                        "Usage: !<shell command> (runs locally and attaches output to next prompt)"
+                    )
+                );
+            } else {
+                run_interactive_shell_escape(
+                    &workspace,
+                    sh_cmd,
+                    &active_cmd,
+                    &dock,
+                    &verbose,
+                    &typeahead,
+                    Some(&mut pending_shell_context),
+                );
+            }
+            continue;
+        }
+
+        let mut pending_plan_prompt: Option<String> = None;
         if trimmed.starts_with('/') {
             let mut parts = trimmed.splitn(2, char::is_whitespace);
             let cmd = parts.next().unwrap_or("");
             let arg = parts.next().unwrap_or("").trim();
             match cmd {
-                "/exit" | "/quit" => break,
-                "/help" => print_help(),
-                "/clear" => {
+                "/exit" | "/quit" | "/q" => break,
+                "/help" | "/?" => print_help(),
+                "/clear" | "/new" => {
                     messages.truncate(1);
                     session_id.clear();
                     last_prompt_tokens = None;
+                    pending_images.clear();
+                    pending_shell_context.clear();
                     ckpt.clear();
                     dock.set_ctx_pct(0.0);
                     dock.refresh_force();
                     println!("{}", theme::ok_msg("Cleared conversation context."));
                 }
                 "/mode" => {
-                    mode = if arg == "ask" || arg == "agent" {
+                    mode = if matches!(arg, "ask" | "agent" | "plan") {
                         arg.to_string()
                     } else if mode == "agent" {
                         "ask".to_string()
@@ -432,6 +605,24 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     tool_schema_tokens = toks;
                     dock.set_meta(short_model(&model), mode.clone());
                     println!("{}", theme::ok_msg(&format!("Mode -> {mode}")));
+                }
+                "/plan" | "/planning" => {
+                    mode = "plan".to_string();
+                    let (defs, toks) = build_tools(&mode, &mcp);
+                    tool_defs = defs;
+                    tool_schema_tokens = toks;
+                    dock.set_meta(short_model(&model), mode.clone());
+                    if arg.is_empty() {
+                        println!(
+                            "{}",
+                            theme::ok_msg(
+                                "Mode -> plan (read-only research & architecture planning; Shift-Tab or `/mode agent` to build)"
+                            )
+                        );
+                    } else {
+                        println!("{}", theme::ok_msg("Mode -> plan"));
+                        pending_plan_prompt = Some(arg.to_string());
+                    }
                 }
                 "/effort" | "/think" => {
                     if arg.is_empty() {
@@ -462,22 +653,81 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     }
                 }
                 "/verbose" => {
-                    let next = !verbose.load(Ordering::Relaxed);
+                    let next = match arg.to_ascii_lowercase().as_str() {
+                        "on" | "1" | "true" => true,
+                        "off" | "0" | "false" => false,
+                        _ => !verbose.load(Ordering::Relaxed),
+                    };
                     verbose.store(next, Ordering::Relaxed);
                     cfg.verbose = Some(next);
                     update_global_config(|g| g.verbose = Some(next));
                     dock.refresh_force();
                     println!(
                         "{}",
-                        theme::ok_msg(&format!("Output mode -> {}", if next { "verbose" } else { "compact" }))
+                        theme::ok_msg(&format!(
+                            "Output mode -> {}",
+                            if next { "verbose" } else { "compact" }
+                        ))
                     );
                 }
-                "/yes" => {
-                    auto_yes = !auto_yes;
+                "/yes" | "/yolo" => {
+                    auto_yes = match arg.to_ascii_lowercase().as_str() {
+                        "on" | "1" | "true" => true,
+                        "off" | "0" | "false" => false,
+                        _ => !auto_yes,
+                    };
                     println!(
                         "{}",
-                        theme::ok_msg(&format!("Auto-approve tools -> {}", if auto_yes { "ON" } else { "OFF" }))
+                        theme::ok_msg(&format!(
+                            "Auto-approve tools -> {}",
+                            if auto_yes { "ON" } else { "OFF" }
+                        ))
                     );
+                }
+                "/system" => {
+                    if arg.is_empty() {
+                        let cur_sys = messages
+                            .first()
+                            .and_then(|m| m.get("content"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let preview: String = cur_sys.chars().take(240).collect();
+                        println!(
+                            "  {} {}{}",
+                            theme::paint(&format!("{BOLD}{CYAN}"), "System Prompt:"),
+                            preview.replace('\n', " "),
+                            if cur_sys.chars().count() > 240 {
+                                "…"
+                            } else {
+                                ""
+                            }
+                        );
+                    } else if matches!(
+                        arg.to_ascii_lowercase().as_str(),
+                        "clear" | "reset" | "default" | "off" | "none"
+                    ) {
+                        let restored =
+                            workspace::compose_system_prompt(DEFAULT_SYSTEM_PROMPT, &project_rules);
+                        if let Some(first) = messages.first_mut()
+                            && first.get("role").and_then(|v| v.as_str()) == Some("system")
+                        {
+                            first["content"] = serde_json::Value::String(restored);
+                        }
+                        println!(
+                            "{}",
+                            theme::ok_msg("System prompt reset to default (+ workspace rules).")
+                        );
+                    } else {
+                        if let Some(first) = messages.first_mut()
+                            && first.get("role").and_then(|v| v.as_str()) == Some("system")
+                        {
+                            first["content"] = serde_json::Value::String(arg.to_string());
+                        }
+                        println!("{}", theme::ok_msg("Updated session system prompt."));
+                    }
+                }
+                "/opencode" => {
+                    super::commands::cmd_opencode_config(client.base_url());
                 }
                 "/max-steps" | "/steps" => {
                     if arg.is_empty() {
@@ -491,7 +741,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             theme::paint(CYAN, &lbl)
                         );
                     } else {
-                        let parsed = if matches!(arg.to_ascii_lowercase().as_str(), "0" | "unlimited" | "inf" | "none") {
+                        let parsed = if matches!(
+                            arg.to_ascii_lowercase().as_str(),
+                            "0" | "unlimited" | "inf" | "none"
+                        ) {
                             Ok(0usize)
                         } else {
                             arg.parse::<usize>()
@@ -502,8 +755,15 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                 max_steps = n;
                                 cfg.max_steps = Some(n);
                                 update_global_config(|g| g.max_steps = Some(n));
-                                let lbl = if n == 0 { "unlimited".to_string() } else { n.to_string() };
-                                println!("{}", theme::ok_msg(&format!("Agent step limit -> {lbl}")));
+                                let lbl = if n == 0 {
+                                    "unlimited".to_string()
+                                } else {
+                                    n.to_string()
+                                };
+                                println!(
+                                    "{}",
+                                    theme::ok_msg(&format!("Agent step limit -> {lbl}"))
+                                );
                             }
                             Err(e) => println!("{}", theme::err_msg(&e)),
                         }
@@ -524,7 +784,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         println!(
                             "Active provider: {} ({})",
                             theme::paint(GREEN, &active_provider),
-                            client.base_url()
+                            config::redact_url_secrets(client.base_url())
                         );
                         println!(
                             "  {} local (nulkast · {})",
@@ -536,7 +796,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             println!(
                                 "  {mark} {pname} ({} · {} · auth={})",
                                 p.kind,
-                                p.base_url,
+                                config::redact_url_secrets(&p.base_url),
                                 p.auth_summary()
                             );
                         }
@@ -544,60 +804,79 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         if active_provider == "local" {
                             match client.list_models().await {
                                 Ok(list) => {
-                                    println!("{}", theme::ok_msg(&format!("Local server has {} model(s).", list.len())));
+                                    println!(
+                                        "{}",
+                                        theme::ok_msg(&format!(
+                                            "Local server has {} model(s).",
+                                            list.len()
+                                        ))
+                                    );
                                 }
                                 Err(e) => println!("{}", theme::err_msg(&e)),
                             }
-                        } else if let Err(e) = super::commands::cmd_provider_discover(&active_provider).await {
+                        } else if let Err(e) =
+                            super::commands::cmd_provider_discover(&active_provider).await
+                        {
                             println!("{}", theme::err_msg(&e));
                         } else {
                             cfg = config::load_merged_config(&workspace).0;
                             if let Some(updated) = cfg.providers.get(&active_provider) {
                                 provider_cfg = updated.clone();
-                                if let Ok(c) = NkClient::from_provider(active_provider.clone(), provider_cfg.clone()) {
+                                if let Ok(c) = NkClient::from_provider(
+                                    active_provider.clone(),
+                                    provider_cfg.clone(),
+                                ) {
                                     client = c;
                                 }
                             }
                         }
                     } else {
                         match cfg.resolve_provider(Some(arg), &args.url, false) {
-                            Ok((new_name, new_cfg)) => match NkClient::from_provider(new_name.clone(), new_cfg.clone()) {
-                                Ok(new_client) => {
-                                    active_provider = new_name.clone();
-                                    provider_cfg = new_cfg.clone();
-                                    client = new_client;
-                                    cfg.default_provider = Some(active_provider.clone());
-                                    let ap_c = active_provider.clone();
-                                    update_global_config(|g| g.default_provider = Some(ap_c));
-                                    let next_model = if let Some(m) = provider_cfg
-                                        .default_model
-                                        .clone()
-                                        .or_else(|| provider_cfg.models.first().cloned())
-                                    {
-                                        Some(m)
-                                    } else {
-                                        client.list_models().await.unwrap_or_default().into_iter().next()
-                                    };
-                                    if let Some(m) = next_model {
-                                        model = m;
+                            Ok((new_name, new_cfg)) => {
+                                match NkClient::from_provider(new_name.clone(), new_cfg.clone()) {
+                                    Ok(new_client) => {
+                                        active_provider = new_name.clone();
+                                        provider_cfg = new_cfg.clone();
+                                        client = new_client;
+                                        cfg.default_provider = Some(active_provider.clone());
+                                        let ap_c = active_provider.clone();
+                                        update_global_config(|g| g.default_provider = Some(ap_c));
+                                        let next_model = if let Some(m) = provider_cfg
+                                            .default_model
+                                            .clone()
+                                            .or_else(|| provider_cfg.models.first().cloned())
+                                        {
+                                            Some(m)
+                                        } else {
+                                            client
+                                                .list_models()
+                                                .await
+                                                .unwrap_or_default()
+                                                .into_iter()
+                                                .next()
+                                        };
+                                        if let Some(m) = next_model {
+                                            model = m;
+                                        }
+                                        if !client.is_local_nulkast() {
+                                            known_max_ctx =
+                                                provider_cfg.context_window.unwrap_or(128_000);
+                                        }
+                                        if let Some(t) = provider_cfg.temperature {
+                                            temperature = t;
+                                        }
+                                        dock.set_meta(short_model(&model), mode.clone());
+                                        println!(
+                                            "{}",
+                                            theme::ok_msg(&format!(
+                                                "Switched provider -> {active_provider} ({}) · model={model}",
+                                                client.base_url()
+                                            ))
+                                        );
                                     }
-                                    if !client.is_local_nulkast() {
-                                        known_max_ctx = provider_cfg.context_window.unwrap_or(128_000);
-                                    }
-                                    if let Some(t) = provider_cfg.temperature {
-                                        temperature = t;
-                                    }
-                                    dock.set_meta(short_model(&model), mode.clone());
-                                    println!(
-                                        "{}",
-                                        theme::ok_msg(&format!(
-                                            "Switched provider -> {active_provider} ({}) · model={model}",
-                                            client.base_url()
-                                        ))
-                                    );
+                                    Err(e) => println!("{}", theme::err_msg(&e)),
                                 }
-                                Err(e) => println!("{}", theme::err_msg(&e)),
-                            },
+                            }
                             Err(e) => println!("{}", theme::err_msg(&e)),
                         }
                     }
@@ -619,16 +898,26 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             let all = super::commands::collect_all_models(&cfg, &args.url).await;
                             if let Some(entry) = all.get(idx - 1) {
                                 if entry.provider != active_provider {
-                                    match cfg.resolve_provider(Some(&entry.provider), &args.url, false) {
+                                    match cfg.resolve_provider(
+                                        Some(&entry.provider),
+                                        &args.url,
+                                        false,
+                                    ) {
                                         Ok((new_name, new_cfg)) => {
-                                            match NkClient::from_provider(new_name.clone(), new_cfg.clone()) {
+                                            match NkClient::from_provider(
+                                                new_name.clone(),
+                                                new_cfg.clone(),
+                                            ) {
                                                 Ok(new_client) => {
                                                     active_provider = new_name;
                                                     provider_cfg = new_cfg;
                                                     client = new_client;
-                                                    cfg.default_provider = Some(active_provider.clone());
+                                                    cfg.default_provider =
+                                                        Some(active_provider.clone());
                                                     if !client.is_local_nulkast() {
-                                                        known_max_ctx = provider_cfg.context_window.unwrap_or(128_000);
+                                                        known_max_ctx = provider_cfg
+                                                            .context_window
+                                                            .unwrap_or(128_000);
                                                     }
                                                     if let Some(t) = provider_cfg.temperature {
                                                         temperature = t;
@@ -651,14 +940,16 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         } else if let Some((prov, bare)) = cfg.split_provider_model(arg) {
                             match cfg.resolve_provider(Some(prov), &args.url, false) {
                                 Ok((new_name, new_cfg)) => {
-                                    match NkClient::from_provider(new_name.clone(), new_cfg.clone()) {
+                                    match NkClient::from_provider(new_name.clone(), new_cfg.clone())
+                                    {
                                         Ok(new_client) => {
                                             active_provider = new_name;
                                             provider_cfg = new_cfg;
                                             client = new_client;
                                             cfg.default_provider = Some(active_provider.clone());
                                             if !client.is_local_nulkast() {
-                                                known_max_ctx = provider_cfg.context_window.unwrap_or(128_000);
+                                                known_max_ctx =
+                                                    provider_cfg.context_window.unwrap_or(128_000);
                                             }
                                             if let Some(t) = provider_cfg.temperature {
                                                 temperature = t;
@@ -734,11 +1025,20 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                             entry.context_window = Some(n);
                                         }
                                     });
-                                    println!("{}", theme::ok_msg(&format!("Gateway context window -> {}", format_ctx_short(n))));
+                                    println!(
+                                        "{}",
+                                        theme::ok_msg(&format!(
+                                            "Gateway context window -> {}",
+                                            format_ctx_short(n)
+                                        ))
+                                    );
                                 }
                                 Ok(None) => {
                                     known_max_ctx = 128_000;
-                                    println!("{}", theme::ok_msg("Gateway context window -> 128k (default)"));
+                                    println!(
+                                        "{}",
+                                        theme::ok_msg("Gateway context window -> 128k (default)")
+                                    );
                                 }
                                 Err(e) => println!("{}", theme::err_msg(&e)),
                             }
@@ -746,7 +1046,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     } else if arg.is_empty() {
                         match client.get_json("/api/config/ctx").await {
                             Ok(v) => {
-                                let cmode = v.get("ctx_mode").and_then(|x| x.as_str()).unwrap_or("auto");
+                                let cmode =
+                                    v.get("ctx_mode").and_then(|x| x.as_str()).unwrap_or("auto");
                                 let ovr = v
                                     .get("max_ctx_override")
                                     .and_then(|x| x.as_u64())
@@ -772,7 +1073,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         match parse_ctx_value(arg) {
                             Ok(parsed) => {
                                 match client
-                                    .post_json("/api/config/ctx", &serde_json::json!({"max_ctx": parsed}))
+                                    .post_json(
+                                        "/api/config/ctx",
+                                        &serde_json::json!({"max_ctx": parsed}),
+                                    )
                                     .await
                                 {
                                     Ok(resp_v) => {
@@ -789,7 +1093,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                         cfg.ctx = Some(arg.to_string());
                                         let ctx_c = arg.to_string();
                                         update_global_config(|g| g.ctx = Some(ctx_c));
-                                        println!("{}", theme::ok_msg(&format!("Context limit -> {arg}")));
+                                        println!(
+                                            "{}",
+                                            theme::ok_msg(&format!("Context limit -> {arg}"))
+                                        );
                                     }
                                     Err(e) => println!("{}", theme::err_msg(&e)),
                                 }
@@ -799,22 +1106,45 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     }
                 }
                 "/pull" => {
-                    if arg.is_empty() {
-                        println!("{}", theme::warn_msg("Usage: /pull <ollama:name|hf:org/repo:file.gguf>"));
+                    if !client.is_local_nulkast() {
+                        println!(
+                            "{}",
+                            theme::warn_msg(
+                                "`/pull` only downloads models onto a local NulKast-LLM server (:8205)."
+                            )
+                        );
+                    } else if arg.is_empty() {
+                        println!(
+                            "{}",
+                            theme::warn_msg("Usage: /pull <ollama:name|hf:org/repo:file.gguf>")
+                        );
                     } else {
-                        match client.post_json("/api/pull", &serde_json::json!({"name": arg})).await {
+                        match client
+                            .post_json("/api/pull", &serde_json::json!({"name": arg}))
+                            .await
+                        {
                             Ok(v) => println!("{}", theme::ok_msg(&format!("Pull queued: {v}"))),
                             Err(e) => println!("{}", theme::err_msg(&e)),
                         }
                     }
                 }
                 "/rm" => {
-                    if arg.is_empty() {
+                    if !client.is_local_nulkast() {
+                        println!(
+                            "{}",
+                            theme::warn_msg(
+                                "`/rm` only removes models from a local NulKast-LLM server (:8205)."
+                            )
+                        );
+                    } else if arg.is_empty() {
                         println!("{}", theme::warn_msg("Usage: /rm <#|model>"));
                     } else {
                         let list = client.list_models().await.unwrap_or_default();
                         let target = resolve_model_arg(arg, &list);
-                        match client.delete_json("/api/delete", &serde_json::json!({"name": target})).await {
+                        match client
+                            .delete_json("/api/delete", &serde_json::json!({"name": target}))
+                            .await
+                        {
                             Ok(_) => println!("{}", theme::ok_msg(&format!("Removed {target}"))),
                             Err(e) => println!("{}", theme::err_msg(&e)),
                         }
@@ -831,7 +1161,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     }
                 }
                 "/diff" => match ckpt.diff() {
-                    Ok(d) if d.trim().is_empty() => println!("{}", theme::ok_msg("No uncommitted changes.")),
+                    Ok(d) if d.trim().is_empty() => {
+                        println!("{}", theme::ok_msg("No uncommitted changes."))
+                    }
                     Ok(d) => print!("{}", theme::colorize_diff(&d)),
                     Err(e) => println!("{}", theme::err_msg(&e)),
                 },
@@ -839,36 +1171,254 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     Ok(msg) => println!("{}", theme::ok_msg(&msg)),
                     Err(e) => println!("{}", theme::err_msg(&e)),
                 },
+                "/redo" => match ckpt.redo() {
+                    Ok((msg, restored_msgs)) => {
+                        if !restored_msgs.is_empty() {
+                            messages.extend(restored_msgs);
+                            last_prompt_tokens = None;
+                            if known_max_ctx > 0 {
+                                let est = session::estimate_messages_tokens_with_tools(
+                                    &messages,
+                                    tool_schema_tokens,
+                                );
+                                dock.set_ctx_pct((est as f32 / known_max_ctx as f32) * 100.0);
+                            }
+                        }
+                        println!("{}", theme::ok_msg(&msg));
+                    }
+                    Err(e) => println!("{}", theme::err_msg(&e)),
+                },
+                "/rewind" => {
+                    let turns_to_rewind: usize = if arg.is_empty() {
+                        1
+                    } else {
+                        arg.parse::<usize>().unwrap_or(1).max(1)
+                    };
+                    let mut rewound_turns = 0usize;
+                    let mut file_notes = Vec::new();
+                    for _ in 0..turns_to_rewind {
+                        // Find start of last user message (preserving messages[0] system prompt)
+                        let Some(u_idx) = messages
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .rev()
+                            .find(|(_, m)| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+                            .map(|(i, _)| i)
+                        else {
+                            break;
+                        };
+                        let popped: Vec<serde_json::Value> = messages.drain(u_idx..).collect();
+                        rewound_turns += 1;
+                        // Also revert file checkpoint if that turn mutated files
+                        if let Ok((fmsg, Some(boundary))) = ckpt.undo_with_msg_boundary() {
+                            if boundary >= u_idx {
+                                ckpt.attach_rewound_messages(popped);
+                                file_notes.push(fmsg);
+                            } else {
+                                // Checkpoint belonged to an older turn; redo it immediately so we don't over-revert files!
+                                let _ = ckpt.redo();
+                            }
+                        }
+                    }
+                    if rewound_turns == 0 {
+                        println!("{}", theme::warn_msg("Nothing to rewind."));
+                    } else {
+                        last_prompt_tokens = None;
+                        if known_max_ctx > 0 {
+                            let est = session::estimate_messages_tokens_with_tools(
+                                &messages,
+                                tool_schema_tokens,
+                            );
+                            dock.set_ctx_pct((est as f32 / known_max_ctx as f32) * 100.0);
+                            dock.refresh_force();
+                        }
+                        let extra = if file_notes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", file_notes.join("; "))
+                        };
+                        println!(
+                            "{}",
+                            theme::ok_msg(&format!("Rewound {rewound_turns} turn(s){extra}"))
+                        );
+                    }
+                }
+                "/context" => {
+                    print_context_dashboard(
+                        &messages,
+                        tool_schema_tokens,
+                        last_prompt_tokens,
+                        known_max_ctx,
+                        auto_compact_pct,
+                        &project_rules,
+                        &pending_shell_context,
+                        &pending_images,
+                    );
+                }
+                "/map" => {
+                    let sub = (!arg.is_empty()).then_some(arg);
+                    match workspace::build_repo_map(&workspace, sub, 8000) {
+                        Ok(m) => println!("{m}"),
+                        Err(e) => println!("{}", theme::err_msg(&e)),
+                    }
+                }
+                "/rules" => {
+                    if arg.eq_ignore_ascii_case("reload") && custom_system.is_none() {
+                        project_rules = workspace::load_project_rules(&workspace);
+                        let updated_sys =
+                            workspace::compose_system_prompt(DEFAULT_SYSTEM_PROMPT, &project_rules);
+                        if let Some(first) = messages.first_mut()
+                            && first.get("role").and_then(|v| v.as_str()) == Some("system")
+                        {
+                            first["content"] = serde_json::Value::String(updated_sys);
+                        }
+                        println!(
+                            "{}",
+                            theme::ok_msg(&format!(
+                                "Reloaded project rules: {}",
+                                if project_rules.files.is_empty() {
+                                    "none found".to_string()
+                                } else {
+                                    format!(
+                                        "{} (~{} tok)",
+                                        project_rules.files.join(", "),
+                                        project_rules.est_tokens
+                                    )
+                                }
+                            ))
+                        );
+                    } else if custom_system.is_some() {
+                        println!("  Custom `--system` override active (workspace rules bypassed).");
+                    } else if project_rules.files.is_empty() {
+                        println!(
+                            "  No workspace rules found (checked `AGENTS.md`, `CLAUDE.md`, `.nk/instructions.md`). Run `/init` to create `AGENTS.md`."
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            theme::paint(&format!("{BOLD}{CYAN}"), "Active Project Rules")
+                        );
+                        for f in &project_rules.files {
+                            println!("  • {}", theme::paint(GREEN, f));
+                        }
+                        println!(
+                            "  Pinned budget: ~{} tok  {}",
+                            project_rules.est_tokens,
+                            theme::paint(GRAY, "(`/rules reload` to refresh)")
+                        );
+                    }
+                }
+                "/init" => {
+                    let agents_md = workspace.join("AGENTS.md");
+                    if agents_md.exists() && !arg.eq_ignore_ascii_case("force") {
+                        println!(
+                            "{}",
+                            theme::warn_msg(
+                                "`AGENTS.md` already exists in this workspace. Run `/init force` to regenerate it."
+                            )
+                        );
+                    } else {
+                        let scaffold = workspace::generate_agents_md_scaffold(&workspace);
+                        match std::fs::write(&agents_md, &scaffold) {
+                            Ok(()) => {
+                                if custom_system.is_none() {
+                                    project_rules = workspace::load_project_rules(&workspace);
+                                    let updated_sys = workspace::compose_system_prompt(
+                                        DEFAULT_SYSTEM_PROMPT,
+                                        &project_rules,
+                                    );
+                                    if let Some(first) = messages.first_mut()
+                                        && first.get("role").and_then(|v| v.as_str())
+                                            == Some("system")
+                                    {
+                                        first["content"] = serde_json::Value::String(updated_sys);
+                                    }
+                                }
+                                println!(
+                                    "{}",
+                                    theme::ok_msg(&format!(
+                                        "Generated `{}` ({} bytes) and pinned into active project rules.",
+                                        agents_md.display(),
+                                        scaffold.len()
+                                    ))
+                                );
+                            }
+                            Err(e) => println!(
+                                "{}",
+                                theme::err_msg(&format!("Failed to write AGENTS.md: {e}"))
+                            ),
+                        }
+                    }
+                }
+                "/export" | "/share" => {
+                    let dest_arg = (!arg.is_empty()).then_some(arg);
+                    match workspace::export_session(
+                        &workspace,
+                        dest_arg,
+                        &session_id,
+                        &model,
+                        &active_provider,
+                        &messages,
+                    ) {
+                        Ok(out_path) => println!(
+                            "{}",
+                            theme::ok_msg(&format!(
+                                "Exported session transcript -> {}",
+                                out_path.display()
+                            ))
+                        ),
+                        Err(e) => println!("{}", theme::err_msg(&e)),
+                    }
+                }
                 "/shake" => {
                     let n = session::shake_messages(&mut messages, 4);
                     last_prompt_tokens = None;
                     if known_max_ctx > 0 {
-                        let est = session::estimate_messages_tokens_with_tools(&messages, tool_schema_tokens);
+                        let est = session::estimate_messages_tokens_with_tools(
+                            &messages,
+                            tool_schema_tokens,
+                        );
                         dock.set_ctx_pct((est as f32 / known_max_ctx as f32) * 100.0);
                         dock.refresh_force();
                     }
-                    println!("{}", theme::ok_msg(&format!("Shook {n} bulky tool output(s).")));
+                    println!(
+                        "{}",
+                        theme::ok_msg(&format!("Shook {n} bulky tool output(s)."))
+                    );
                 }
                 "/compact" => {
                     let n = session::compact_messages(&mut messages, 4);
                     last_prompt_tokens = None;
                     if known_max_ctx > 0 {
-                        let est = session::estimate_messages_tokens_with_tools(&messages, tool_schema_tokens);
+                        let est = session::estimate_messages_tokens_with_tools(
+                            &messages,
+                            tool_schema_tokens,
+                        );
                         dock.set_ctx_pct((est as f32 / known_max_ctx as f32) * 100.0);
                         dock.refresh_force();
                     }
-                    println!("{}", theme::ok_msg(&format!("Compacted {n} earlier message(s).")));
+                    println!(
+                        "{}",
+                        theme::ok_msg(&format!("Compacted {n} earlier message(s)."))
+                    );
                 }
                 "/sessions" => {
                     if let Some(ref st) = store
                         && let Ok(list) = st.list_sessions(12)
                     {
                         for s in list {
-                            println!("  {} · {} ({} msgs) · {}", theme::paint(CYAN, &s.id), s.model, s.msg_count, s.cwd);
+                            println!(
+                                "  {} · {} ({} msgs) · {}",
+                                theme::paint(CYAN, &s.id),
+                                s.model,
+                                s.msg_count,
+                                s.cwd
+                            );
                         }
                     }
                 }
-                "/continue" | "/resume" => {
+                "/continue" | "/resume" | "/switch" => {
                     if let Some(ref st) = store {
                         let target = if arg.is_empty() {
                             st.latest_session_id(Some(&workspace), Some(&session_id))
@@ -883,13 +1433,19 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             session_id = tid.clone();
                             last_prompt_tokens = None;
                             if known_max_ctx > 0 {
-                                let est = session::estimate_messages_tokens_with_tools(&messages, tool_schema_tokens);
+                                let est = session::estimate_messages_tokens_with_tools(
+                                    &messages,
+                                    tool_schema_tokens,
+                                );
                                 dock.set_ctx_pct((est as f32 / known_max_ctx as f32) * 100.0);
                                 dock.refresh_force();
                             }
                             print_resume_summary(&tid, &messages, tool_schema_tokens);
                         } else {
-                            println!("{}", theme::warn_msg("No previous session found to resume."));
+                            println!(
+                                "{}",
+                                theme::warn_msg("No previous session found to resume.")
+                            );
                         }
                     }
                 }
@@ -898,10 +1454,17 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         println!("{}", theme::warn_msg("Usage: /history <fts5 query>"));
                     } else if let Some(ref st) = store {
                         match st.search_history(&session_id, arg, 8) {
-                            Ok(hits) if hits.is_empty() => println!("{}", theme::warn_msg("No matches.")),
+                            Ok(hits) if hits.is_empty() => {
+                                println!("{}", theme::warn_msg("No matches."))
+                            }
                             Ok(hits) => {
                                 for h in hits {
-                                    println!("  #{} [{}] {}", h.id, h.role, h.snippet.replace('\n', " "));
+                                    println!(
+                                        "  #{} [{}] {}",
+                                        h.id,
+                                        h.role,
+                                        h.snippet.replace('\n', " ")
+                                    );
                                 }
                             }
                             Err(e) => println!("{}", theme::err_msg(&e)),
@@ -931,14 +1494,25 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         let v_now = verbose.load(Ordering::Relaxed);
                         let mut printed_btw = false;
                         match client
-                            .stream_chat(&model, &side, None, Some(0.5), 512, Some("low"), &cancel, |_| {}, || {}, |t| {
-                                let r = col.push(t, v_now);
-                                if !r.is_empty() {
-                                    printed_btw = true;
-                                    print!("{r}");
-                                    let _ = io::stdout().flush();
-                                }
-                            })
+                            .stream_chat(
+                                &model,
+                                &side,
+                                None,
+                                Some(0.5),
+                                512,
+                                Some("low"),
+                                &cancel,
+                                |_| {},
+                                || {},
+                                |t| {
+                                    let r = col.push(t, v_now);
+                                    if !r.is_empty() {
+                                        printed_btw = true;
+                                        print!("{r}");
+                                        let _ = io::stdout().flush();
+                                    }
+                                },
+                            )
                             .await
                         {
                             Ok(res) => {
@@ -962,14 +1536,23 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 }
                 "/parallel" => {
                     if arg.is_empty() {
-                        println!("{}", theme::warn_msg("Usage: /parallel task1 ; task2 ; task3"));
+                        println!(
+                            "{}",
+                            theme::warn_msg("Usage: /parallel task1 ; task2 ; task3")
+                        );
                     } else {
                         let tasks: Vec<String> = arg
                             .split(';')
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect();
-                        println!("{}", theme::ok_msg(&format!("Dispatching {} parallel subagent(s)...", tasks.len())));
+                        println!(
+                            "{}",
+                            theme::ok_msg(&format!(
+                                "Dispatching {} parallel subagent(s)...",
+                                tasks.len()
+                            ))
+                        );
                         let mut handles = Vec::new();
                         for (i, task) in tasks.into_iter().enumerate() {
                             let c = client.clone();
@@ -994,9 +1577,17 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                         } else {
                                             session::strip_think_blocks(&txt)
                                         };
-                                        println!("\n{} {}\n{}", theme::paint(CYAN, &format!("[subagent #{idx}]")), task, display);
+                                        println!(
+                                            "\n{} {}\n{}",
+                                            theme::paint(CYAN, &format!("[subagent #{idx}]")),
+                                            task,
+                                            display
+                                        );
                                     }
-                                    Err(e) => println!("{}", theme::err_msg(&format!("[subagent #{idx}] {e}"))),
+                                    Err(e) => println!(
+                                        "{}",
+                                        theme::err_msg(&format!("[subagent #{idx}] {e}"))
+                                    ),
                                 }
                             }
                         }
@@ -1004,7 +1595,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 }
                 "/mcp" => {
                     if arg == "reload" {
-                        mcp = McpManager::load_default();
+                        mcp = McpManager::load_for_workspace(&workspace);
                         let (defs, toks) = build_tools(&mode, &mcp);
                         tool_defs = defs;
                         tool_schema_tokens = toks;
@@ -1030,7 +1621,13 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                 };
                                 let uri = format!("data:{mime};base64,{}", base64_encode(&bytes));
                                 pending_images.push(uri);
-                                println!("{}", theme::ok_msg(&format!("Attached image {arg} ({} bytes) for next prompt.", bytes.len())));
+                                println!(
+                                    "{}",
+                                    theme::ok_msg(&format!(
+                                        "Attached image {arg} ({} bytes) for next prompt.",
+                                        bytes.len()
+                                    ))
+                                );
                             }
                             Err(e) => println!("{}", theme::err_msg(&e.to_string())),
                         }
@@ -1047,7 +1644,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             "  {} {:.2}{suppressed}  {}",
                             theme::paint(&format!("{BOLD}{CYAN}"), "Temperature:"),
                             temperature,
-                            theme::paint(GRAY, "(0.0=greedy · 0.2=coding · 0.6=thinking · `/temp default`)")
+                            theme::paint(
+                                GRAY,
+                                "(0.0=greedy · 0.2=coding · 0.6=thinking · `/temp default`)"
+                            )
                         );
                     } else {
                         match config::parse_temperature(arg) {
@@ -1107,7 +1707,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     if arg.is_empty() {
                         let desc = match max_tokens_override {
                             Some(n) => format!("{n} (explicit override)"),
-                            None => format!("auto ({} for effort `{effort}`)", config::effort_max_tokens(&effort)),
+                            None => format!(
+                                "auto ({} for effort `{effort}`)",
+                                config::effort_max_tokens(&effort)
+                            ),
                         };
                         println!(
                             "  {} {}  {}",
@@ -1115,7 +1718,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             theme::paint(YELLOW, &desc),
                             theme::paint(GRAY, "(`/tokens <64..262144>` or `/tokens auto`)")
                         );
-                    } else if matches!(arg.to_ascii_lowercase().as_str(), "auto" | "default" | "off" | "none") {
+                    } else if matches!(
+                        arg.to_ascii_lowercase().as_str(),
+                        "auto" | "default" | "off" | "none"
+                    ) {
                         max_tokens_override = None;
                         cfg.max_tokens = None;
                         update_global_config(|g| g.max_tokens = None);
@@ -1136,11 +1742,13 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     } else {
                         println!(
                             "{}",
-                            theme::err_msg(&format!("Invalid max_tokens `{arg}` (expected 64..=262144 or `auto`)."))
+                            theme::err_msg(&format!(
+                                "Invalid max_tokens `{arg}` (expected 64..=262144 or `auto`)."
+                            ))
                         );
                     }
                 }
-                "/config" => {
+                "/config" | "/settings" => {
                     super::commands::print_effective_config(&workspace);
                     println!(
                         "  {} model={} · provider={} · mode={} · effort={} · temp={:.2} · max_tokens={} · ctx={} · compact={}%",
@@ -1152,7 +1760,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         temperature,
                         max_tokens_override
                             .map(|n| n.to_string())
-                            .unwrap_or_else(|| format!("auto({})", config::effort_max_tokens(&effort))),
+                            .unwrap_or_else(|| format!(
+                                "auto({})",
+                                config::effort_max_tokens(&effort)
+                            )),
                         format_ctx_short(known_max_ctx),
                         auto_compact_pct,
                     );
@@ -1168,33 +1779,54 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             theme::paint(&format!("{BOLD}{CYAN}"), "Remote Gateway Provider")
                         );
                         println!("  Provider : {}", theme::paint(GREEN, &active_provider));
-                        println!("  URL      : {}", client.base_url());
+                        println!(
+                            "  URL      : {}",
+                            config::redact_url_secrets(client.base_url())
+                        );
                         println!("  Model    : {}", theme::paint(YELLOW, &model));
                         println!("  Context  : {}", format_ctx_short(known_max_ctx));
                         println!("  Auth     : {}", provider_cfg.auth_summary());
                     }
                 }
                 "/bench" => {
-                    let target = if arg.is_empty() { model.as_str() } else { arg };
-                    match client
-                        .post_json("/api/bench", &serde_json::json!({"model": target}))
-                        .await
-                    {
-                        Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
-                        Err(e) => println!("{}", theme::err_msg(&e)),
+                    if !client.is_local_nulkast() {
+                        println!(
+                            "{}",
+                            theme::warn_msg(
+                                "`/bench` runs against a local NulKast-LLM server (:8205)."
+                            )
+                        );
+                    } else {
+                        let target = if arg.is_empty() { model.as_str() } else { arg };
+                        match client
+                            .post_json("/api/bench", &serde_json::json!({"model": target}))
+                            .await
+                        {
+                            Ok(v) => {
+                                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default())
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
                     }
                 }
-                _ => println!("{}", theme::warn_msg(&format!("Unknown command `{cmd}`. Type /help."))),
+                _ => println!(
+                    "{}",
+                    theme::warn_msg(&format!("Unknown command `{cmd}`. Type /help."))
+                ),
             }
-            continue;
+            if pending_plan_prompt.is_none() {
+                continue;
+            }
         }
 
+        let effective_user_prompt = pending_plan_prompt.as_deref().unwrap_or(trimmed);
         if let Err(e) = run_agent_turn(
             &client,
             &model,
+            &mode,
             &tool_defs,
             tool_schema_tokens,
-            auto_yes,
+            &mut auto_yes,
             &verbose,
             &workspace,
             &store,
@@ -1210,8 +1842,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             max_tokens_override,
             auto_compact_pct,
             max_steps,
-            trimmed,
+            effective_user_prompt,
             &mut pending_images,
+            &mut pending_shell_context,
             &mut known_max_ctx,
             &mut last_prompt_tokens,
         )
@@ -1254,9 +1887,10 @@ fn has_visible_non_ws(rendered: &str) -> bool {
 async fn run_agent_turn(
     client: &NkClient,
     model: &str,
+    mode: &str,
     tool_defs: &[serde_json::Value],
     tool_schema_tokens: usize,
-    auto_yes: bool,
+    auto_yes: &mut bool,
     verbose: &Arc<AtomicBool>,
     workspace: &std::path::Path,
     store: &Option<SessionStore>,
@@ -1274,10 +1908,11 @@ async fn run_agent_turn(
     max_steps: usize,
     user_text: &str,
     pending_images: &mut Vec<String>,
+    pending_shell_context: &mut Vec<String>,
     known_max_ctx: &mut usize,
     last_prompt_tokens: &mut Option<usize>,
 ) -> Result<(), String> {
-    ckpt.begin_turn();
+    ckpt.begin_turn_with_messages(messages.len());
 
     // Lazily create a SQLite session on the first real user turn so opening/exiting `nk`
     // without chatting never pollutes `sessions.db` or breaks `nk -c` / `/continue`!
@@ -1291,10 +1926,29 @@ async fn run_agent_turn(
         }
     }
 
+    // Expand inline `@file[:start-end]` mentions + attach any `!cmd` shell context + plan-mode prefix.
+    let (mut final_user_text, attached_files) = workspace::expand_at_mentions(workspace, user_text);
+    for att in &attached_files {
+        println!(
+            "  {} {}",
+            theme::paint(CYAN, "📎"),
+            theme::paint(GRAY, &format!("attached {att}"))
+        );
+    }
+    if !pending_shell_context.is_empty() {
+        let joined_sh = std::mem::take(pending_shell_context).join("\n\n");
+        final_user_text = format!("{joined_sh}\n\n{final_user_text}");
+    }
+    if mode == "plan" {
+        final_user_text = format!(
+            "[PLAN MODE — inspect relevant files using read-only tools first, then produce a concrete step-by-step implementation plan with exact file paths & symbols. Do not modify files.]\n\n{final_user_text}"
+        );
+    }
+
     let user_msg = if pending_images.is_empty() {
-        serde_json::json!({"role": "user", "content": user_text})
+        serde_json::json!({"role": "user", "content": final_user_text})
     } else {
-        let mut parts = vec![serde_json::json!({"type": "text", "text": user_text})];
+        let mut parts = vec![serde_json::json!({"type": "text", "text": final_user_text})];
         for uri in pending_images.drain(..) {
             parts.push(serde_json::json!({"type": "image_url", "image_url": {"url": uri}}));
         }
@@ -1314,7 +1968,11 @@ async fn run_agent_turn(
     let mut total_tool_calls: usize = 0;
     let mut last_tool_sig = String::new();
     let mut same_tool_streak: usize = 0;
-    let step_cap = if max_steps == 0 { usize::MAX } else { max_steps };
+    let step_cap = if max_steps == 0 {
+        usize::MAX
+    } else {
+        max_steps
+    };
 
     'steps: for _step in 0..step_cap {
         if let Some(note) = session::auto_enforce_budget_pct(
@@ -1344,8 +2002,10 @@ async fn run_agent_turn(
         let ended_with_newline = std::cell::Cell::new(true);
         let status_on_line = std::cell::Cell::new(false);
         let streaming_started = std::cell::Cell::new(false);
-        let loading_started: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
-        let last_think_status = std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let loading_started: std::cell::Cell<Option<std::time::Instant>> =
+            std::cell::Cell::new(None);
+        let last_think_status =
+            std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
         let v_flag = Arc::clone(verbose);
         let is_tty = dock.is_tty();
         let dock_active = dock.is_dock_active();
@@ -1391,7 +2051,12 @@ async fn run_agent_turn(
                 // storm AND prevents tick_thread from interleaving `\x1b7..\x1b8` mid-chunk!
                 let mut out = io::stdout().lock();
                 if !printed_any.get() {
-                    let _ = write!(out, "{} {}", theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"), WHITE);
+                    let _ = write!(
+                        out,
+                        "{} {}",
+                        theme::paint(&format!("{BOLD}{GREEN}"), "nk ›"),
+                        WHITE
+                    );
                     printed_any.set(true);
                 }
                 let _ = out.write_all(buf.as_bytes());
@@ -1405,7 +2070,11 @@ async fn run_agent_turn(
             .stream_chat(
                 model,
                 messages,
-                if tool_defs.is_empty() { None } else { Some(tool_defs) },
+                if tool_defs.is_empty() {
+                    None
+                } else {
+                    Some(tool_defs)
+                },
                 Some(temperature),
                 max_toks,
                 Some(active_effort),
@@ -1413,7 +2082,11 @@ async fn run_agent_turn(
                 |st| {
                     flush_pending(true);
                     // Never clobber an unfinished line of assistant text when a non-dock status phase begins!
-                    if !dock_active && printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
+                    if !dock_active
+                        && printed_any.get()
+                        && !ended_with_newline.get()
+                        && !status_on_line.get()
+                    {
                         println!();
                         ended_with_newline.set(true);
                     }
@@ -1455,9 +2128,11 @@ async fn run_agent_turn(
                     // Only tick inline non-dock status here; when `dock_active`, `DockTerminal`'s
                     // dedicated 180ms `tick_thread` owns spinner/timer updates with ZERO lock contention!
                     if status_on_line.get() && !dock_active {
-                        dock_cell
-                            .borrow_mut()
-                            .render_status_line(v_flag.load(Ordering::Relaxed), &ta_ref, false);
+                        dock_cell.borrow_mut().render_status_line(
+                            v_flag.load(Ordering::Relaxed),
+                            &ta_ref,
+                            false,
+                        );
                     }
                 },
                 |chunk| {
@@ -1499,16 +2174,24 @@ async fn run_agent_turn(
                     } else if !v_now
                         && colorizer.is_in_think()
                         && is_tty
-                        && last_think_status.get().elapsed() >= std::time::Duration::from_millis(250)
+                        && last_think_status.get().elapsed()
+                            >= std::time::Duration::from_millis(250)
                     {
                         flush_pending(true);
                         last_think_status.set(std::time::Instant::now());
-                        if !dock_active && printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
+                        if !dock_active
+                            && printed_any.get()
+                            && !ended_with_newline.get()
+                            && !status_on_line.get()
+                        {
                             println!();
                             ended_with_newline.set(true);
                         }
                         let mut d = dock_cell.borrow_mut();
-                        d.set_status(&format!("thinking (~{} tok)...", colorizer.think_est_tokens()));
+                        d.set_status(&format!(
+                            "thinking (~{} tok)...",
+                            colorizer.think_est_tokens()
+                        ));
                         d.render_status_line(false, &ta_ref, false);
                         if !dock_active {
                             status_on_line.set(true);
@@ -1590,7 +2273,8 @@ async fn run_agent_turn(
 
         if turn.tool_calls.is_empty() {
             let trimmed_raw = turn.content.trim();
-            let unclosed_think = (trimmed_raw.starts_with("<think>") && !trimmed_raw.contains("</think>"))
+            let unclosed_think = (trimmed_raw.starts_with("<think>")
+                && !trimmed_raw.contains("</think>"))
                 || (trimmed_raw.starts_with("[THINK]") && !trimmed_raw.contains("[/THINK]"));
             let hit_length = turn.finish_reason.as_deref() == Some("length");
             let visible_clean = session::strip_think_blocks(&turn.content);
@@ -1680,8 +2364,14 @@ async fn run_agent_turn(
             }
 
             let mut asst_obj = turn.extra_fields.clone();
-            asst_obj.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
-            asst_obj.insert("content".to_string(), serde_json::Value::String(turn.content.clone()));
+            asst_obj.insert(
+                "role".to_string(),
+                serde_json::Value::String("assistant".to_string()),
+            );
+            asst_obj.insert(
+                "content".to_string(),
+                serde_json::Value::String(turn.content.clone()),
+            );
             if !turn.reasoning_content.is_empty() && !client.is_local_nulkast() {
                 asst_obj.insert(
                     "reasoning_content".to_string(),
@@ -1723,8 +2413,14 @@ async fn run_agent_turn(
             .map(|tc| tc.to_openai_json())
             .collect();
         let mut asst_obj = turn.extra_fields.clone();
-        asst_obj.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
-        asst_obj.insert("content".to_string(), serde_json::Value::String(turn.content.clone()));
+        asst_obj.insert(
+            "role".to_string(),
+            serde_json::Value::String("assistant".to_string()),
+        );
+        asst_obj.insert(
+            "content".to_string(),
+            serde_json::Value::String(turn.content.clone()),
+        );
         if !turn.reasoning_content.is_empty() && !client.is_local_nulkast() {
             asst_obj.insert(
                 "reasoning_content".to_string(),
@@ -1876,20 +2572,48 @@ async fn run_agent_turn(
             let parsed_args: serde_json::Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
             let is_write = matches!(tc.name.as_str(), "edit_file" | "write_file" | "run_command");
-            if is_write {
-                ckpt.ensure_snapshot_before_write();
+            if is_write && mode == "plan" {
+                let blocked = serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "name": tc.name,
+                    "content": "ERROR: Mutating tools (`edit_file`, `write_file`, `run_command`) are disabled in `plan` mode. Use read-only tools and present your implementation plan to the user."
+                });
+                messages.push(blocked.clone());
+                if let Some(st) = store
+                    && !session_id.is_empty()
+                {
+                    let _ = st.append_message(session_id, &blocked);
+                }
+                tc_idx += 1;
+                continue;
             }
-            if is_write && !auto_yes {
+            if is_write && !*auto_yes {
                 if let Some((stop_flag, handle)) = tool_guard.take() {
                     stop_flag.store(true, Ordering::Relaxed);
                     let _ = handle.join();
                 }
+                dock.set_awaiting_approval(&tc.name);
                 println!("{}", theme::tool_header(&tc.name, &tc.arguments));
-                print!("  Approve tool `{}`? [y/N] ", tc.name);
+                if let Some(diff_preview) =
+                    tools::preview_tool_diff(workspace, &tc.name, &parsed_args)
+                {
+                    print!("{}", theme::colorize_diff(&diff_preview));
+                }
+                print!("  Approve tool `{}`? [y/N/a] ", tc.name);
                 let _ = io::stdout().flush();
                 let mut ans = String::new();
                 let _ = io::stdin().read_line(&mut ans);
-                if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                let choice = ans.trim().to_ascii_lowercase();
+                if matches!(choice.as_str(), "a" | "always" | "all") {
+                    *auto_yes = true;
+                    println!(
+                        "{}",
+                        theme::ok_msg(
+                            "Auto-approve enabled for the rest of this session (`/yes` to toggle)."
+                        )
+                    );
+                } else if !matches!(choice.as_str(), "y" | "yes") {
                     let denied = serde_json::json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -1906,22 +2630,49 @@ async fn run_agent_turn(
                     continue;
                 }
             }
+            if tc.name == "run_command" {
+                ckpt.ensure_snapshot_before_write();
+            } else if matches!(tc.name.as_str(), "edit_file" | "write_file")
+                && let Some(rel) = parsed_args.get("path").and_then(|v| v.as_str())
+                && let Ok(abs) = tools::resolve_sandboxed(workspace, rel)
+            {
+                ckpt.record_before_file_write(&abs);
+            }
 
             let (tool_status, full_detail) = match tc.name.as_str() {
                 "run_command" => {
-                    let cmd = parsed_args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let cmd = parsed_args
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let short: String = cmd.chars().take(48).collect();
                     (format!("cmd: {short}"), format!("run_command: {cmd}"))
                 }
-                "read_file" | "edit_file" | "write_file" | "list_dir" => {
-                    let p = parsed_args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                "read_file" | "edit_file" | "write_file" | "list_dir" | "repo_map" => {
+                    let p = parsed_args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(".");
                     (format!("{}: {p}", tc.name), format!("{}({p})", tc.name))
                 }
-                "grep_search" => {
-                    let q = parsed_args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    (format!("grep: {q}"), format!("grep_search({q})"))
+                "grep_search" | "search_history" => {
+                    let q = parsed_args
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    (format!("{}: {q}", tc.name), format!("{}({q})", tc.name))
                 }
-                other => (format!("tool: {other}"), format!("{other}({})", tc.arguments)),
+                "read_turn" => {
+                    let id = parsed_args
+                        .get("turn_id")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    (format!("read_turn: #{id}"), format!("read_turn(#{id})"))
+                }
+                other => (
+                    format!("tool: {other}"),
+                    format!("{other}({})", tc.arguments),
+                ),
             };
             if let Ok(mut d) = active_detail.lock() {
                 *d = full_detail;
@@ -1938,7 +2689,71 @@ async fn run_agent_turn(
                     Arc::clone(&active_detail),
                 );
             }
-            let exec_res = if mcp.has_tool(&tc.name) {
+            let exec_res = if tc.name == "search_history" {
+                let q = parsed_args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if let Some(st) = store
+                    && !session_id.is_empty()
+                {
+                    st.search_history(session_id, q, 10).map(|hits| {
+                        let summary = format!("'{q}' ({} turn(s))", hits.len());
+                        if hits.is_empty() {
+                            (
+                                summary,
+                                "No matching turns in SQLite session history.".to_string(),
+                            )
+                        } else {
+                            let body = hits
+                                .into_iter()
+                                .map(|h| {
+                                    format!(
+                                        "#{} [{}] {}",
+                                        h.id,
+                                        h.role,
+                                        h.snippet.replace('\n', " ")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            (summary, body)
+                        }
+                    })
+                } else {
+                    Ok(("0 turn(s)".into(), "No active SQLite session store.".into()))
+                }
+            } else if tc.name == "read_turn" {
+                let id = parsed_args
+                    .get("turn_id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| "missing integer `turn_id`".to_string());
+                match id {
+                    Ok(tid) => {
+                        if let Some(st) = store {
+                            match st.read_turn_clean(tid) {
+                                Ok(Some((role, content))) => {
+                                    let capped: String = if content.chars().count() > 8000 {
+                                        let h: String = content.chars().take(8000).collect();
+                                        format!("{h}\n...[turn #{tid} capped at 8000 chars]")
+                                    } else {
+                                        content
+                                    };
+                                    Ok((
+                                        format!("turn #{tid} ({role})"),
+                                        format!("[turn #{tid} role={role}]\n{capped}"),
+                                    ))
+                                }
+                                Ok(None) => Err(format!("turn #{tid} not found")),
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            Err("SQLite session store unavailable".into())
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else if mcp.has_tool(&tc.name) {
                 mcp.call_tool(&tc.name, &parsed_args)
                     .map(|out| ("mcp ok".to_string(), out))
             } else {
@@ -2059,7 +2874,11 @@ async fn run_agent_turn(
     Ok(())
 }
 
-fn print_resume_summary(session_id: &str, messages: &[serde_json::Value], tool_schema_tokens: usize) {
+fn print_resume_summary(
+    session_id: &str,
+    messages: &[serde_json::Value],
+    tool_schema_tokens: usize,
+) {
     let turns = messages
         .iter()
         .filter(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
@@ -2092,10 +2911,171 @@ fn print_resume_summary(session_id: &str, messages: &[serde_json::Value], tool_s
         }
     };
     if let Some(u) = last_user.filter(|s| !s.trim().is_empty()) {
-        println!("  {} {}", theme::paint(BORDER_GRAY, "last ›"), theme::paint(GRAY, &clip(u)));
+        println!(
+            "  {} {}",
+            theme::paint(BORDER_GRAY, "last ›"),
+            theme::paint(GRAY, &clip(u))
+        );
     }
     if let Some(a) = last_asst.as_deref().filter(|s| !s.trim().is_empty()) {
-        println!("  {} {}", theme::paint(BORDER_GRAY, "  nk ›"), theme::paint(GRAY, &clip(a)));
+        println!(
+            "  {} {}",
+            theme::paint(BORDER_GRAY, "  nk ›"),
+            theme::paint(GRAY, &clip(a))
+        );
+    }
+}
+
+/// Run a `pi.dev`-style interactive shell escape (`!!cmd` local-only, or `!cmd` attached to next prompt).
+fn run_interactive_shell_escape(
+    workspace: &std::path::Path,
+    sh_cmd: &str,
+    active_cmd: &ActiveCommandHandle,
+    dock: &DockTerminal,
+    verbose: &Arc<AtomicBool>,
+    typeahead: &TypeaheadQueue,
+    attach_ctx: Option<&mut Vec<String>>,
+) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let detail = Arc::new(Mutex::new(format!("shell: {sh_cmd}")));
+    let guard = dock.spawn_stream_hotkey_guard(
+        Arc::clone(&cancel),
+        Arc::clone(verbose),
+        typeahead.clone(),
+        active_cmd.clone(),
+        detail,
+    );
+    let res = tools::execute_tool(
+        workspace,
+        "run_command",
+        &serde_json::json!({"command": sh_cmd}),
+        Some(active_cmd),
+    );
+    if let Some((stop, handle)) = guard {
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+    if cancel.load(Ordering::Relaxed) {
+        println!("{}", theme::warn_msg("Shell command cancelled (Esc)."));
+        return;
+    }
+    match res {
+        Ok((summary, full_out)) => {
+            let body = full_out
+                .split_once('\n')
+                .map(|(_, rest)| rest)
+                .unwrap_or("")
+                .trim_end();
+            println!(
+                "{} {} {}",
+                theme::paint(MAGENTA, "$"),
+                theme::paint(WHITE, sh_cmd),
+                theme::paint(GRAY, &format!("({summary})"))
+            );
+            if !body.is_empty() {
+                print!("{}", theme::tool_output_block(body, 4000));
+            }
+            if let Some(pending) = attach_ctx {
+                let block = format!(
+                    "<shell_output command={:?} status={:?}>\n{}\n</shell_output>",
+                    sh_cmd, summary, body
+                );
+                let est_tok = (block.len() / 3).max(1);
+                pending.push(block);
+                println!(
+                    "{}",
+                    theme::ok_msg(&format!(
+                        "Attached `!{sh_cmd}` output (~{est_tok} tok) to next prompt (`/clear` to drop)."
+                    ))
+                );
+            }
+        }
+        Err(e) => println!("{}", theme::err_msg(&e)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_context_dashboard(
+    messages: &[serde_json::Value],
+    tool_schema_tokens: usize,
+    last_prompt_tokens: Option<usize>,
+    max_ctx: usize,
+    auto_compact_pct: u8,
+    project_rules: &ProjectRules,
+    pending_shell: &[String],
+    pending_images: &[String],
+) {
+    let b = session::compute_context_breakdown(messages, tool_schema_tokens);
+    let effective_used = last_prompt_tokens
+        .unwrap_or(b.total_tokens)
+        .max(b.total_tokens);
+    let pct = if max_ctx > 0 {
+        ((effective_used as f64 / max_ctx as f64) * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    let bar_width = 28usize;
+    let filled = ((pct / 100.0) * bar_width as f64).round() as usize;
+    let bar_col = if pct >= auto_compact_pct as f64 {
+        theme::RED
+    } else if pct >= 60.0 {
+        YELLOW
+    } else {
+        GREEN
+    };
+    let bar_str = format!(
+        "{}{}",
+        theme::paint(bar_col, &"█".repeat(filled.min(bar_width))),
+        theme::paint(BORDER_GRAY, &"░".repeat(bar_width.saturating_sub(filled)))
+    );
+
+    println!(
+        "{}  [{}] {:.1}% ({} / {})",
+        theme::paint(&format!("{BOLD}{CYAN}"), "Context Budget"),
+        bar_str,
+        pct,
+        effective_used,
+        format_ctx_short(max_ctx)
+    );
+    let rules_note = if project_rules.files.is_empty() {
+        "none".to_string()
+    } else {
+        format!(
+            "{} (~{} tok)",
+            project_rules.files.join(", "),
+            project_rules.est_tokens
+        )
+    };
+    println!(
+        "  System + Rules : ~{:>6} tok  (rules: {})",
+        b.system_tokens,
+        theme::paint(CYAN, &rules_note)
+    );
+    println!("  Tool Schemas   : ~{:>6} tok", b.tool_schema_tokens);
+    println!(
+        "  User Prompts   : ~{:>6} tok  ({} msg(s))",
+        b.user_tokens, b.user_msgs
+    );
+    println!(
+        "  Assistant      : ~{:>6} tok  ({} msg(s))",
+        b.assistant_tokens, b.assistant_msgs
+    );
+    println!(
+        "  Tool Outputs   : ~{:>6} tok  ({} msg(s), {} shaken/superseded)",
+        b.tool_output_tokens, b.tool_msgs, b.shaken_or_superseded
+    );
+    let threshold_tok = (max_ctx * auto_compact_pct as usize) / 100;
+    println!(
+        "  Auto-Compact   : {}% (~{} tok) · `/shake` or `/compact` manually anytime",
+        auto_compact_pct,
+        format_ctx_short(threshold_tok)
+    );
+    if !pending_shell.is_empty() || !pending_images.is_empty() {
+        println!(
+            "  Staged Next    : {} `!cmd` output(s) · {} image(s)",
+            pending_shell.len(),
+            pending_images.len()
+        );
     }
 }
 
@@ -2104,37 +3084,93 @@ fn print_help() {
     let row = |cmd: &str, desc: &str| {
         format!(
             "  {}  {}",
-            theme::paint(YELLOW, &format!("{cmd:<24}")),
+            theme::paint(YELLOW, &format!("{cmd:<26}")),
             theme::paint(WHITE, desc)
         )
     };
     println!(
-        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n",
         hdr("Models & Engine"),
         row("/model [#|name|prov/m]", "Switch & save default model"),
-        row("/provider [name|discover]", "List, switch, or discover gateway providers"),
-        row("/list", "List models on active provider"),
+        row(
+            "/provider [name|discover]",
+            "List, switch, or discover gateway providers"
+        ),
+        row("/list", "List categorized models across all providers"),
         row("/pull <spec>", "Pull Ollama or Hugging Face GGUF"),
-        row("/rm <# | name>", "Delete an installed model"),
+        row("/rm <# | name>", "Delete an installed local model"),
         row("/ctx [auto|16k|128k|1M]", "Show or set context window"),
-        row("/effort [off..xhigh]", "Set reasoning effort (alias: /think)"),
-        row("/temp [0.0..2.0|default]", "Show or set sampling temperature"),
+        row(
+            "/effort [off..xhigh]",
+            "Set reasoning effort (alias: /think)"
+        ),
+        row(
+            "/temp [0.0..2.0|default]",
+            "Show or set sampling temperature"
+        ),
         row("/tokens [N | auto]", "Show or cap max generation tokens"),
         hdr("Context & Sessions"),
-        row("/shake | /compact", "Mask old tools | summarize earlier turns"),
+        row("/context", "Visual context window & token breakdown"),
+        row(
+            "/shake | /compact",
+            "Mask old tools | structured summary compaction"
+        ),
         row("/sessions", "List recent SQLite sessions"),
-        row("/continue | /resume", "Resume latest or named session"),
-        row("/history <query>", "FTS5 search verbatim history (/turn <id>)"),
+        row(
+            "/continue | /resume",
+            "Resume latest or named session (alias: /switch)"
+        ),
+        row("/history <query>", "FTS5 + substring recall (/turn <id>)"),
+        row(
+            "/export [path.html|.md]",
+            "Export session transcript (alias: /share)"
+        ),
         row("/btw <question>", "Side tangent without polluting context"),
-        row("/clear", "Reset current conversation context"),
+        row("/clear | /new", "Reset current conversation context"),
         hdr("Workflow & Controls"),
-        row("/config", "Inspect effective global + repo config (redacted)"),
-        row("/mode [agent|ask]", "Toggle workspace tools"),
-        row("/diff | /undo", "Inspect or revert git edits from last turn"),
-        row("/parallel a ; b", "Run parallel subagents"),
-        row("/mcp [reload] | /image", "Reload MCP tools | attach image"),
-        row("/verbose | /yes", "Toggle verbose (^O) | auto-approve tools"),
-        row("/max-steps [N|unlimited]", "Set agent tool-step limit (default 100)"),
-        row("/diag | /bench | /exit", "Diagnostics | speed bench | quit"),
+        row(
+            "/mode [agent|plan|ask]",
+            "Switch mode (or Shift-Tab live in prompt)"
+        ),
+        row("/plan [task]", "Read-only research & step-by-step planning"),
+        row("/map [path]", "Structural workspace symbol & file map"),
+        row(
+            "/rules [reload] | /init",
+            "Inspect/reload AGENTS.md rules | scaffold AGENTS.md"
+        ),
+        row(
+            "/diff | /undo | /redo",
+            "Inspect diff, surgical undo, or redo turn edits"
+        ),
+        row(
+            "/rewind [N]",
+            "Roll back last N turn(s) in chat & workspace"
+        ),
+        row(
+            "/config",
+            "Inspect effective global + repo config (redacted)"
+        ),
+        row("/parallel a ; b", "Dispatch parallel subagent workers"),
+        row(
+            "/mcp [reload] | /image",
+            "Reload MCP servers | attach image"
+        ),
+        row(
+            "/verbose | /yes | /steps",
+            "Verbose (^O) | auto-approve | step limit"
+        ),
+        hdr("Developer Shorthands & Keys"),
+        row(
+            "@path/file.rs[:10-40]",
+            "Inline file/range/dir attach (Tab autocompletes)"
+        ),
+        row(
+            "!<cmd>  |  !!<cmd>",
+            "Run shell & attach to prompt | local-only shell"
+        ),
+        row(
+            "Ctrl-G | Ctrl-W | Alt-M",
+            "Edit in $EDITOR | delete word | live mid-turn steer"
+        ),
     );
 }

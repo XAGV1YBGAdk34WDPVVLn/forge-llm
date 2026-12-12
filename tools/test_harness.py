@@ -167,6 +167,19 @@ class _VT100Screen:
                     self.row, self.col = self.saved_cursor
                     i += 2
                     continue
+                if i + 1 < n and text[i + 1] == "]":
+                    # Skip OSC sequence (`\x1b]...\x07` or `\x1b]...\x1b\\`, e.g. OSC 9;4 progress)
+                    j = i + 2
+                    while j < n:
+                        if text[j] == "\x07":
+                            j += 1
+                            break
+                        if text[j] == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                            j += 2
+                            break
+                        j += 1
+                    i = j
+                    continue
                 if i + 1 < n and text[i + 1] == "[":
                     j = i + 2
                     while j < n and not ("@" <= text[j] <= "~"):
@@ -885,6 +898,16 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
                 emit({"choices": [{"delta": {"content": "<think>SECRET_CHAIN_77</think>VISIBLE_ANSWER_77"}}]})
                 finish("stop")
                 return
+            if "CHECK_ATTACHMENTS" in last_user:
+                saw_at = "<attached_file" in last_user and "initial" in last_user
+                saw_sh = "<shell_output" in last_user and "ATTACHED_SHELL_88" in last_user
+                emit({"choices": [{"delta": {"content": f"ATTACH_OK:{saw_at}:{saw_sh}"}}]})
+                finish("stop")
+                return
+            if "<stdin>" in last_user and "PIPED_DIFF_99" in last_user:
+                emit({"choices": [{"delta": {"content": "STDIN_PIPE_SEEN_99"}}]})
+                finish("stop")
+                return
             emit({"choices": [{"delta": {"content": f"<think>hidden</think>ACK:{last_user[:40]}"}}]})
             finish("stop")
 
@@ -1010,6 +1033,14 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
         assert "tools" not in req_last, f"--mode ask must not send tools: {req_last}"
         assert any(p.get("max_ctx") == 32768 for p in state["ctx_posts"]), f"--ctx 32k not posted: {state['ctx_posts']}"
 
+        # Verify piped `stdin` into `-p` (`git diff | nk -p "review"`)!
+        r_pipe = subprocess.run(
+            [nk_bin, "--url", url, "-m", "mock:alpha-7b", "--mode", "ask", "-p", "review diff"],
+            cwd=tmp_ws, env=env, input="diff --git a/x b/x\n+PIPED_DIFF_99\n",
+            text=True, capture_output=True, timeout=10.0,
+        )
+        assert r_pipe.returncode == 0 and "STDIN_PIPE_SEEN_99" in r_pipe.stdout, f"piped stdin failed: {r_pipe.stdout}{r_pipe.stderr}"
+
         # Also verify `--mode agent -y` executes ALL 6 built-in workspace tools end-to-end!
         r2 = run_cli(["-m", "mock:alpha-7b", "--mode", "agent", "-y", "--effort", "off", "-p", "TOOL_ALL_6"])
         assert r2.returncode == 0 and "ALL_6_TOOLS_OK" in r2.stdout, f"6-tool agent burst failed: rc={r2.returncode} out={r2.stdout} err={r2.stderr}"
@@ -1067,17 +1098,34 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
                 (b"/parallel alpha_job ; beta_job\r", b"[subagent #2]"),
                 (f"/image {png_path}\r".encode(), b"Attached image"),
                 (b"Describe attached img\r", b"IMAGE_PAYLOAD_SEEN"),
-                # Execute all 6 tools -> check /diff & /undo!
+                # Execute all 6 tools -> check /diff & /undo & /redo!
                 (b"TOOL_ALL_6\r", b"ALL_6_TOOLS_OK"),
                 (b"/diff\r", b"modified_omega"),
                 (b"/undo\r", b"Reverted"),
+                (b"/redo\r", b"Redid changes"),
+                (b"/undo\r", b"Reverted"),
+                (b"/context\r", b"Context Budget"),
+                (b"/map\r", b"repo_map:"),
+                (b"/init\r", b"AGENTS.md"),
+                (b"/rules\r", b"AGENTS.md"),
+                (b"/plan\r", b"Mode -> plan"),
+                (b"/mode agent\r", b"Mode -> agent"),
+                (b"!!echo LOCAL_ONLY_SHELL_77\r", b"LOCAL_ONLY_SHELL_77"),
+                (b"!echo ATTACHED_SHELL_88\r", b"Attached `!echo ATTACHED_SHELL_88`"),
+                (b"CHECK_ATTACHMENTS @tracked.txt\r", b"ATTACH_OK:True:True"),
+                (b"/export exported_session.html\r", b"Exported session transcript"),
                 (b"/shake\r", b"Shook"),
                 (b"/compact\r", b"Compacted"),
                 (b"/sessions\r", b"msgs)"),
                 (b"/history TOOL_ALL_6\r", b"TOOL_ALL_6"),
+                (b"/history tracked.txt\r", b"tracked.txt"),
                 (b"/turn 1\r", b"[#1 "),
+                (b"/rewind\r", b"Rewound"),
                 (b"/boguscmd\r", b"Unknown command"),
                 (b"/clear\r", b"Cleared conversation context."),
+                # Tab autocomplete (`/con\t` -> `/config`) + Ctrl-W word delete + Shift-Tab mode cycle!
+                (b"/conf\t\r", b"Effective Configuration"),
+                (b"\x1b[Z", b"plan"),
                 (b"/quit\r", b""),
             ]
             for send_b, expect_b in cmds:
@@ -1092,6 +1140,10 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
         assert not os.path.exists(os.path.join(tmp_ws, "demo.txt")), "/undo did not remove created demo.txt!"
         with open(os.path.join(tmp_ws, "tracked.txt")) as f:
             assert f.read().strip() == "initial", "/undo did not revert tracked.txt!"
+        assert os.path.isfile(os.path.join(tmp_ws, "AGENTS.md")), "/init did not create AGENTS.md!"
+        assert os.path.isfile(os.path.join(tmp_ws, "exported_session.html")), "/export did not create exported_session.html!"
+        os.remove(os.path.join(tmp_ws, "AGENTS.md"))
+        os.remove(os.path.join(tmp_ws, "exported_session.html"))
         assert "<think>hidden</think>" not in out_s, "/parallel leaked raw <think> in compact mode!"
 
         # Verify `-r <nonexistent>` warns cleanly & `-r <real_id>` resumes!
