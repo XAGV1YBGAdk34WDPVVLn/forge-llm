@@ -187,6 +187,39 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Persist a batch of messages (e.g. a parallel read-only tool burst) in a SINGLE SQLite WAL transaction.
+    pub fn append_messages_batch(
+        &self,
+        session_id: &str,
+        msgs: &[serde_json::Value],
+    ) -> Result<(), String> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let now = Self::now_secs();
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO messages(session_id, role, content, raw_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|e| e.to_string())?;
+            for msg in msgs {
+                let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_json = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+                stmt.execute(params![session_id, role, content, raw_json, now])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let _ = tx.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        );
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn load_messages(&self, session_id: &str) -> Result<Vec<serde_json::Value>, String> {
         const MAX_LOAD_MSGS: usize = 120;
         let mut stmt = self
@@ -216,7 +249,22 @@ impl SessionStore {
             if has_sys {
                 trimmed.push(all[0].clone());
             }
-            let mut tail_start = all.len().saturating_sub(MAX_LOAD_MSGS).max(usize::from(has_sys));
+            let start = usize::from(has_sys);
+            let mut tail_start = all.len().saturating_sub(MAX_LOAD_MSGS).max(start);
+            // Step backward over `tool` messages to keep their owning `assistant(tool_calls)` intact,
+            // and if that lands on an `assistant` preceded by a `user` prompt, include the `user`
+            // prompt so resumed conversations always begin with a `user` turn (required by Gemini/Vertex).
+            while tail_start > start
+                && all[tail_start].get("role").and_then(|r| r.as_str()) == Some("tool")
+            {
+                tail_start -= 1;
+            }
+            if tail_start > start
+                && all[tail_start].get("role").and_then(|r| r.as_str()) == Some("assistant")
+                && all[tail_start - 1].get("role").and_then(|r| r.as_str()) == Some("user")
+            {
+                tail_start -= 1;
+            }
             while tail_start < all.len()
                 && all[tail_start].get("role").and_then(|r| r.as_str()) == Some("tool")
             {
@@ -372,12 +420,14 @@ pub fn compact_messages(messages: &mut Vec<serde_json::Value>, keep_tail: usize)
         .and_then(|r| r.as_str())
         == Some("system");
     let start = usize::from(has_sys);
-    // Align `split` forward so we never leave an orphaned `tool` message without its preceding `assistant` tool_call.
-    let mut split = messages.len().saturating_sub(keep_tail);
-    while split < messages.len()
+    // Align `split` BACKWARD past any `tool` messages so an active `(assistant(tool_calls), tool...)`
+    // burst is NEVER split apart AND `split` can NEVER walk to `messages.len()` leaving a trailing
+    // synthetic `summary_ack` (`role: "assistant"`) that Gemini rejects with 400 INVALID_ARGUMENT!
+    let mut split = messages.len().saturating_sub(keep_tail).max(start);
+    while split > start
         && messages[split].get("role").and_then(|r| r.as_str()) == Some("tool")
     {
-        split += 1;
+        split -= 1;
     }
     if split <= start {
         return 0;
@@ -408,18 +458,19 @@ pub fn compact_messages(messages: &mut Vec<serde_json::Value>, keep_tail: usize)
         "role": "assistant",
         "content": "Understood — continuing from the compacted context above."
     });
-    let mut next = Vec::with_capacity(keep_tail + 3);
+    let mut next = Vec::with_capacity((messages.len() - split) + 3);
     if has_sys {
         next.push(messages[0].clone());
     }
     next.push(summary_user);
-    // Only insert assistant ack if the next kept message isn't already an assistant message, keeping strict alternation.
+    // Only insert assistant ack if there ARE kept messages after `split` and the next kept message
+    // isn't already an assistant message (never terminate the array on a synthetic model turn!).
     let next_is_assistant = messages
         .get(split)
         .and_then(|m| m.get("role"))
         .and_then(|r| r.as_str())
         == Some("assistant");
-    if !next_is_assistant {
+    if split < messages.len() && !next_is_assistant {
         next.push(summary_ack);
     }
     next.extend_from_slice(&messages[split..]);
@@ -638,6 +689,43 @@ mod tests {
             auto_enforce_budget_pct(&mut mid_60, 2048, Some(1400), 100, 60).is_some(),
             "60% threshold must trigger at 1400/2048"
         );
+
+        // Regression test: compact_messages after a 5-tool burst MUST NOT walk `split` to the end
+        // and leave a trailing `assistant` (`summary_ack`) turn that Gemini rejects with 400!
+        let mut tool_burst = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "old turn 1"}),
+            serde_json::json!({"role": "assistant", "content": "old reply 1"}),
+            serde_json::json!({"role": "user", "content": "read 5 files"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"1\"}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"2\"}"}},
+                    {"id": "c3", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"3\"}"}},
+                    {"id": "c4", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"4\"}"}},
+                    {"id": "c5", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"5\"}"}}
+                ]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "f1"}),
+            serde_json::json!({"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": "f2"}),
+            serde_json::json!({"role": "tool", "tool_call_id": "c3", "name": "read_file", "content": "f3"}),
+            serde_json::json!({"role": "tool", "tool_call_id": "c4", "name": "read_file", "content": "f4"}),
+            serde_json::json!({"role": "tool", "tool_call_id": "c5", "name": "read_file", "content": "f5"}),
+        ];
+        let dropped = compact_messages(&mut tool_burst, 4);
+        assert!(dropped > 0, "expected older turns to be compacted");
+        assert_eq!(
+            tool_burst.last().and_then(|m| m.get("role")).and_then(|v| v.as_str()),
+            Some("tool"),
+            "compacted tool burst MUST end on `tool`, never `assistant`: {tool_burst:?}"
+        );
+        let kept_tool_count = tool_burst
+            .iter()
+            .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("tool"))
+            .count();
+        assert_eq!(kept_tool_count, 5, "all 5 active tool responses must stay intact");
 
         let _ = std::fs::remove_file(&p);
     }

@@ -415,9 +415,10 @@ impl NkClient {
         FTick: FnMut(),
         FText: FnMut(&str),
     {
+        let sanitized = sanitize_messages_for_request(messages);
         let mut payload = serde_json::json!({
             "model": model,
-            "messages": messages,
+            "messages": sanitized.as_ref(),
             "stream": true
         });
         if self.provider.should_send_temperature()
@@ -921,6 +922,167 @@ fn extract_model_ids(val: &serde_json::Value) -> Vec<String> {
     names
 }
 
+/// Fast-path zero-copy check + full sanitizer for outgoing `messages` right before `POST /chat/completions`.
+/// Guarantees strict Gemini / Vertex AI / OpenAI / Anthropic wire invariants:
+/// - NEVER ends with a model (`assistant`) turn (`400 INVALID_ARGUMENT: requests ending with a model turn are not supported`)
+/// - NEVER contains orphaned `tool` messages without a preceding `assistant(tool_calls)`
+/// - NEVER contains dangling `assistant(tool_calls)` with missing `tool_call_id` responses (synthesizes missing
+///   responses if partially recorded, or strips dangling `tool_calls` if 0 responses were recorded)
+/// - NEVER contains empty non-tool `assistant` turns
+///
+/// When `messages` is already valid (the 99.99% common case), returns `Cow::Borrowed(messages)` with ZERO clones!
+fn has_non_empty_content(msg: &serde_json::Value) -> bool {
+    match msg.get("content") {
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        _ => false,
+    }
+}
+
+fn messages_need_sanitizing(messages: &[serde_json::Value]) -> bool {
+    let mut idx = 0usize;
+    while idx < messages.len() {
+        let role = messages[idx].get("role").and_then(|v| v.as_str()).unwrap_or("");
+        match role {
+            "tool" => return true, // Orphaned tool outside an assistant(tool_calls) group
+            "assistant" => {
+                let tcs = messages[idx].get("tool_calls").and_then(|v| v.as_array());
+                if let Some(arr) = tcs
+                    && !arr.is_empty()
+                {
+                    let mut end = idx + 1;
+                    while end < messages.len()
+                        && messages[end].get("role").and_then(|v| v.as_str()) == Some("tool")
+                    {
+                        end += 1;
+                    }
+                    let tool_slice = &messages[idx + 1..end];
+                    if tool_slice.len() != arr.len() {
+                        return true;
+                    }
+                    for tc in arr {
+                        let Some(tc_id) = tc.get("id").and_then(|v| v.as_str()) else {
+                            return true;
+                        };
+                        if !tool_slice
+                            .iter()
+                            .any(|tm| tm.get("tool_call_id").and_then(|v| v.as_str()) == Some(tc_id))
+                        {
+                            return true;
+                        }
+                    }
+                    idx = end;
+                    continue;
+                }
+                if !has_non_empty_content(&messages[idx]) {
+                    return true;
+                }
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|v| v.as_str())
+        == Some("assistant")
+}
+
+fn sanitize_messages_for_request<'a>(
+    messages: &'a [serde_json::Value],
+) -> std::borrow::Cow<'a, [serde_json::Value]> {
+    if !messages_need_sanitizing(messages) {
+        return std::borrow::Cow::Borrowed(messages);
+    }
+
+    let mut out: Vec<serde_json::Value> = Vec::with_capacity(messages.len() + 2);
+    let mut idx = 0usize;
+    while idx < messages.len() {
+        let msg = &messages[idx];
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        match role {
+            "tool" => {
+                // Orphaned tool message with no owning assistant(tool_calls): skip.
+                idx += 1;
+            }
+            "assistant" => {
+                let tcs = msg.get("tool_calls").and_then(|v| v.as_array());
+                if let Some(arr) = tcs
+                    && !arr.is_empty()
+                {
+                    let mut end = idx + 1;
+                    while end < messages.len()
+                        && messages[end].get("role").and_then(|v| v.as_str()) == Some("tool")
+                    {
+                        end += 1;
+                    }
+                    let tool_slice = &messages[idx + 1..end];
+                    if tool_slice.is_empty() {
+                        // Dangling assistant(tool_calls) with 0 responses (e.g. crashed session):
+                        // strip `tool_calls` and keep only non-empty text if present.
+                        let mut cleaned = msg.clone();
+                        if let Some(obj) = cleaned.as_object_mut() {
+                            obj.remove("tool_calls");
+                        }
+                        if has_non_empty_content(&cleaned) {
+                            out.push(cleaned);
+                        }
+                    } else {
+                        // Emit assistant(tool_calls) + exact 1-to-1 tool responses in declared order,
+                        // synthesizing placeholders for any missing tool_call_id from a partial crash.
+                        out.push(msg.clone());
+                        for tc in arr {
+                            let tc_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let tc_name = tc
+                                .pointer("/function/name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool");
+                            if let Some(found) = tool_slice
+                                .iter()
+                                .find(|tm| tm.get("tool_call_id").and_then(|v| v.as_str()) == Some(tc_id))
+                            {
+                                out.push(found.clone());
+                            } else {
+                                out.push(serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": tc_id,
+                                    "name": tc_name,
+                                    "content": "[interrupted: tool result unavailable]"
+                                }));
+                            }
+                        }
+                    }
+                    idx = end;
+                } else {
+                    if has_non_empty_content(msg) {
+                        out.push(msg.clone());
+                    }
+                    idx += 1;
+                }
+            }
+            _ => {
+                out.push(msg.clone());
+                idx += 1;
+            }
+        }
+    }
+
+    // Strict Gemini/Vertex invariant: requests MUST NOT end with a model (`assistant`) turn!
+    if out
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|v| v.as_str())
+        == Some("assistant")
+    {
+        out.push(serde_json::json!({
+            "role": "user",
+            "content": "Continue."
+        }));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct HealthResp {
@@ -989,5 +1151,74 @@ mod tests {
             Some("msg-sig-1")
         );
         assert_eq!(finish.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn sanitize_messages_prevents_trailing_model_turn_and_dangling_tools() {
+        // 1. Valid history with Gemini thought_signature + tool response passes through ZERO-COPY (Cow::Borrowed).
+        let valid = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "extra_content": {"google": {"thought_signature": "sig-1"}},
+                    "function": {"name": "list_dir", "arguments": "{}"}
+                }]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "name": "list_dir", "content": "a.rs"}),
+        ];
+        let s_valid = sanitize_messages_for_request(&valid);
+        assert!(matches!(s_valid, std::borrow::Cow::Borrowed(_)), "valid history must take zero-copy fast path");
+        assert_eq!(s_valid.as_ref(), valid.as_slice());
+
+        // 2. History ending with a model (`assistant`) turn gets a trailing `user` turn so Gemini never 400s.
+        let trailing_model = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "summary"}),
+            serde_json::json!({"role": "assistant", "content": "Understood."}),
+        ];
+        let fixed = sanitize_messages_for_request(&trailing_model);
+        assert_eq!(fixed.last().and_then(|m| m.get("role")).and_then(|v| v.as_str()), Some("user"));
+
+        // 3. Partial tool burst (only 1 of 2 tool_call_ids recorded) synthesizes the missing tool response 1-to-1.
+        let partial = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "read 2"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}}
+                ]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "ok"}),
+        ];
+        let reconciled = sanitize_messages_for_request(&partial);
+        assert_eq!(reconciled.len(), 5);
+        assert_eq!(reconciled[3]["tool_call_id"], "c1");
+        assert_eq!(reconciled[4]["tool_call_id"], "c2");
+        assert_eq!(reconciled[4]["role"], "tool");
+
+        // 4. Orphaned leading `tool` + dangling `assistant(tool_calls)` + empty assistant at end are cleaned safely.
+        let broken = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "tool", "tool_call_id": "orphan", "content": "junk"}),
+            serde_json::json!({"role": "user", "content": "inspect"}),
+            serde_json::json!({"role": "assistant", "content": "   "}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c_dangling", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+            }),
+        ];
+        let cleaned = sanitize_messages_for_request(&broken);
+        assert_eq!(cleaned.len(), 2);
+        assert_eq!(cleaned[0]["role"], "system");
+        assert_eq!(cleaned[1]["role"], "user");
     }
 }

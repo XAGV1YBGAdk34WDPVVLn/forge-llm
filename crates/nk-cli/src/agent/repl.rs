@@ -1411,6 +1411,7 @@ async fn run_agent_turn(
                 Some(active_effort),
                 &cancel,
                 |st| {
+                    flush_pending(true);
                     // Never clobber an unfinished line of assistant text when a non-dock status phase begins!
                     if !dock_active && printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
                         println!();
@@ -1500,6 +1501,7 @@ async fn run_agent_turn(
                         && is_tty
                         && last_think_status.get().elapsed() >= std::time::Duration::from_millis(250)
                     {
+                        flush_pending(true);
                         last_think_status.set(std::time::Instant::now());
                         if !dock_active && printed_any.get() && !ended_with_newline.get() && !status_on_line.get() {
                             println!();
@@ -1804,6 +1806,7 @@ async fn run_agent_turn(
                             stop_flag.store(true, Ordering::Relaxed);
                             let _ = handle.join();
                         }
+                        let mut cancel_batch = Vec::with_capacity(turn.tool_calls.len() - tc_idx);
                         for rem_tc in &turn.tool_calls[tc_idx..] {
                             let cancel_msg = serde_json::json!({
                                 "role": "tool",
@@ -1812,11 +1815,12 @@ async fn run_agent_turn(
                                 "content": "Tool execution cancelled by user (Esc)."
                             });
                             messages.push(cancel_msg.clone());
-                            if let Some(st) = store
-                                && !session_id.is_empty()
-                            {
-                                let _ = st.append_message(session_id, &cancel_msg);
-                            }
+                            cancel_batch.push(cancel_msg);
+                        }
+                        if let Some(st) = store
+                            && !session_id.is_empty()
+                        {
+                            let _ = st.append_messages_batch(session_id, &cancel_batch);
                         }
                         typeahead.clear_all();
                         println!("{}", theme::warn_msg("Tool cancelled (Esc)."));
@@ -1824,6 +1828,7 @@ async fn run_agent_turn(
                         break;
                     }
 
+                    let mut burst_msgs = Vec::with_capacity(n);
                     for (tc, exec_res) in burst.iter().zip(results) {
                         let (summary, mut output) = match exec_res {
                             Ok((s, o)) => (s, o),
@@ -1856,11 +1861,12 @@ async fn run_agent_turn(
                             "content": output
                         });
                         messages.push(tool_msg.clone());
-                        if let Some(st) = store
-                            && !session_id.is_empty()
-                        {
-                            let _ = st.append_message(session_id, &tool_msg);
-                        }
+                        burst_msgs.push(tool_msg);
+                    }
+                    if let Some(st) = store
+                        && !session_id.is_empty()
+                    {
+                        let _ = st.append_messages_batch(session_id, &burst_msgs);
                     }
                     tc_idx = run_end;
                     continue;
@@ -1890,7 +1896,12 @@ async fn run_agent_turn(
                         "name": tc.name,
                         "content": "User declined tool execution."
                     });
-                    messages.push(denied);
+                    messages.push(denied.clone());
+                    if let Some(st) = store
+                        && !session_id.is_empty()
+                    {
+                        let _ = st.append_message(session_id, &denied);
+                    }
                     tc_idx += 1;
                     continue;
                 }

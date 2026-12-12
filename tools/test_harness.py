@@ -1490,8 +1490,62 @@ def test_layer_corporate_gateway_providers() -> str:
             seen_reqs.append(payload)
             model = payload.get("model", "?")
             msgs = payload.get("messages", [])
+            # Strict Gemini API invariant: requests ending with a model (`assistant`) turn are rejected with 400!
+            if msgs and msgs[-1].get("role") == "assistant":
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(
+                    b'{"error":{"message":"requests ending with a model turn are not supported","status":"INVALID_ARGUMENT"}}'
+                )
+                return
             last_user = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
             has_tool_result = any(m.get("role") == "tool" for m in msgs)
+
+            # Parallel read-only tool burst + auto-compaction mid-turn (5 simultaneous reads under tight ctx!)
+            if "BURST_COMPACT_5" in str(last_user):
+                if not has_tool_result:
+                    c1 = json.dumps({
+                        "id": "bc-tc-1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "index": i,
+                                        "id": f"call_bc_{i}",
+                                        "type": "function",
+                                        "function": {"name": "read_file", "arguments": "{\"path\":\"big.txt\"}"},
+                                    }
+                                    for i in range(5)
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }],
+                    })
+                    sse = f"data: {c1}\n\ndata: [DONE]\n\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+                tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+                assert len(tool_msgs) == 5 and msgs[-1].get("role") == "tool", f"bad burst compact msgs: {msgs}"
+                c_done = json.dumps({
+                    "id": "bc-tc-2",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "BURST_COMPACT_5_OK"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 9},
+                })
+                sse = f"data: {c_done}\n\ndata: [DONE]\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+                return
 
             # Parallel read-only tool burst validation: 3 simultaneous read_file/list_dir calls!
             if "PARALLEL_READ_BURST" in str(last_user):
@@ -1745,6 +1799,17 @@ def test_layer_corporate_gateway_providers() -> str:
         )
         assert r_par.returncode == 0 and "PARALLEL_BURST_3_OK" in r_par.stdout, (
             f"Parallel read-only tool burst failed: rc={r_par.returncode} out={r_par.stdout} err={r_par.stderr}"
+        )
+
+        # Parallel 5-tool burst under tight `--ctx 2k` triggering mid-turn auto-compaction
+        # against strict Gemini rule ("requests ending with a model turn are not supported")!
+        (Path(tmp_ws) / "big.txt").write_text("BIG_LINE_DATA_" * 120 + "\n", encoding="utf-8")
+        r_bc = run_nk(
+            ["-m", "corp/corp-gpt-5", "--mode", "agent", "--ctx", "2k", "-y", "-p", "BURST_COMPACT_5"],
+            cwd=tmp_ws,
+        )
+        assert r_bc.returncode == 0 and "BURST_COMPACT_5_OK" in r_bc.stdout, (
+            f"5-tool burst mid-turn compaction regressed into trailing model turn: rc={r_bc.returncode} out={r_bc.stdout} err={r_bc.stderr}"
         )
 
         # Multi-turn Gemini thought_signature preservation through agent tool execution!
